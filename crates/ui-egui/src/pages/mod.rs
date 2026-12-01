@@ -63,7 +63,9 @@ pub fn image_tile(app: &mut App, ui: &mut Ui, image: &LibraryImage, side: f32, s
         painter.rect_stroke(rect.shrink(1.0), CornerRadius::ZERO, Stroke::new(if selected { 2.0 } else { 1.0 }, color), egui::StrokeKind::Inside);
     }
     let name = image.display_name();
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &name));
+    // The library number keeps pictures with the same prompt apart for a screen reader.
+    let spoken = format!("#{} {name}", image.id);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &spoken));
     response.on_hover_text(format!("{name}\n{} · {}×{}", image.model_title, image.width, image.height))
 }
 

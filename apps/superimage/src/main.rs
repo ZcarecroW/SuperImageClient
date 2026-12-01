@@ -37,6 +37,15 @@ fn main() -> ExitCode {
     }
 
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,superimage=info")).init();
+
+    // One window per library: a second start brings the running one to the front and ends. Two
+    // windows would overwrite each other's settings, form and queue, and fight over the channel.
+    if let Ok(mut running) = superimage_automation::ControlClient::connect(&superimage_platform::app_dirs().data) {
+        let _ = running.set_timeout(std::time::Duration::from_secs(5));
+        let shown = running.call("ui.show", serde_json::json!({}));
+        log::info!("{APP_NAME} is already running; brought it to the front ({})", if shown.is_ok() { "done" } else { "it did not answer" });
+        return ExitCode::SUCCESS;
+    }
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log::error!("internal error: {info}");

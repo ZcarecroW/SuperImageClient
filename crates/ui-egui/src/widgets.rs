@@ -586,11 +586,17 @@ pub fn mono(ui: &mut Ui, text: impl Into<String>) -> Response {
     ui.label(RichText::new(text.into()).family(FontFamily::Monospace).size(tokens.font.mono).color(tokens.text.muted))
 }
 
+/// Narrowest a dropdown gets in a cramped row.
+const MIN_DROPDOWN: f32 = 90.0;
+
 /// A dropdown over `options` (value, label); returns the new value when the user picks one.
 pub fn dropdown<T: Clone + PartialEq>(ui: &mut Ui, id: &str, label: &str, current: &T, options: &[(T, String)], width: f32) -> Option<T> {
     let mut picked = None;
     let shown = options.iter().find(|(value, _)| value == current).map_or_else(|| "—".to_owned(), |(_, text)| text.clone());
-    let response = egui::ComboBox::from_id_salt(id).selected_text(shown).width(width).show_ui(ui, |ui| {
+    // A long choice ("Square 1:1 (1024 x 1024)") is cut with "…" instead of widening the
+    // dropdown, and the dropdown never takes more than the room left (a panel would grow).
+    let width = width.min(ui.available_width()).max(MIN_DROPDOWN);
+    let response = egui::ComboBox::from_id_salt(id).selected_text(shown).width(width).truncate().show_ui(ui, |ui| {
         for (value, text) in options {
             if ui.selectable_label(value == current, text).clicked() {
                 picked = Some(value.clone());

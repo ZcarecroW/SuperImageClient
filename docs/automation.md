@@ -45,4 +45,8 @@ One JSON object per line; the first must authenticate:
 Methods: `ping`, `command.run {id, params}`, `command.list`, `session.inspect`,
 `jobs.get {ids}`, `task.get {id}`, `ui.show {page?, imageId?}`. Limits: 8 MiB per request,
 16 connections, 10 s to authenticate, 120 s per answer. `superimage-cli send <method> [json]`
-talks to it from a terminal.
+talks to it from a terminal; `send <method> -` reads the JSON from stdin (for a key, which then
+stays out of the process list).
+
+The channel also keeps the app to one window per data folder: a second start finds the running
+app here, calls `ui.show` (which restores and focuses its window) and exits.

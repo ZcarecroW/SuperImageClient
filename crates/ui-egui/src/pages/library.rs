@@ -1010,7 +1010,7 @@ fn folders(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     egui::ScrollArea::vertical().id_salt("cloud-folder-list").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = t.space.tight;
         let total = if cloud.folder.is_none() && cloud.page > 0 { cloud.total.to_string() } else { String::new() };
-        if widgets::list_row(ui, Some(Icon::Cloud), "All images", &total, page.cloud.folder.is_none()).clicked() && page.cloud.folder.is_some() {
+        if widgets::list_row(ui, Some(Icon::Cloud), "Not in a folder", &total, page.cloud.folder.is_none()).clicked() && page.cloud.folder.is_some() {
             browse_folder(app, page, None);
         }
         for folder in &cloud.folders {
@@ -1031,7 +1031,7 @@ fn folders(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
 fn cloud_toolbar(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     let cloud = app.session.cloud();
     let title = match &page.cloud.folder {
-        None => "All images".to_owned(),
+        None => "Not in a folder".to_owned(),
         Some(id) => cloud.folders.iter().find(|folder| &folder.id == id).map_or_else(|| "Folder".to_owned(), |folder| folder.name.clone()),
     };
     let order: Vec<RemoteId> = cloud.images.iter().map(|image| image.id.clone()).collect();
@@ -1062,7 +1062,7 @@ fn cloud_toolbar(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens)
         let mut target: Option<Option<RemoteId>> = None;
         egui::Popup::menu(&move_button).show(|ui| {
             ui.set_min_width(FOLDER_COLUMN);
-            if ui.button("Uncategorised").clicked() {
+            if ui.button("Not in a folder").clicked() {
                 target = Some(None);
                 ui.close();
             }
@@ -1273,7 +1273,7 @@ fn delete_folder_dialog(app: &mut App, page: &mut LibraryPage, ctx: &egui::Conte
         ui.set_width(t.size.dialog_width);
         ui.label(RichText::new(format!("Delete the folder \"{name}\"?")).family(theme::semibold()).size(t.font.heading));
         ui.add_space(t.space.item);
-        widgets::muted(ui, "The folder is removed from your Supermachine gallery. Its pictures move to Uncategorised unless you delete them too. Your library on this computer is not touched.");
+        widgets::muted(ui, "The folder is removed from your Supermachine gallery. Its pictures stay in the gallery, outside any folder, unless you delete them too. Your library on this computer is not touched.");
         ui.add_space(t.space.item);
         widgets::toggle(ui, &mut delete_images, "Also delete its pictures from the gallery");
         ui.add_space(t.space.section);

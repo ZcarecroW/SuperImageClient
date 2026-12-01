@@ -92,6 +92,9 @@ fn a_showcase_queues_one_job_per_ticked_model() {
     let titles: BTreeSet<String> = jobs.iter().map(|job| job.model_title.clone()).collect();
     assert_eq!(jobs.len(), 2, "one job per ticked model");
     assert_eq!(titles, BTreeSet::from(["Mock General".to_owned(), "Mock XL".to_owned()]));
+    // The bar showed the price of exactly these jobs.
+    let queued: superimage_core::Cost = jobs.iter().map(|job| job.estimate.cost).sum();
+    harness.get_by_label_contains(&format!("2 models · {}", queued.describe()));
 }
 
 #[test]

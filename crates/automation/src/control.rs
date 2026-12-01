@@ -252,6 +252,11 @@ impl ControlClient {
         Ok(client)
     }
 
+    /// Waits at most `timeout` for each answer from now on (a quick probe of a busy app).
+    pub fn set_timeout(&mut self, timeout: Duration) -> Result<(), ControlError> {
+        self.reader.get_ref().set_read_timeout(Some(timeout)).map_err(|error| ControlError::Io(error.to_string()))
+    }
+
     /// Sends one request and waits for its answer.
     pub fn call(&mut self, method: &str, params: Value) -> Result<Value, ControlError> {
         let id = self.next_id;

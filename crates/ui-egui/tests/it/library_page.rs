@@ -55,7 +55,8 @@ fn searching_narrows_the_grid_to_the_matching_pictures() {
     harness.get_by_label("Search prompts, titles, tags, notes").type_text("zebra");
     harness.run_steps(3);
     assert_eq!(tiles(&harness), 1, "only the picture with the word is left");
-    harness.get_by_label("Zebra crossing");
+    // Tiles are named with their library number, so equal prompts stay apart.
+    harness.get_by_label(&format!("#{} Zebra crossing", first.0));
 }
 
 #[test]

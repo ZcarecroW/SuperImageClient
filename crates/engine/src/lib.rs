@@ -125,8 +125,8 @@ impl Session {
     pub fn open(mut services: Services) -> Session {
         let (events_tx, events_rx) = std::sync::mpsc::channel();
         services.claude = Arc::new(services::Metered { inner: services.claude.clone(), events: events_tx.clone() });
-        let settings = if services.persist { load_settings(&services.config_dir) } else { Settings::default() };
-        let workspace = if services.persist { load_workspace(&services.data_dir) } else { Workspace::default() };
+        let (settings, settings_notice) = if services.persist { load_settings(&services.config_dir) } else { (Settings::default(), None) };
+        let (workspace, workspace_notice) = if services.persist { load_workspace(&services.data_dir) } else { (Workspace::default(), None) };
         let shared = Arc::new(Shared::new());
         let mut session = Session {
             workspace,
@@ -151,7 +151,7 @@ impl Session {
             claude: ClaudeState::default(),
             cloud: CloudState::default(),
             cloud_epoch: 0,
-            notices: Vec::new(),
+            notices: settings_notice.into_iter().chain(workspace_notice).collect(),
             spent_session: Cost::ZERO,
             library_revision: 0,
             last_library_check: None,
@@ -747,33 +747,48 @@ impl Drop for Session {
     }
 }
 
-fn load_settings(dir: &std::path::Path) -> Settings {
+/// The settings file, or the defaults; when the file was damaged, also what to tell the user
+/// (the damaged file is kept beside it).
+fn load_settings(dir: &std::path::Path) -> (Settings, Option<Notice>) {
     let path = dir.join("settings.json");
     match std::fs::read(&path) {
         Ok(bytes) => match Settings::from_json(&bytes) {
-            Ok(settings) => settings,
+            Ok(settings) => (settings, None),
             Err(error) => {
-                // Keep the broken file for the user; start from defaults.
                 let aside = dir.join(format!("settings.broken-{}.json", now_millis()));
-                let _ = std::fs::rename(&path, aside);
+                let _ = std::fs::rename(&path, &aside);
                 log::warn!("settings could not be read ({error}); using defaults");
-                Settings::default()
+                let notice = Notice::error(
+                    "The settings could not be read",
+                    format!(
+                        "SuperImage Studio started with its default settings; add your account again in Settings → Accounts. The damaged file was kept as {}.",
+                        aside.display()
+                    ),
+                );
+                (Settings::default(), Some(notice))
             }
         },
-        Err(_) => Settings::default(),
+        Err(_) => (Settings::default(), None),
     }
 }
 
-fn load_workspace(dir: &std::path::Path) -> Workspace {
+fn load_workspace(dir: &std::path::Path) -> (Workspace, Option<Notice>) {
     let path = dir.join("workspace.json");
     match std::fs::read(&path) {
-        Ok(bytes) => Workspace::read(&bytes).unwrap_or_else(|error| {
-            let aside = dir.join(format!("workspace.broken-{}.json", now_millis()));
-            let _ = std::fs::rename(&path, aside);
-            log::warn!("the workspace could not be read ({error}); starting fresh");
-            Workspace::default()
-        }),
-        Err(_) => Workspace::default(),
+        Ok(bytes) => match Workspace::read(&bytes) {
+            Ok(workspace) => (workspace, None),
+            Err(error) => {
+                let aside = dir.join(format!("workspace.broken-{}.json", now_millis()));
+                let _ = std::fs::rename(&path, &aside);
+                log::warn!("the workspace could not be read ({error}); starting fresh");
+                let notice = Notice::error(
+                    "The form and presets could not be read",
+                    format!("They start fresh. The damaged file was kept as {}.", aside.display()),
+                );
+                (Workspace::default(), Some(notice))
+            }
+        },
+        Err(_) => (Workspace::default(), None),
     }
 }
 

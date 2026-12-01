@@ -489,7 +489,8 @@ fn image_slot(app: &mut App, ui: &mut Ui, t: &Tokens, slot: &str, label: &str, h
             }
         }
         None => {
-            if widgets::icon_text_button(ui, Icon::Folder, "Choose…", Variant::Secondary)
+            let choose = widgets::icon_text_button(ui, Icon::Folder, "Choose…", Variant::Secondary);
+            if widgets::named(choose, &format!("Choose the {}…", label.to_lowercase()))
                 .on_hover_text("Or drop an image on the window, or paste one (Ctrl+V).")
                 .clicked()
             {
@@ -545,9 +546,10 @@ fn schema_field(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, field: &S
                     }
                     ui.horizontal(|ui| {
                         let multiple = field.multiple || field.max_files.is_some_and(|max| max > 1);
-                        if widgets::icon_text_button(ui, Icon::Folder, if images.is_empty() { "Choose…" } else { "Add…" }, Variant::Secondary)
-                            .clicked()
-                        {
+                        let choose =
+                            widgets::icon_text_button(ui, Icon::Folder, if images.is_empty() { "Choose…" } else { "Add…" }, Variant::Secondary);
+                        let verb = if images.is_empty() { "Choose" } else { "Add to" };
+                        if widgets::named(choose, &format!("{verb} {}…", field.label())).clicked() {
                             let picked = app.platform.pick_images.as_ref().map(|pick| pick(multiple)).unwrap_or_default();
                             for path in picked {
                                 app.run(c::DRAFT_SET_IMAGE, json!({"slot": field.name, "image": path.to_string_lossy(), "append": multiple}));
@@ -630,7 +632,9 @@ fn schema_field(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, field: &S
                         Value::String(text) => text.clone(),
                         other => other.to_string(),
                     };
-                    let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0).hint_text("empty = automatic"));
+                    let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0).hint_text("automatic"));
+                    let name = format!("{} (empty: automatic)", field.label());
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &name));
                     if response.changed() {
                         let parsed = text
                             .trim()
@@ -1126,7 +1130,8 @@ fn ideas_panel(app: &mut App, ui: &mut Ui, t: &Tokens) {
         egui::ScrollArea::vertical().id_salt("ideas").max_height(180.0).show(ui, |ui| {
             for (index, idea) in ideas.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    if widgets::button(ui, "Use", Variant::Secondary).clicked() {
+                    let use_it = widgets::button(ui, "Use", Variant::Secondary);
+                    if widgets::named(use_it, &format!("Use idea {}: {}", index + 1, idea.title)).clicked() {
                         app.run(c::CLAUDE_APPLY, json!({"what": "idea", "index": index}));
                     }
                     ui.vertical(|ui| {
@@ -1194,7 +1199,8 @@ fn cost_line(app: &mut App, ui: &mut Ui, t: &Tokens) -> bool {
                 let estimate: superimage_core::Estimate = serde_json::from_value(plan["estimate"].clone()).unwrap_or_default();
                 let images = plan["images"].as_u64().unwrap_or(0);
                 let jobs = plan["jobCount"].as_u64().unwrap_or(0);
-                let mut line = format!("{} · {images} image{}", estimate.describe(), if images == 1 { "" } else { "s" });
+                let noun = if app.session.draft_model().is_some_and(|model| model.kind() == ModelKind::Video) { "video" } else { "image" };
+                let mut line = format!("{} · {images} {noun}{}", estimate.describe(), if images == 1 { "" } else { "s" });
                 if jobs > 1 {
                     line.push_str(&format!(" · {jobs} jobs"));
                 }

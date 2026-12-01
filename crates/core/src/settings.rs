@@ -227,11 +227,14 @@ pub struct WatchFolder {
     pub tool: ToolKind,
     /// The tool's settings (see `ToolRequest::settings`).
     pub settings: Map<String, Value>,
+    /// Unix ms when it was added: files created after it count as new on the first scan, even
+    /// before the queue runner has looked at the folder.
+    pub added_at: i64,
 }
 
 impl Default for WatchFolder {
     fn default() -> Self {
-        Self { id: String::new(), path: String::new(), enabled: true, tool: ToolKind::Upscale, settings: Map::new() }
+        Self { id: String::new(), path: String::new(), enabled: true, tool: ToolKind::Upscale, settings: Map::new(), added_at: 0 }
     }
 }
 

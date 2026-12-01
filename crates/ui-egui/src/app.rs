@@ -412,6 +412,8 @@ impl App {
                     }
                     self.focus_image(ImageId(id));
                 }
+                // A minimised window comes back before it is focused.
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 Ok(json!({"shown": true}))
             }
@@ -794,7 +796,8 @@ impl App {
             }
             Dialog::ConfirmDelete { ids, cloud } => {
                 title(ui, if ids.len() == 1 { "Delete this image?" } else { "Delete these images?" });
-                widgets::muted(ui, format!("{} image(s) and their files will be deleted from the library. This cannot be undone.", ids.len()));
+                let what = if ids.len() == 1 { "The image and its file".to_owned() } else { format!("{} images and their files", ids.len()) };
+                widgets::muted(ui, format!("{what} will be deleted from the library. This cannot be undone."));
                 ui.add_space(t.space.item);
                 widgets::toggle(ui, cloud, "Also delete them from the Supermachine gallery");
                 confirm_label = "Delete";

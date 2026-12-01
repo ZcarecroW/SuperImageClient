@@ -303,6 +303,64 @@ fn another_account_starts_with_an_empty_cloud_gallery_and_late_listings_are_drop
 }
 
 #[test]
+fn a_damaged_settings_file_is_kept_aside_and_the_user_is_told() {
+    let dir = temp_dir();
+    let config = dir.join("config");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("settings.json"), b"{\"library\": {\"dir\": ").unwrap();
+    let services = Services { persist: true, ..services(&dir, Arc::new(MockApi::new()), Arc::new(MockClaude::default())) };
+    let mut session = Session::open(services);
+    let notices = session.take_notices();
+    assert!(notices.iter().any(|notice| notice.title.contains("settings could not be read")), "{notices:?}");
+    let kept: Vec<String> =
+        std::fs::read_dir(&config).unwrap().filter_map(|entry| entry.ok()).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+    assert!(kept.iter().any(|name| name.starts_with("settings.broken-")), "the damaged file is kept: {kept:?}");
+    assert!(session.settings().profiles.is_empty(), "the defaults are used");
+    drop(session);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_watch_folder_takes_a_file_dropped_right_after_it_was_added_but_not_older_ones() {
+    let mut fixture = fixture();
+    let folder = fixture.dir.join("watched");
+    std::fs::create_dir_all(&folder).unwrap();
+    // The scan goes by name and size; the job reads the file only when it runs.
+    let picture = b"a picture".to_vec();
+    std::fs::write(folder.join("old.png"), &picture).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let session = &mut fixture.session;
+    session.execute(c::WATCH_ADD, &json!({"path": folder.to_string_lossy(), "tool": "upscale", "settings": {"factor": 2.0}})).unwrap();
+    // Dropped before the runner first looks at the folder: still new.
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(folder.join("new.png"), &picture).unwrap();
+    for _ in 0..4 {
+        session.step_runner();
+        session.pump();
+    }
+    let jobs = session.jobs();
+    let inputs: Vec<String> = jobs.iter().map(|job| serde_json::to_string(&job.request).unwrap()).collect();
+    assert_eq!(jobs.len(), 1, "one job, for the new file only: {inputs:?}");
+    assert!(inputs[0].contains("new.png"), "{inputs:?}");
+}
+
+#[test]
+fn image_to_prompt_counts_in_todays_spending() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    session.execute(c::DRAFT_SET, &json!({"prompt": "a fox", "width": 512, "height": 512, "count": 1})).unwrap();
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    run_queue(session);
+    let image = session.library().search(&LibraryQuery::default()).unwrap().images[0].id;
+    let before = session.spent().today.credits;
+    session.execute(c::TOOL_DESCRIBE, &json!({"image": image.0})).unwrap();
+    settle(session);
+    let after = session.spent().today.credits;
+    assert!((after - before - superimage_core::ToolKind::ImageToPrompt.cost()).abs() < 1e-9, "{before} → {after}");
+}
+
+#[test]
 fn what_claude_costs_adds_up_over_the_session() {
     let mut fixture = fixture();
     let answer = |cost: f64| superimage_claude::ClaudeResponse {

@@ -136,6 +136,9 @@ enum Extra {
     Characters,
 }
 
+/// Chosen models, prompt, form revision, catalog time.
+type ShowcaseKey = (Vec<RemoteId>, String, u64, i64);
+
 #[derive(Default)]
 pub struct ModelsPage {
     filters: Filters,
@@ -145,6 +148,8 @@ pub struct ModelsPage {
     showcase: bool,
     chosen: Vec<RemoteId>,
     showcase_prompt: String,
+    /// The showcase's price and what it was computed from (models, prompt, form, catalog).
+    showcase_price: Option<(ShowcaseKey, Option<Cost>)>,
     /// The "which model?" box is open.
     advisor: bool,
     goal: String,
@@ -278,14 +283,6 @@ fn price_text(model: &Model) -> Option<String> {
     Some(if (low - high).abs() < 1e-9 { format!("{} {unit}", amount(low)) } else { format!("{}-{} {unit}", amount(low), amount(high)) })
 }
 
-/// What one showcase picture of this model costs at its default size and settings.
-fn showcase_price(model: &Model) -> Cost {
-    match model.kind() {
-        ModelKind::Classic => Cost::credits(model.default_resolution().map_or(0.0, |resolution| resolution.credit_cost)),
-        ModelKind::GemImage | ModelKind::Video => Cost::gems(model.price_range().map_or(0.0, |(low, _)| low)),
-    }
-}
-
 fn kind_color(t: &Tokens, model: &Model) -> Color32 {
     if model.kind().uses_gems() { t.status.badge } else { t.text.muted }
 }
@@ -369,15 +366,29 @@ fn block(t: &Tokens) -> Frame {
     Frame::NONE.fill(t.state.wash).stroke(t.hairline()).inner_margin(Margin::symmetric(t.space.item as i8, t.space.stack as i8))
 }
 
+/// The price of the showcase as the engine would queue it (the form's size where a model offers
+/// it), cached per choice, prompt and form revision. `None`: nothing to price yet.
+fn showcase_cost(app: &mut App, page: &mut ModelsPage, prompt: &str) -> Option<Cost> {
+    let key = (page.chosen.clone(), prompt.to_owned(), app.session.revision(), app.session.catalog().fetched_at);
+    if page.showcase_price.as_ref().is_none_or(|(computed, _)| *computed != key) {
+        let price = (!page.chosen.is_empty() && !prompt.is_empty())
+            .then(|| app.session.execute(c::GENERATE_SHOWCASE, &json!({"models": page.chosen, "prompt": prompt, "estimate": true})).ok())
+            .flatten()
+            .and_then(|plan| serde_json::from_value::<superimage_core::Estimate>(plan["estimate"].clone()).ok())
+            .map(|estimate| estimate.cost);
+        page.showcase_price = Some((key, price));
+    }
+    page.showcase_price.as_ref().and_then(|(_, price)| *price)
+}
+
 fn showcase_bar(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens) {
     page.chosen.retain(|id| app.session.catalog().model(id).is_some());
-    let cost: Cost = page.chosen.iter().filter_map(|id| app.session.catalog().model(id)).map(showcase_price).sum();
     let form_prompt = app.session.draft().prompt.trim().to_owned();
     block(t).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.horizontal(|ui| {
             widgets::hud(ui, "Showcase");
-            widgets::info(ui, "Every ticked model makes one picture from the same prompt and seed, at its default size. The pictures land in the Library, so you can compare them there.");
+            widgets::info(ui, "Every ticked model makes one picture from the same prompt and seed, at the Create form's size where the model offers it (else its default). The pictures land in the Library, so you can compare them there.");
             widgets::faint(ui, "Tick the models to compare on their cards.");
         });
         ui.add_space(t.space.stack);
@@ -386,8 +397,9 @@ fn showcase_bar(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens) {
             widgets::info(ui, "The prompt every model gets. Empty: the prompt of the Create form.");
             let prompt = if page.showcase_prompt.trim().is_empty() { form_prompt.clone() } else { page.showcase_prompt.trim().to_owned() };
             let count = page.chosen.len();
-            widgets::mono(ui, format!("{count} model{} · ≈ {}", if count == 1 { "" } else { "s" }, cost.describe()))
-                .on_hover_text("An estimate: each model's default size and settings. The queue shows the exact price, and the app asks before spending above your limit.");
+            let price = showcase_cost(app, page, &prompt).map_or_else(|| "price after a prompt".to_owned(), |cost| cost.describe());
+            widgets::mono(ui, format!("{count} model{} · {price}", if count == 1 { "" } else { "s" }))
+                .on_hover_text("The price of exactly these pictures. The app asks before spending above your limit.");
             let why = if count == 0 {
                 Some("Tick at least one model.")
             } else if prompt.is_empty() {

@@ -38,6 +38,14 @@ fn every_page_draws_and_every_control_has_a_name() {
         harness.run_steps(3);
         assert_eq!(duplicate_control_names(&harness), Vec::<String>::new(), "in {mode} mode");
     }
+    // The advanced settings: two image slots, each with its own picker.
+    harness.state_mut().run(c::DRAFT_SET, json!({"mode": "single"}));
+    harness.run();
+    harness.get_by_label("ADVANCED").click();
+    harness.run_steps(3);
+    let steps = egui_kittest::kittest::By::new().role(egui::accesskit::Role::Slider).label("Steps");
+    assert!(harness.query(steps).is_some(), "the advanced settings opened");
+    assert_eq!(duplicate_control_names(&harness), Vec::<String>::new(), "with the advanced settings open");
     // With both grid axes chosen, each gets its own values field.
     let axes = json!({"grid": {"x": {"kind": "seed", "values": ["1", "2"]}, "y": {"kind": "guidance", "values": ["4", "9"]}}});
     assert!(harness.state_mut().run(c::DRAFT_SET, axes).is_some());
@@ -168,6 +176,26 @@ fn harness_with(session: Session, ui: UiState) -> Harness<'static, App> {
         );
     harness.run();
     harness
+}
+
+#[test]
+fn undo_takes_back_and_both_redo_shortcuts_put_it_back() {
+    let mut harness = harness(with_images(0));
+    harness.state_mut().run(c::DRAFT_SET, json!({"prompt": "first"}));
+    harness.state_mut().run(c::DRAFT_SET, json!({"prompt": "second"}));
+    harness.run();
+    let prompt = |harness: &Harness<'static, App>| harness.state().session.draft().prompt.clone();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    assert_eq!(prompt(&harness), "first");
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Y);
+    harness.run();
+    assert_eq!(prompt(&harness), "second", "Ctrl+Y redoes");
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    harness.run();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
+    harness.run();
+    assert_eq!(prompt(&harness), "second", "Ctrl+Shift+Z redoes");
 }
 
 #[test]

@@ -516,7 +516,7 @@ fn add_watch(session: &mut Session, params: &Value) -> Result<Value, CommandErro
     let settings = p.get("settings").and_then(Value::as_object).cloned().unwrap_or_default();
     let id = superimage_platform::random_id();
     let mut all = session.settings.clone();
-    all.watch_folders.push(WatchFolder { id: id.clone(), path, enabled: true, tool, settings });
+    all.watch_folders.push(WatchFolder { id: id.clone(), path, enabled: true, tool, settings, added_at: now_millis() });
     session.set_settings(all);
     Ok(json!({ "id": id }))
 }

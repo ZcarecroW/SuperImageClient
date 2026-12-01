@@ -222,7 +222,10 @@ fn prompt_section(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) 
             ui.ctx().copy_text(image.prompt.clone());
             app.toast(NoticeKind::Success, "Copied", "The prompt is on the clipboard.");
         }
-        if widgets::button(ui, "Use", Variant::Ghost).on_hover_text("Put this prompt into the form").clicked() {
+        if widgets::named(widgets::button(ui, "Use", Variant::Ghost), "Use this prompt in the form")
+            .on_hover_text("Put this prompt into the form")
+            .clicked()
+        {
             app.run(c::DRAFT_USE_PROMPT, json!({"prompt": image.prompt, "negativePrompt": image.negative_prompt}));
         }
     });

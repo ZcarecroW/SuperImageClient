@@ -135,7 +135,8 @@ fn body(app: &mut App, ui: &mut Ui, t: &Tokens, report: &UsageReport, days: u32)
     let spent = app.session.spent();
     let (balance, balance_detail) = match app.session.account() {
         Some(account) => (format!("{} credits", amount(account.credits)), format!("{} gems · {} plan", amount(account.gems), account.plan)),
-        None => ("—".to_owned(), app.session.account_error().map_or_else(|| "not loaded yet".to_owned(), str::to_owned)),
+        None if !app.session.has_key() => ("—".to_owned(), "add an API key in Settings → Accounts".to_owned()),
+        None => ("—".to_owned(), app.session.account_error().map_or_else(|| "loading…".to_owned(), str::to_owned)),
     };
     let claude = app.session.claude().cost_usd;
     let claude_text = if claude > 0.0 && claude < 0.01 { "< $0.01".to_owned() } else { format!("${claude:.2}") };

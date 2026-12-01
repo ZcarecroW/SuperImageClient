@@ -66,8 +66,8 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             GENERATE_SHOWCASE,
             "Model showcase",
             "Generate",
-            "One image per model with the same prompt and seed, to compare models.",
-            "{models: [id], prompt?, confirm?}",
+            "One image per model with the same prompt and seed, to compare models. With estimate, only the price (nothing is queued).",
+            "{models: [id], prompt?, confirm?, estimate?}",
             showcase,
         )
     },
@@ -338,6 +338,10 @@ fn showcase(session: &mut Session, params: &Value) -> Result<Value, CommandError
     let profile = session.active_profile_id();
     let context = PlanContext { catalog: &session.catalog, wildcards: &session.workspace().wildcards, profile_id: &profile, seed };
     let plan = planning::showcase(session.draft(), &models, &prompt, &context).map_err(|error| CommandError::Failed(error.to_string()))?;
+    // `estimate`: the price of exactly these jobs, nothing queued (the model page shows it).
+    if p.bool_or("estimate", false)? {
+        return Ok(serde_json::to_value(&plan).unwrap_or_default());
+    }
     queue_plan(session, GENERATE_SHOWCASE, plan, confirmed)
 }
 
@@ -612,7 +616,22 @@ fn describe(session: &mut Session, params: &Value) -> Result<Value, CommandError
 
 pub(crate) fn described(session: &mut Session, id: TaskId, text: String) -> Value {
     let label = session.tasks.get(&id).map(|task| task.label.clone()).unwrap_or_default();
-    session.spent_session += Cost::credits(ToolKind::ImageToPrompt.cost());
+    // Paid like the other tools, so it counts in today's spending and the statistics too.
+    let credits = ToolKind::ImageToPrompt.cost();
+    session.spent_session += Cost::credits(credits);
+    let event = superimage_core::library::SpendEvent {
+        at: now_millis(),
+        profile_id: session.active_profile_id(),
+        kind: serde_json::to_value(ToolKind::ImageToPrompt).ok().and_then(|kind| kind.as_str().map(str::to_owned)).unwrap_or_default(),
+        model_title: ToolKind::ImageToPrompt.label().to_owned(),
+        credits,
+        gems: 0.0,
+        images: 0,
+    };
+    if let Err(error) = session.library().record_spend(&event) {
+        log::warn!("couldn't record spending: {error}");
+    }
+    session.library_changed();
     session.claude.descriptions.push((label, text.clone()));
     json!({ "prompt": text })
 }

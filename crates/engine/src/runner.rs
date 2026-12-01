@@ -182,11 +182,13 @@ pub(crate) struct Runner {
     watch_seen: HashMap<String, HashMap<PathBuf, u64>>,
     watch_pending: HashMap<PathBuf, u64>,
     last_watch: i64,
+    /// Unix ms when this runner started: files that appear later are new.
+    started_at: i64,
 }
 
 impl Runner {
     pub fn new(shared: Arc<Shared>, api: Arc<dyn Api>, library: Arc<Library>, events: Sender<Event>) -> Self {
-        Self { shared, api, library, events, watch_seen: HashMap::new(), watch_pending: HashMap::new(), last_watch: 0 }
+        Self { shared, api, library, events, watch_seen: HashMap::new(), watch_pending: HashMap::new(), last_watch: 0, started_at: now_millis() }
     }
 
     /// Runs on its own thread until the session stops it.
@@ -227,7 +229,8 @@ impl Runner {
             busy = true;
             self.poll(job, &config);
         }
-        if now - self.last_watch >= WATCH_INTERVAL_MS {
+        // A runner stepped by hand (tests) scans on every step.
+        if now - self.last_watch >= WATCH_INTERVAL_MS || config.poll_now {
             self.last_watch = now;
             self.scan_watch_folders(&config.watch_folders);
         }
@@ -580,11 +583,14 @@ impl Runner {
     }
 
     /// Reports image files that appeared in watch folders since the last scan, once each file's
-    /// size has stopped changing. The first scan of a folder only records what is there.
+    /// size has stopped changing. The first scan of a folder records what was there before the
+    /// folder was added (or the app started); a file created after that is new, even when it
+    /// arrived before this first scan.
     fn scan_watch_folders(&mut self, folders: &[WatchFolder]) {
         for folder in folders.iter().filter(|folder| folder.enabled && !folder.path.trim().is_empty()) {
             let Ok(entries) = std::fs::read_dir(folder.path.trim()) else { continue };
-            let current: HashMap<PathBuf, u64> = entries
+            // Size and creation time (a copy gets a new creation time, keeps its modified time).
+            let files: Vec<(PathBuf, u64, i64)> = entries
                 .filter_map(Result::ok)
                 .filter(|entry| {
                     entry
@@ -593,10 +599,19 @@ impl Runner {
                         .and_then(|extension| extension.to_str())
                         .is_some_and(|extension| WATCH_EXTENSIONS.contains(&extension.to_lowercase().as_str()))
                 })
-                .filter_map(|entry| Some((entry.path(), entry.metadata().ok()?.len())))
+                .filter_map(|entry| {
+                    let metadata = entry.metadata().ok()?;
+                    let born = metadata.created().or_else(|_| metadata.modified()).ok().map_or(0, unix_ms);
+                    Some((entry.path(), metadata.len(), born))
+                })
                 .collect();
+            let current: HashMap<PathBuf, u64> = files.iter().map(|(path, size, _)| (path.clone(), *size)).collect();
             let Some(seen) = self.watch_seen.get_mut(&folder.id) else {
-                self.watch_seen.insert(folder.id.clone(), current);
+                let cutoff = self.started_at.max(folder.added_at);
+                let before: HashMap<PathBuf, u64> =
+                    files.iter().filter(|(_, _, born)| *born < cutoff).map(|(path, size, _)| (path.clone(), *size)).collect();
+                self.watch_seen.insert(folder.id.clone(), before);
+                // The newer ones are picked up from the next scan on, once their size is stable.
                 continue;
             };
             for (path, size) in &current {
@@ -615,6 +630,11 @@ impl Runner {
             seen.retain(|path, _| current.contains_key(path));
         }
     }
+}
+
+/// A file time as Unix milliseconds (0 before 1970).
+fn unix_ms(time: std::time::SystemTime) -> i64 {
+    time.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// Reads the bytes of an input image (library, file or URL), with a size limit.

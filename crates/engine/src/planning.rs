@@ -116,6 +116,26 @@ pub fn plan(draft: &Draft, context: &PlanContext<'_>) -> Result<Plan, PlanError>
                         adapted += 1;
                     }
                 }
+                // A value outside the model's range would be changed silently on the way out, and
+                // the grid's labels would then name a value that was never used.
+                for axis in [&draft.grid.x, &draft.grid.y].into_iter().flatten() {
+                    let (asked, used, range) = match axis.kind {
+                        AxisKind::Guidance => (cell_draft.guidance, cell_draft.guidance_for(cell_model), &cell_model.config.guidance),
+                        AxisKind::Steps => (cell_draft.steps.map(f64::from), f64::from(cell_draft.steps_for(cell_model)), &cell_model.config.steps),
+                        _ => continue,
+                    };
+                    if let Some(asked) = asked
+                        && (asked - used).abs() > 1e-9
+                    {
+                        return Err(PlanError::Other(format!(
+                            "{} {asked} is outside what {} allows ({} to {}).",
+                            axis.kind.label(),
+                            cell_model.title,
+                            range.min,
+                            range.max
+                        )));
+                    }
+                }
                 let mut x_label = cell.x_label.clone();
                 let mut y_label = cell.y_label.clone();
                 for (axis, label) in [(&draft.grid.x, &mut x_label), (&draft.grid.y, &mut y_label)] {
@@ -400,6 +420,28 @@ mod tests {
             })
             .collect();
         assert!(seeds[0].is_some() && seeds[0] == seeds[1]);
+    }
+
+    #[test]
+    fn a_grid_value_outside_the_models_range_is_refused_not_changed_silently() {
+        let catalog = catalog();
+        let grid =
+            |kind, values: &[&str]| GridPlan { x: Some(Axis { kind, values: values.iter().map(|value| (*value).to_owned()).collect() }), y: None };
+        let draft = |plan| Draft {
+            model_id: Some("a".into()),
+            mode: ComposeMode::Grid,
+            prompt: "a fox".into(),
+            width: 512,
+            height: 512,
+            grid: plan,
+            ..Default::default()
+        };
+        // Alpha allows guidance 5 to 12 and 20 to 40 steps.
+        let low = plan(&draft(grid(AxisKind::Guidance, &["4", "9"])), &context(&catalog)).unwrap_err().to_string();
+        assert!(low.contains("Guidance 4") && low.contains("5 to 12"), "{low}");
+        let many = plan(&draft(grid(AxisKind::Steps, &["30", "60"])), &context(&catalog)).unwrap_err().to_string();
+        assert!(many.contains("Steps 60") && many.contains("20 to 40"), "{many}");
+        assert!(plan(&draft(grid(AxisKind::Guidance, &["5", "12"])), &context(&catalog)).is_ok(), "the range's ends are allowed");
     }
 
     #[test]

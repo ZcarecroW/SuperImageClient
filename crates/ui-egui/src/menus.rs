@@ -245,6 +245,10 @@ pub fn shortcuts(app: &mut App, ctx: &egui::Context) {
             table.push((shortcut, spec.id));
         }
     }
+    // Ctrl+Y is redo on Windows and Linux too (the menu shows Ctrl+Shift+Z).
+    if !cfg!(target_os = "macos") {
+        table.push((KeyboardShortcut::new(Modifiers::COMMAND, egui::Key::Y), superimage_engine::commands::REDO));
+    }
     // Ctrl+Shift+Z before Ctrl+Z: a shortcut also matches with extra Shift held.
     table.sort_by_key(|(shortcut, _)| std::cmp::Reverse(modifier_count(shortcut.modifiers)));
     let typing = ctx.egui_wants_keyboard_input();

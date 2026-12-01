@@ -110,6 +110,27 @@ fn ideas_are_asked_for_with_the_typed_idea_and_shown_to_use_and_to_generate() {
 }
 
 #[test]
+fn every_idea_in_the_prompt_box_has_its_own_use_button() {
+    let claude = Arc::new(MockClaude::default());
+    claude.push_structured(
+        json!({"prompts": [{"title": "Rain", "prompt": "a cafe in the rain"}, {"title": "Neon", "prompt": "a neon cafe at night"}]}),
+    );
+    let mut session = session_with(claude);
+    session.execute(c::CLAUDE_IDEAS, &json!({"idea": "Café im Regen"})).unwrap();
+    super::fixture::settle(&mut session);
+    let mut harness = crate::harness(session);
+    harness.state_mut().go(Page::Create);
+    harness.run();
+    harness.get_by_label("Ideas").click();
+    harness.run_steps(2);
+    // The idea list scrolls inside the prompt box: an accessibility click works wherever it is.
+    harness.get_by_label("Use idea 2: Neon").click_accesskit();
+    harness.run();
+    assert_eq!(harness.state().session.draft().prompt, "a neon cafe at night");
+    assert_eq!(crate::duplicate_control_names(&harness), Vec::<String>::new());
+}
+
+#[test]
 fn the_director_starts_with_the_typed_goal_and_budget_and_reports_back() {
     let claude = Arc::new(MockClaude::default());
     claude.push(Ok(ClaudeResponse { text: "Made three posters; the second is the best.".into(), ..ClaudeResponse::default() }));
