@@ -103,7 +103,7 @@ fn ideas_are_asked_for_with_the_typed_idea_and_shown_to_use_and_to_generate() {
     assert!(prompts.iter().any(|prompt| prompt.contains("northern lights")), "{prompts:?}");
 
     // Use: the prompt goes into the form and the Create page opens.
-    harness.get_all_by_label("Use this prompt").next().unwrap().click();
+    harness.get_by_label_contains("Use prompt 1:").click();
     harness.run();
     assert_eq!(harness.state().session.draft().prompt, "a red fox in fresh snow, loose watercolor");
     assert_eq!(harness.state().ui.page, Page::Create);
@@ -119,6 +119,10 @@ fn the_director_starts_with_the_typed_goal_and_budget_and_reports_back() {
     retype(&mut harness, "What the director should achieve, e.g. a poster for a jazz night, three strong options", "a jazz night poster");
     retype(&mut harness, "Credit budget", "35");
     harness.get_by_label("Start the director").click();
+    harness.run();
+    // 35 credits is above the default ask-before amount: nothing starts before the yes.
+    assert!(!harness.state().session.claude().director.running, "the budget is confirmed first");
+    harness.get_by_label("Spend and generate").click();
     harness.run();
     assert_eq!(harness.state().session.claude().director.goal, "a jazz night poster");
     until(&mut harness, |app| !app.session.claude().director.running);

@@ -59,9 +59,13 @@ fn a_failed_job_offers_retry_and_retrying_queues_it_again() {
     harness.get_by_label_contains("Retry job").click();
     settle(&mut harness);
     let jobs = harness.state().session.jobs();
-    assert_eq!(jobs.len(), 2, "the failed job stays and a new one is queued");
-    let again = jobs.last().expect("two jobs");
+    assert_eq!(jobs.len(), 1, "the new job replaces the failed one");
+    let again = jobs.last().expect("one job");
     assert_ne!(again.id, failed.id);
     assert_eq!(again.request, failed.request, "the same request is sent again");
     assert!(matches!(again.state, JobState::Queued), "{:?}", again.state);
+    // A second click (a double click) finds nothing left to retry: it cannot pay twice.
+    assert!(harness.query_by_label_contains("Retry job").is_none(), "the Retry button is gone");
+    assert!(harness.state_mut().run(c::QUEUE_RETRY, json!({"id": failed.id.0})).is_none());
+    assert_eq!(harness.state().session.jobs().len(), 1);
 }

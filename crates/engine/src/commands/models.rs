@@ -79,11 +79,18 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         PROFILE_ADD,
         "Add account…",
         "Account",
-        "Adds a Supermachine account (the key goes into the system keychain) and switches to it.",
-        "{name, key}",
+        "Adds a Supermachine account (the key goes into the system keychain) and switches to it. With verify, Supermachine is asked first and a rejected key is not stored (the answer is a task).",
+        "{name, key, verify?}",
         add_profile,
     ),
-    spec(PROFILE_SET_KEY, "Change API key", "Account", "Replaces the API key of a profile.", "{id?, key}", set_key),
+    spec(
+        PROFILE_SET_KEY,
+        "Change API key",
+        "Account",
+        "Replaces the API key of a profile. With verify, Supermachine is asked first (the answer is a task).",
+        "{id?, key, verify?}",
+        set_key,
+    ),
     spec(PROFILE_SWITCH, "Switch account", "Account", "Makes another profile the active one.", "{id}", switch_profile),
     spec(PROFILE_RENAME, "Rename account", "Account", "Renames a profile.", "{id?, name}", rename_profile),
     spec(PROFILE_REMOVE, "Remove account", "Account", "Removes a profile and deletes its key from the keychain.", "{id}", remove_profile),
@@ -317,17 +324,78 @@ fn valid_key(command: &'static str, key: &str) -> Result<String, CommandError> {
     Ok(key)
 }
 
+/// Asks Supermachine whether it accepts `key` (on a worker); the task's answer stores it.
+fn start_key_check(session: &mut Session, profile: Option<String>, name: String, key: String) -> Result<Value, CommandError> {
+    let api = session.services.api.clone();
+    let id = session.start_task(TaskKind::KeyCheck, "Checking the API key", move |_| {
+        api.check_key(&key).map(|account| TaskOutput::KeyChecked { profile, name, key, account }).map_err(|error| match error {
+            superimage_api::ApiError::Unauthorized => {
+                "Supermachine does not accept this key. Copy it again from supermachine.art → Profile → API.".to_owned()
+            }
+            other => other.to_string(),
+        })
+    });
+    Ok(json!({ "task": id }))
+}
+
+/// A checked key arrived: store it, unless the dialog that asked was cancelled meanwhile.
+pub(crate) fn key_checked(
+    session: &mut Session,
+    task: crate::tasks::TaskId,
+    profile: Option<String>,
+    name: String,
+    key: String,
+    account: Account,
+) -> Result<Value, String> {
+    if session.tasks.get(&task).is_some_and(|record| record.cancel.load(std::sync::atomic::Ordering::Relaxed)) {
+        return Err("Cancelled; the key was not stored.".into());
+    }
+    let id = match profile {
+        None => store_profile(session, name, &key).map_err(|error| error.to_string())?,
+        Some(id) => {
+            store_key(session, &id, &key).map_err(|error| error.to_string())?;
+            id
+        }
+    };
+    if id == session.active_profile_id() {
+        session.apply_key();
+        account_loaded(session, &id, account);
+        if session.catalog_is_stale() {
+            refresh_models(session, &Value::Null).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(json!({ "id": id }))
+}
+
+fn store_profile(session: &mut Session, name: String, key: &str) -> Result<String, CommandError> {
+    let id = superimage_platform::random_id();
+    session.services.keys.set(&id, key).map_err(|error| CommandError::Failed(format!("Couldn't store the key: {error}")))?;
+    let mut settings = session.settings.clone();
+    settings.profiles.push(Profile { id: id.clone(), name, email: String::new(), key_hint: key_hint(key) });
+    settings.active_profile = id.clone();
+    session.set_settings(settings);
+    Ok(id)
+}
+
+fn store_key(session: &mut Session, id: &str, key: &str) -> Result<(), CommandError> {
+    session.services.keys.set(id, key).map_err(|error| CommandError::Failed(format!("Couldn't store the key: {error}")))?;
+    let mut settings = session.settings.clone();
+    if let Some(profile) = settings.profiles.iter_mut().find(|profile| profile.id == id) {
+        profile.key_hint = key_hint(key);
+    }
+    session.set_settings(settings);
+    Ok(())
+}
+
 fn add_profile(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let p = Params::new(PROFILE_ADD, params);
     let key = valid_key(PROFILE_ADD, &p.str("key")?)?;
     let name =
         p.opt_str("name")?.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| format!("Account {}", session.settings.profiles.len() + 1));
-    let id = superimage_platform::random_id();
-    session.services.keys.set(&id, &key).map_err(|error| CommandError::Failed(format!("Couldn't store the key: {error}")))?;
-    let mut settings = session.settings.clone();
-    settings.profiles.push(Profile { id: id.clone(), name, email: String::new(), key_hint: key_hint(&key) });
-    settings.active_profile = id.clone();
-    session.set_settings(settings);
+    if p.bool_or("verify", false)? {
+        return start_key_check(session, None, name, key);
+    }
+    let id = store_profile(session, name, &key)?;
     session.apply_key();
     refresh_account(session, &Value::Null)?;
     if session.catalog_is_stale() {
@@ -349,12 +417,10 @@ fn set_key(session: &mut Session, params: &Value) -> Result<Value, CommandError>
     let p = Params::new(PROFILE_SET_KEY, params);
     let id = profile_id(session, &p)?;
     let key = valid_key(PROFILE_SET_KEY, &p.str("key")?)?;
-    session.services.keys.set(&id, &key).map_err(|error| CommandError::Failed(format!("Couldn't store the key: {error}")))?;
-    let mut settings = session.settings.clone();
-    if let Some(profile) = settings.profiles.iter_mut().find(|profile| profile.id == id) {
-        profile.key_hint = key_hint(&key);
+    if p.bool_or("verify", false)? {
+        return start_key_check(session, Some(id), String::new(), key);
     }
-    session.set_settings(settings);
+    store_key(session, &id, &key)?;
     if id == session.active_profile_id() {
         session.apply_key();
         refresh_account(session, &Value::Null)?;
@@ -368,7 +434,6 @@ fn switch_profile(session: &mut Session, params: &Value) -> Result<Value, Comman
     settings.active_profile = id;
     session.set_settings(settings);
     session.apply_key();
-    session.cloud = crate::CloudState::default();
     if session.has_key() {
         refresh_account(session, &Value::Null)?;
     }
@@ -399,6 +464,10 @@ fn remove_profile(session: &mut Session, params: &Value) -> Result<Value, Comman
     }
     session.set_settings(settings);
     session.apply_key();
+    // Another profile may have become the active one: show its balance.
+    if session.has_key() {
+        refresh_account(session, &Value::Null)?;
+    }
     Ok(Value::Null)
 }
 

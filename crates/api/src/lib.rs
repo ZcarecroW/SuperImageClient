@@ -74,6 +74,9 @@ pub trait Api: Send + Sync {
     fn rate_status(&self) -> RateStatus;
 
     fn account(&self) -> Result<Account, ApiError>;
+    /// The account `key` belongs to, asked with that key instead of the current one: whether
+    /// Supermachine accepts a key before it is stored. One request, no retries.
+    fn check_key(&self, key: &str) -> Result<Account, ApiError>;
     fn models(&self, list: ModelList) -> Result<Vec<Model>, ApiError>;
     fn gem_models(&self) -> Result<Vec<Model>, ApiError>;
     fn model_categories(&self) -> Result<Vec<Category>, ApiError>;

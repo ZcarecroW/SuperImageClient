@@ -237,9 +237,10 @@ impl<'a> Params<'a> {
 }
 
 /// Folds a finished task's output into the session and returns the JSON for scripts.
-pub(crate) fn apply_task_output(session: &mut Session, id: TaskId, output: TaskOutput) -> Value {
-    match output {
+pub(crate) fn apply_task_output(session: &mut Session, id: TaskId, output: TaskOutput) -> Result<Value, String> {
+    Ok(match output {
         TaskOutput::Account { profile_id, account } => models::account_loaded(session, &profile_id, account),
+        TaskOutput::KeyChecked { profile, name, key, account } => return models::key_checked(session, id, profile, name, key, account),
         TaskOutput::Catalog { images, videos, categories } => models::catalog_loaded(session, images, videos, categories),
         TaskOutput::Loras { model, loras } => {
             let answer = json!({"model": model, "loras": loras});
@@ -251,6 +252,8 @@ pub(crate) fn apply_task_output(session: &mut Session, id: TaskId, output: TaskO
             session.catalog.characters.insert(model, characters);
             answer
         }
+        // A listing cancelled by an account change belongs to the previous account.
+        TaskOutput::Folders(_) | TaskOutput::CloudImages { .. } if cancelled(session, id) => return Err("The account changed meanwhile.".into()),
         TaskOutput::Folders(folders) => cloud::folders_loaded(session, folders),
         TaskOutput::CloudImages { folder, page } => cloud::images_loaded(session, folder, page),
         TaskOutput::Described { text } => generate::described(session, id, text),
@@ -261,7 +264,11 @@ pub(crate) fn apply_task_output(session: &mut Session, id: TaskId, output: TaskO
             value
         }
         other => claude::apply(session, id, other),
-    }
+    })
+}
+
+fn cancelled(session: &Session, id: TaskId) -> bool {
+    session.tasks.get(&id).is_some_and(|task| task.cancel.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 /// Records why a task failed where its panel looks.
@@ -276,6 +283,8 @@ pub(crate) fn task_failed(session: &mut Session, kind: Option<&TaskKind>, error:
         }
         Some(TaskKind::ClaudeCheck) => session.claude.status = Some(Err(error.to_owned())),
         Some(TaskKind::Account) => session.account_error = Some(error.to_owned()),
+        // The dialog that asked shows it next to the key.
+        Some(TaskKind::KeyCheck) => {}
         Some(TaskKind::Cloud) => session.cloud.error = Some(error.to_owned()),
         Some(TaskKind::Catalog) => session.notice(crate::Notice::error("Couldn't load the models", error)),
         _ => session.notice(crate::Notice::error("Something failed", error)),

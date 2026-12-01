@@ -21,22 +21,14 @@ pub fn temp_dir() -> PathBuf {
     dir
 }
 
+/// A session as on the very first start: no account, no key.
+pub fn without_key() -> Session {
+    Session::open(services())
+}
+
 /// A session with an account, the mock catalog, and `images` finished generations.
 pub fn with_images(images: usize) -> Session {
-    let dir = temp_dir();
-    let root = dir.join("library");
-    let services = Services {
-        api: Arc::new(MockApi::new()),
-        library: Arc::new(Library::open(&root, &library_database(&root)).unwrap()),
-        claude: Arc::new(MockClaude::default()),
-        keys: Arc::new(MemoryKeyStore::default()),
-        config_dir: dir.join("config"),
-        data_dir: dir.join("data"),
-        cli_exe: None,
-        persist: false,
-        background: false,
-    };
-    let mut session = Session::open(services);
+    let mut session = Session::open(services());
     session.execute(c::PROFILE_ADD, &json!({"name": "Test", "key": "sk-test-123456"})).unwrap();
     settle(&mut session);
     if images > 0 {
@@ -51,6 +43,22 @@ pub fn with_images(images: usize) -> Session {
         }
     }
     session
+}
+
+fn services() -> Services {
+    let dir = temp_dir();
+    let root = dir.join("library");
+    Services {
+        api: Arc::new(MockApi::new()),
+        library: Arc::new(Library::open(&root, &library_database(&root)).unwrap()),
+        claude: Arc::new(MockClaude::default()),
+        keys: Arc::new(MemoryKeyStore::default()),
+        config_dir: dir.join("config"),
+        data_dir: dir.join("data"),
+        cli_exe: None,
+        persist: false,
+        background: false,
+    }
 }
 
 pub fn settle(session: &mut Session) {

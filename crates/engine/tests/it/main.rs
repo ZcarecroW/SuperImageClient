@@ -241,6 +241,68 @@ fn claude_ideas_land_in_the_state_and_one_can_be_used_in_the_form() {
 }
 
 #[test]
+fn a_checked_key_is_stored_only_when_supermachine_accepts_it() {
+    let dir = temp_dir();
+    let mut session = Session::open(services(&dir, Arc::new(MockApi::new()), Arc::new(MockClaude::default())));
+    let task = |answer: Value| superimage_engine::TaskId(answer["task"].as_u64().unwrap());
+
+    let refused = task(session.execute(c::PROFILE_ADD, &json!({"name": "Bad", "key": "sk-bad-000000", "verify": true})).unwrap());
+    settle(&mut session);
+    assert!(matches!(&session.task(refused).unwrap().outcome, Some(Err(error)) if error.contains("does not accept")));
+    assert!(session.settings().profiles.is_empty(), "a refused key leaves no profile behind");
+    assert!(!session.has_key());
+
+    let accepted = task(session.execute(c::PROFILE_ADD, &json!({"name": "Good", "key": "sk-good-000000", "verify": true})).unwrap());
+    settle(&mut session);
+    assert!(matches!(&session.task(accepted).unwrap().outcome, Some(Ok(_))));
+    assert_eq!(session.settings().profiles.len(), 1);
+    assert!(session.has_key() && session.account().is_some(), "the accepted key is active and its account known");
+
+    // A dialog cancelled while the check runs: the key must not be stored.
+    let cancelled = task(session.execute(c::PROFILE_ADD, &json!({"name": "Late", "key": "sk-late-000000", "verify": true})).unwrap());
+    session.cancel_task(cancelled);
+    settle(&mut session);
+    assert_eq!(session.settings().profiles.len(), 1, "the cancelled key was not added");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn removing_the_active_account_moves_to_the_next_and_drops_the_old_error() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    let first = session.active_profile_id();
+    session.execute(c::PROFILE_ADD, &json!({"name": "Broken", "key": "sk-bad-000000"})).unwrap();
+    settle(session);
+    let broken = session.active_profile_id();
+    assert_ne!(broken, first);
+    assert!(session.account_error().is_some(), "the refused key shows an error");
+    session.execute(c::PROFILE_REMOVE, &json!({"id": broken})).unwrap();
+    settle(session);
+    assert_eq!(session.active_profile_id(), first);
+    assert!(session.account_error().is_none(), "the removed account's error is gone");
+    assert!(session.account().is_some(), "the remaining account's balance is loaded");
+}
+
+#[test]
+fn another_account_starts_with_an_empty_cloud_gallery_and_late_listings_are_dropped() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    session.execute(c::CLOUD_FOLDERS, &Value::Null).unwrap();
+    settle(session);
+    assert!(session.cloud().folders_loaded);
+    let epoch = session.cloud_epoch();
+    // A listing still on its way when the account changes belongs to the old account. (Added
+    // without the check, the switch happens before the listing's answer is applied.)
+    session.execute(c::CLOUD_FOLDERS, &Value::Null).unwrap();
+    session.execute(c::PROFILE_ADD, &json!({"name": "Second", "key": "sk-second-000000"})).unwrap();
+    assert!(!session.cloud().folders_loaded, "the switch empties the gallery");
+    settle(session);
+    assert_eq!(session.settings().profiles.len(), 2);
+    assert!(!session.cloud().folders_loaded, "the old account's folders are gone");
+    assert!(session.cloud_epoch() > epoch, "pages see the change");
+}
+
+#[test]
 fn what_claude_costs_adds_up_over_the_session() {
     let mut fixture = fixture();
     let answer = |cost: f64| superimage_claude::ClaudeResponse {

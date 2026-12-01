@@ -210,7 +210,6 @@ fn start_check(app: &mut App, ctx: &egui::Context, automatic: bool) {
             app.updater.state = UpdateState::Checking;
             app.updater.inbox = Some(receiver);
             app.updater.automatic = automatic;
-            app.run(c::SETTINGS_UPDATE, json!({"patch": {"updates": {"lastCheck": now_secs()}}}));
         }
         Err(error) => app.updater.state = UpdateState::Failed(format!("Couldn't start the update check: {error}")),
     }
@@ -218,6 +217,10 @@ fn start_check(app: &mut App, ctx: &egui::Context, automatic: bool) {
 
 fn checked(app: &mut App, result: Result<Option<Release>, String>) {
     let automatic = app.updater.automatic;
+    // Only an answer counts as a check: offline at the start, the next start tries again.
+    if result.is_ok() {
+        app.run(c::SETTINGS_UPDATE, json!({"patch": {"updates": {"lastCheck": now_secs()}}}));
+    }
     match result {
         Ok(Some(release)) if updates::is_newer(CURRENT_VERSION, &release.tag) => {
             let skipped = app.session.settings().updates.skipped_version.clone();

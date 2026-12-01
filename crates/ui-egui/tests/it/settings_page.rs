@@ -79,7 +79,7 @@ fn a_claude_feature_is_switched_on_and_gets_its_own_model() {
 fn renaming_a_profile_through_the_dialog_renames_it() {
     let mut harness = on_section(Section::Accounts);
     let id = harness.state().session.active_profile_id();
-    harness.get_by_label("Rename…").click();
+    harness.get_by_label("Rename Test…").click();
     harness.run();
     assert!(harness.state().dialog.is_some(), "the dialog opened");
     retype(&mut harness, "Account name", "Studio account");
@@ -93,7 +93,7 @@ fn renaming_a_profile_through_the_dialog_renames_it() {
 #[test]
 fn removing_a_profile_asks_first() {
     let mut harness = on_section(Section::Accounts);
-    harness.get_by_label("Remove…").click();
+    harness.get_by_label("Remove Test…").click();
     harness.run();
     assert_eq!(harness.state().session.settings().profiles.len(), 1, "one click only asks");
     harness.get_by_label("Remove account").click();

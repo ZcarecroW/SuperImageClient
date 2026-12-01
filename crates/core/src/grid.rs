@@ -87,7 +87,7 @@ pub struct GridPlan {
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 pub enum GridError {
-    #[error("Give the X axis at least one value.")]
+    #[error("Choose what the columns compare and give at least one value.")]
     NoAxis,
     #[error("\"{value}\" is not a valid {axis} value.")]
     BadValue { axis: &'static str, value: String },

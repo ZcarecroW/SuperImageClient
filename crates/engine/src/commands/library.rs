@@ -72,7 +72,13 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         "{ids?, path}",
         export_zip,
     ),
-    spec(LIBRARY_CONTACT_SHEET, "Export contact sheet", "Writes the images as one PNG grid.", "{ids?, path, columns?, cell?}", contact_sheet),
+    spec(
+        LIBRARY_CONTACT_SHEET,
+        "Export contact sheet",
+        "Writes the images as one PNG grid (cells: ids in grid order, null for an empty cell).",
+        "{ids? | cells?, path, columns?, cell?}",
+        contact_sheet,
+    ),
     CommandSpec {
         query: true,
         ..spec(LIBRARY_LINEAGE, "Show family", "The image's ancestors and descendants (upscales, edits, variations).", "{id?}", lineage)
@@ -268,13 +274,18 @@ fn export_zip(session: &mut Session, params: &Value) -> Result<Value, CommandErr
 
 fn contact_sheet(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let p = Params::new(LIBRARY_CONTACT_SHEET, params);
-    let ids = p.images("ids", session)?;
+    // `cells` lays a comparison grid out cell by cell (null: an empty cell); otherwise `ids`.
+    let cells: Vec<Option<ImageId>> = match p.get("cells") {
+        Some(Value::Array(items)) => items.iter().map(|item| item.as_i64().map(ImageId)).collect(),
+        Some(_) => return Err(CommandError::BadParam { command: LIBRARY_CONTACT_SHEET, name: "cells", expected: "an array of image ids or null" }),
+        None => p.images("ids", session)?.into_iter().map(Some).collect(),
+    };
     let path = PathBuf::from(p.str("path")?);
-    let columns = p.opt_u64("columns")?.unwrap_or_else(|| (ids.len() as f64).sqrt().ceil() as u64).clamp(1, 16) as u32;
+    let columns = p.opt_u64("columns")?.unwrap_or_else(|| (cells.len() as f64).sqrt().ceil() as u64).clamp(1, 64) as u32;
     let cell = p.opt_u64("cell")?.unwrap_or(512).clamp(64, 2048) as u32;
     let library = session.services.library.clone();
     let id = session.start_task(TaskKind::Other("export".into()), "Exporting a contact sheet", move |_| {
-        let png = library.contact_sheet(&ids, columns, cell).map_err(|error| error.to_string())?;
+        let png = library.contact_sheet_cells(&cells, columns, cell).map_err(|error| error.to_string())?;
         superimage_platform::write_atomic(&path, &png).map_err(|error| format!("Couldn't write {}: {error}", path.display()))?;
         Ok(TaskOutput::Done(json!({ "written": path })))
     });

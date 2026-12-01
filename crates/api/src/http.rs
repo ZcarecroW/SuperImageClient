@@ -302,6 +302,16 @@ impl Api for HttpApi {
         self.get("/user", &[])
     }
 
+    fn check_key(&self, key: &str) -> Result<Account, ApiError> {
+        let key = key.trim();
+        if key.is_empty() || key.chars().any(|c| !c.is_ascii_graphic()) {
+            return Err(invalid("The API key contains spaces or characters that cannot be sent. Copy it again.".into()));
+        }
+        self.wait_for_budget(Method::Get);
+        let url = format!("{}/user", self.base);
+        decode(&self.send(Method::Get, &url, "/user", &[], None, key)?, "/user")
+    }
+
     fn models(&self, list: ModelList) -> Result<Vec<Model>, ApiError> {
         match list {
             ModelList::Images => self.all_pages("/models", &[]),

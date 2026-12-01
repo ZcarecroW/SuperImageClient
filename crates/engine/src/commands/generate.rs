@@ -440,6 +440,14 @@ fn retry(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     }
     let cost: Cost = jobs.iter().map(|job| job.estimate.cost).sum();
     guard(session, QUEUE_RETRY, cost, params.get("confirm").and_then(Value::as_bool).unwrap_or(false))?;
+    // The new jobs replace the failed ones: a second click finds nothing left to retry, so a
+    // double click cannot pay twice.
+    let retried: Vec<JobId> = jobs.iter().map(|job| job.id).collect();
+    {
+        let mut queue = session.shared.queue();
+        queue.jobs.retain(|job| !retried.contains(&job.id));
+        queue.dirty = true;
+    }
     let fresh: Vec<Job> = jobs.into_iter().map(|job| Job { state: JobState::Queued, attempts: 0, created_at: now_millis(), ..job }).collect();
     let new_ids = session.queue_jobs(fresh);
     Ok(json!({ "jobs": new_ids }))

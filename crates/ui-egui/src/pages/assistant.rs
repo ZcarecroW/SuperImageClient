@@ -327,7 +327,9 @@ fn ideas(app: &mut App, ui: &mut Ui, t: &Tokens) {
             if !idea.notes.is_empty() {
                 widgets::faint(ui, &idea.notes);
             }
-            if widgets::button(ui, "Use this prompt", Variant::Secondary).on_hover_text("Puts it into the Create form.").clicked()
+            if widgets::named(widgets::button(ui, "Use this prompt", Variant::Secondary), &format!("Use prompt {}: {}", index + 1, idea.title))
+                .on_hover_text("Puts it into the Create form.")
+                .clicked()
                 && app.run(c::CLAUDE_APPLY, json!({"what": "idea", "index": index})).is_some()
             {
                 app.go(Page::Create);
@@ -754,7 +756,12 @@ fn tagging(app: &mut App, ui: &mut Ui, t: &Tokens) {
     );
     ui.add_space(t.space.item);
     let busy = app.session.busy(&TaskKind::Claude(ClaudeTask::Tagging));
-    let label = format!("Tag {} picture{}", ids.len(), if ids.len() == 1 { "" } else { "s" });
+    // One run tags at most 100 pictures (the engine's limit): the button says so.
+    let label = match ids.len() {
+        1 => "Tag 1 picture".to_owned(),
+        n if n > 100 => format!("Tag the first 100 of {n} pictures"),
+        n => format!("Tag {n} pictures"),
+    };
     ui.horizontal(|ui| {
         if primary(ui, !busy && !ids.is_empty(), &label, Some("Choose pictures first.")) {
             let raw: Vec<i64> = ids.iter().map(|id| id.0).collect();

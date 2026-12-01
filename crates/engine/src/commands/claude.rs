@@ -186,19 +186,25 @@ fn model_brief(session: &Session) -> ModelBrief {
     }
 }
 
-/// Starts one Claude request for `task` on a worker; `finish` turns the answer into output.
+/// Starts one Claude request for `task` on a worker; `finish` turns the answer into output. The
+/// `images` are read and downscaled on the worker too.
 fn start(
     session: &mut Session,
     task: ClaudeTask,
     label: &str,
     prepared: Prepared,
-    images: Vec<Attachment>,
+    images: Vec<ImageId>,
     finish: impl FnOnce(ClaudeResponse) -> Result<TaskOutput, String> + Send + 'static,
 ) -> Result<Value, CommandError> {
-    let request = request_for(session, task, prepared, images);
+    let mut request = request_for(session, task, prepared, Vec::new());
     let runner = session.services.claude.clone();
+    let library = session.services.library.clone();
+    let max_side = session.settings.claude.image_max_side;
     session.claude.clear_error(task);
     let id = session.start_task(TaskKind::Claude(task), label, move |cancel| {
+        for image in images {
+            request.images.push(attachment(&library, image, max_side)?);
+        }
         let response = runner.run(&request, &cancel).map_err(|error| error.to_string())?;
         finish(response)
     });
@@ -261,11 +267,11 @@ fn translate(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
     })
 }
 
-/// A library image downscaled for Claude (fewer tokens), as an attachment.
-fn attachment(session: &Session, id: ImageId) -> Result<Attachment, CommandError> {
-    let bytes = session.library().read_file(id).map_err(|error| CommandError::Failed(error.to_string()))?;
-    let jpeg = superimage_library::downscale_jpeg(&bytes, session.settings.claude.image_max_side, 85)
-        .map_err(|error| CommandError::Failed(error.to_string()))?;
+/// A library image downscaled for Claude (fewer tokens), as an attachment. Reads and re-encodes
+/// the file: call it on a worker, never in a command.
+fn attachment(library: &superimage_library::Library, id: ImageId, max_side: u32) -> Result<Attachment, String> {
+    let bytes = library.read_file(id).map_err(|error| format!("Image #{id}: {error}"))?;
+    let jpeg = superimage_library::downscale_jpeg(&bytes, max_side, 85).map_err(|error| format!("Image #{id}: {error}"))?;
     Ok(Attachment { media_type: "image/jpeg".into(), base64: base64::engine::general_purpose::STANDARD.encode(jpeg) })
 }
 
@@ -296,8 +302,7 @@ fn critique(session: &mut Session, params: &Value) -> Result<Value, CommandError
         image.params.get("steps").map(Value::to_string).unwrap_or_default()
     );
     let prepared = tasks::critique(&intent, &image.prompt, &image.negative_prompt, &brief, &settings);
-    let attachment = attachment(session, id)?;
-    start(session, ClaudeTask::Critique, "Reviewing the image", prepared, vec![attachment], move |response| {
+    start(session, ClaudeTask::Critique, "Reviewing the image", prepared, vec![id], move |response| {
         tasks::parse_critique(structured(&response)?)
             .map(|critique| TaskOutput::Critique { image: id, critique })
             .ok_or_else(|| "Claude returned no review.".into())
@@ -311,22 +316,30 @@ fn tag(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let images = session.library().get_many(&ids).map_err(|error| CommandError::Failed(error.to_string()))?;
     let mut work = Vec::new();
     for image in images.into_iter().filter(|image| !image.is_video()) {
-        let attachment = attachment(session, image.id)?;
         let prepared = tasks::tagging(&image.prompt, &existing);
-        work.push((image.id, request_for(session, ClaudeTask::Tagging, prepared, vec![attachment])));
+        work.push((image.id, request_for(session, ClaudeTask::Tagging, prepared, Vec::new())));
     }
     if work.is_empty() {
         return Err(CommandError::Failed("There are no images to tag (videos are skipped).".into()));
     }
     let runner = session.services.claude.clone();
     let library = session.services.library.clone();
+    let max_side = session.settings.claude.image_max_side;
     session.claude.clear_error(ClaudeTask::Tagging);
     let id = session.start_task(TaskKind::Claude(ClaudeTask::Tagging), &format!("Tagging {} image(s)", work.len()), move |cancel| {
         let mut done = Vec::new();
         let mut failed = 0;
-        for (image, request) in work {
+        for (image, mut request) in work {
             if cancel.load(Ordering::Relaxed) {
                 break;
+            }
+            // Read here, on the worker: up to 100 files. One unreadable file is one failure.
+            match attachment(&library, image, max_side) {
+                Ok(attached) => request.images = vec![attached],
+                Err(_) => {
+                    failed += 1;
+                    continue;
+                }
             }
             match runner.run(&request, &cancel).ok().and_then(|response| response.structured.as_ref().and_then(tasks::parse_tagging)) {
                 Some(tagging) => {
@@ -435,7 +448,7 @@ fn chat(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
         if !session.settings.claude.is_enabled(ClaudeTask::Critique) {
             return Err(CommandError::Failed("Sending images to Claude is off. Switch on \"Critique image\" in Settings → Claude.".into()));
         }
-        images.push(attachment(session, id)?);
+        images.push(id);
         context.push_str(&format!("\nThe attached image is library image #{id}."));
     }
     session.claude.chat.push(ChatMessage { role: "user".into(), text: message });
@@ -459,7 +472,8 @@ fn director(session: &mut Session, params: &Value) -> Result<Value, CommandError
             "The creative director needs superimage-cli next to the app (it is the agent's MCP server). Reinstall the app.".into(),
         ));
     };
-    super::generate::guard(session, CLAUDE_DIRECTOR, superimage_core::Cost::credits(budget), true)?;
+    // Its budget is what it may spend: above the ask-before amount, the user confirms it first.
+    super::generate::guard(session, CLAUDE_DIRECTOR, superimage_core::Cost::credits(budget), p.bool_or("confirm", false)?)?;
     let briefs: Vec<ModelBrief> =
         session.catalog.models.iter().filter(|model| model.kind() != ModelKind::Video).map(|model| tasks::brief(model, None)).collect();
     let prepared = tasks::director(&goal, budget, max_images, &briefs, review);

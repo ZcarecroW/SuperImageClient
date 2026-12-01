@@ -311,20 +311,23 @@ fn number_field(app: &mut App, ui: &mut Ui, key: &str, label: &str, value: f64, 
     saved
 }
 
-/// A text field that saves when it is left (or Enter). Returns the new text.
+/// A text field that saves as it is typed (leaving by the section list or the rail draws no
+/// "lost focus" frame, so saving only then would lose the text). The draft keeps what was typed
+/// (spaces at the end too) while the field has focus. Returns the new, trimmed text.
 fn text_setting(app: &mut App, ui: &mut Ui, key: &str, label: &str, value: &str, width: f32) -> Option<String> {
     let mut text = app.settings.drafts.get(key).cloned().unwrap_or_else(|| value.to_owned());
     let response = widgets::text_field(ui, &mut text, label, width);
+    let mut saved = None;
     if response.changed() {
         app.settings.drafts.insert(key.to_owned(), text.clone());
+        if text.trim() != value.trim() {
+            saved = Some(text.trim().to_owned());
+        }
     }
     if response.lost_focus() {
         app.settings.drafts.remove(key);
-        if text.trim() != value.trim() {
-            return Some(text.trim().to_owned());
-        }
     }
-    None
+    saved
 }
 
 /// What a settings slider shows.
@@ -423,10 +426,13 @@ fn accounts(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 });
             } else {
                 ui.horizontal(|ui| {
-                    if !is_active && widgets::button(ui, "Switch to this account", Variant::Secondary).clicked() {
+                    if !is_active
+                        && widgets::named(widgets::button(ui, "Switch to this account", Variant::Secondary), &format!("Switch to {}", profile.name))
+                            .clicked()
+                    {
                         app.run(c::PROFILE_SWITCH, json!({"id": profile.id}));
                     }
-                    if widgets::button(ui, "Rename…", Variant::Ghost).clicked() {
+                    if widgets::named(widgets::button(ui, "Rename…", Variant::Ghost), &format!("Rename {}…", profile.name)).clicked() {
                         app.dialog = Some(crate::app::Dialog::Text {
                             title: "Rename account".into(),
                             label: "Account name".into(),
@@ -436,10 +442,11 @@ fn accounts(app: &mut App, ui: &mut Ui, t: &Tokens) {
                             extra: json!({"id": profile.id}),
                         });
                     }
-                    if widgets::button(ui, "Change key…", Variant::Ghost).clicked() {
+                    if widgets::named(widgets::button(ui, "Change key…", Variant::Ghost), &format!("Change the key of {}…", profile.name)).clicked()
+                    {
                         app.dialog = Some(crate::app::Dialog::ChangeKey { profile: profile.id.clone(), key: String::new() });
                     }
-                    if widgets::button(ui, "Remove…", Variant::Ghost).clicked() {
+                    if widgets::named(widgets::button(ui, "Remove…", Variant::Ghost), &format!("Remove {}…", profile.name)).clicked() {
                         app.settings.confirm_remove = Some(profile.id.clone());
                     }
                 });
@@ -780,10 +787,9 @@ fn claude(app: &mut App, ui: &mut Ui, t: &Tokens) {
     ui.add_space(t.space.item);
     ui.horizontal(|ui| {
         widgets::hud(ui, "House style");
-        widgets::info(ui, "Added to every prompt Claude writes: a look you always want, words to avoid, how long prompts should be. Saved when you leave the field.");
+        widgets::info(ui, "Added to every prompt Claude writes: a look you always want, words to avoid, how long prompts should be.");
     });
-    let key = "claude-house-style";
-    let mut text = app.settings.drafts.get(key).cloned().unwrap_or_else(|| settings.house_style.clone());
+    let mut text = settings.house_style.clone();
     let response = widgets::text_area(
         ui,
         &mut text,
@@ -791,14 +797,9 @@ fn claude(app: &mut App, ui: &mut Ui, t: &Tokens) {
         3,
         egui::Id::unique("settings-house-style"),
     );
+    // Saved as it is typed: see `text_setting`.
     if response.changed() {
-        app.settings.drafts.insert(key.to_owned(), text.clone());
-    }
-    if response.lost_focus() {
-        app.settings.drafts.remove(key);
-        if text != settings.house_style {
-            patch(app, json!({"claude": {"houseStyle": text}}));
-        }
+        patch(app, json!({"claude": {"houseStyle": text}}));
     }
 }
 
@@ -895,16 +896,17 @@ fn model_cell(app: &mut App, ui: &mut Ui, task: ClaudeTask, current: &ClaudeTask
     if custom {
         let mut text = app.settings.drafts.get(&draft_key).cloned().unwrap_or_else(|| if alias { String::new() } else { current.model.clone() });
         let response = widgets::text_field(ui, &mut text, &format!("Model name for {}", task.label()), CUSTOM_MODEL_FIELD)
-            .on_hover_text("A full model name, e.g. claude-sonnet-4-5. Saved when you leave the field.");
+            .on_hover_text("A full model name, e.g. claude-sonnet-4-5.");
+        // Saved as it is typed: see `text_setting`.
         if response.changed() {
             app.settings.drafts.insert(draft_key.clone(), text.clone());
-        }
-        if response.lost_focus() {
-            app.settings.drafts.remove(&draft_key);
             let name = text.trim().to_owned();
             if !name.is_empty() && name != current.model {
                 save_task(app, task, |task| task.model = name);
             }
+        }
+        if response.lost_focus() {
+            app.settings.drafts.remove(&draft_key);
         }
     }
 }

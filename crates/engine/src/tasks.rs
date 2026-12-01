@@ -24,6 +24,14 @@ pub(crate) enum TaskOutput {
         profile_id: String,
         account: Account,
     },
+    /// Supermachine accepted `key`: store it as a new profile (`profile` = `None`) or as the
+    /// new key of `profile`.
+    KeyChecked {
+        profile: Option<String>,
+        name: String,
+        key: String,
+        account: Account,
+    },
     Catalog {
         images: Vec<Model>,
         videos: Vec<Model>,
@@ -76,6 +84,8 @@ pub(crate) enum TaskOutput {
 #[serde(tag = "kind", content = "detail", rename_all = "camelCase")]
 pub enum TaskKind {
     Account,
+    /// A new API key is being checked before it is stored.
+    KeyCheck,
     Catalog,
     Loras(RemoteId),
     Characters(RemoteId),

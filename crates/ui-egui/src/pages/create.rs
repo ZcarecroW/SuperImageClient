@@ -24,6 +24,9 @@ const FEED_GAP: f32 = 6.0;
 /// Room the floating prompt box keeps below the feed.
 const PROMPT_ROOM: f32 = 170.0;
 
+/// Form revision, catalog time, settings revision.
+type EstimateKey = (u64, i64, u64);
+
 #[derive(Default)]
 pub struct CreatePage {
     pub model_picker: bool,
@@ -38,7 +41,8 @@ pub struct CreatePage {
     grid_x: Option<String>,
     grid_y: Option<String>,
     /// The cost line for the current form, by workspace revision.
-    estimate: Option<(u64, i64, Result<String, String>)>,
+    /// The price line and what it was computed from: form revision, catalog time, settings revision.
+    estimate: Option<(EstimateKey, Result<String, String>)>,
     feed: Option<(u64, Vec<LibraryImage>)>,
 }
 
@@ -152,7 +156,16 @@ fn model_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
                     }
                     None => {
                         ui.label(RichText::new("No model chosen").family(theme::semibold()));
-                        widgets::faint(ui, if app.session.catalog().is_empty() { "Loading the catalog…" } else { "Click to choose" });
+                        let hint = if !app.session.has_key() {
+                            "Add an API key to load the models"
+                        } else if app.session.busy(&TaskKind::Catalog) {
+                            "Loading the catalog…"
+                        } else if app.session.catalog().is_empty() {
+                            "Not loaded: Models → Refresh models"
+                        } else {
+                            "Click to choose"
+                        };
+                        widgets::faint(ui, hint);
                     }
                 });
             });
@@ -666,10 +679,11 @@ fn batch_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
         ui,
         "Variations",
         Some(
-            "Write {red|green|blue} for alternatives or __name__ for a wildcard list (Snippets). Every combination makes every pairing once; Random draws a number of prompts.",
+            "Write {red|green|blue} for alternatives or __name__ for a wildcard list (Snippets). All makes every combination once; Sample draws a number of them at random.",
         ),
         |ui, _| {
-            for (mode, label) in [(WildcardMode::Matrix, "Every combination"), (WildcardMode::Random, "Random")] {
+            // Short labels: the row must fit the panel's narrowest width. ("Random" is the seed's.)
+            for (mode, label) in [(WildcardMode::Matrix, "All"), (WildcardMode::Random, "Sample")] {
                 if widgets::chip(ui, label, draft.batch.wildcard_mode == mode).clicked() {
                     app.run(c::DRAFT_SET, json!({"batch": {"wildcardMode": mode}}));
                 }
@@ -715,7 +729,8 @@ fn grid_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
             widgets::row(ui, "Values", Some(axis.kind.help()), |ui, _| {
                 let slot = if text_slot == 0 { &mut app.create.grid_x } else { &mut app.create.grid_y };
                 let text = slot.get_or_insert_with(|| axis.values.join(", "));
-                let response = widgets::text_field(ui, text, "comma separated", f32::INFINITY);
+                let label = if text_slot == 0 { "Column values, comma separated" } else { "Row values, comma separated" };
+                let response = widgets::text_field(ui, text, label, f32::INFINITY);
                 if response.changed() {
                     let values: Vec<String> = text.split(',').map(str::trim).filter(|value| !value.is_empty()).map(str::to_owned).collect();
                     let text_copy = text.clone();
@@ -982,14 +997,18 @@ fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
         ui.add_space(4.0);
         claude_buttons(app, ui, t);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let enabled = app.session.enabled(c::GENERATE_RUN) && !draft.prompt.trim().is_empty();
+            // A form the planner refuses (a grid without values …) cannot be generated: the reason
+            // is the price line's error, shown beside the button.
+            let plan_error = app.create.estimate.as_ref().and_then(|(_, line)| line.as_ref().err().cloned());
+            let enabled = app.session.enabled(c::GENERATE_RUN) && !draft.prompt.trim().is_empty() && plan_error.is_none();
             let label = match draft.mode {
                 ComposeMode::Single => "Generate",
                 ComposeMode::Batch => "Generate batch",
                 ComposeMode::Grid => "Generate grid",
             };
             let response = ui.add_enabled_ui(enabled, |ui| widgets::button_full(ui, Some(Icon::Create), label, Variant::Primary, 140.0)).inner;
-            let response = match app.session.disabled_reason(c::GENERATE_RUN) {
+            let why = app.session.disabled_reason(c::GENERATE_RUN).map(|why| why.to_string()).or(plan_error);
+            let response = match why {
                 Some(why) => response.on_disabled_hover_text(why),
                 None => response.on_hover_text("Ctrl+Enter"),
             };
@@ -1167,8 +1186,9 @@ fn snippets_panel(app: &mut App, ui: &mut Ui, t: &Tokens) {
 /// (and draws nothing) when the row has no room for the whole line: the caller then gives it a
 /// row of its own, because the price must always be readable.
 fn cost_line(app: &mut App, ui: &mut Ui, t: &Tokens) -> bool {
-    let key = (app.session.revision(), app.session.catalog().fetched_at);
-    if app.create.estimate.as_ref().is_none_or(|(revision, fetched, _)| (*revision, *fetched) != key) {
+    // The price depends on the form, the catalog, and the settings (a key added or removed).
+    let key = (app.session.revision(), app.session.catalog().fetched_at, app.session.settings_revision());
+    if app.create.estimate.as_ref().is_none_or(|(computed, _)| *computed != key) {
         let line = match app.session.execute(c::GENERATE_ESTIMATE, &json!({})) {
             Ok(plan) => {
                 let estimate: superimage_core::Estimate = serde_json::from_value(plan["estimate"].clone()).unwrap_or_default();
@@ -1182,9 +1202,9 @@ fn cost_line(app: &mut App, ui: &mut Ui, t: &Tokens) -> bool {
             }
             Err(error) => Err(error.to_string()),
         };
-        app.create.estimate = Some((key.0, key.1, line));
+        app.create.estimate = Some((key, line));
     }
-    let (text, font, ink) = match app.create.estimate.as_ref().map(|(_, _, line)| line.clone()) {
+    let (text, font, ink) = match app.create.estimate.as_ref().map(|(_, line)| line.clone()) {
         Some(Ok(line)) => (line, egui::FontId::new(t.font.mono, egui::FontFamily::Monospace), t.text.muted),
         Some(Err(error)) => (error, egui::FontId::new(t.font.caption, egui::FontFamily::Proportional), t.status.warn.fg),
         None => return true,

@@ -168,6 +168,24 @@ pub enum Dialog {
     },
 }
 
+/// A key typed into a dialog is checked with Supermachine before it is stored.
+#[derive(Default)]
+struct KeyCheck {
+    task: Option<superimage_engine::TaskId>,
+    error: Option<String>,
+    /// The key the error is about: typing another key clears the error.
+    checked: String,
+}
+
+impl Dialog {
+    fn typed_key(&self) -> Option<&str> {
+        match self {
+            Dialog::Welcome { key } | Dialog::AddProfile { key, .. } | Dialog::ChangeKey { key, .. } => Some(key),
+            _ => None,
+        }
+    }
+}
+
 struct Toast {
     kind: NoticeKind,
     title: String,
@@ -192,6 +210,8 @@ pub struct App {
     pub settings: pages::settings::SettingsPage,
     pub chat: pages::chat::ChatPanel,
     pub updater: crate::updater::Updater,
+    /// The key dialog's check with Supermachine: running task, or why the key was refused.
+    key_check: KeyCheck,
     toasts: Vec<Toast>,
     applied: Option<(Mode, Density)>,
     control: Option<Receiver<ControlRequest>>,
@@ -230,6 +250,7 @@ impl App {
             settings: Default::default(),
             chat: Default::default(),
             updater: Default::default(),
+            key_check: KeyCheck::default(),
             toasts: Vec::new(),
             applied: None,
             control: None,
@@ -536,8 +557,18 @@ impl App {
                 ));
             }
             (None, Some(_)) => {
-                if let Some(error) = self.session.account_error() {
-                    widgets::badge(ui, "Account error", t.status.bad.fg).on_hover_text(error);
+                if let Some(error) = self.session.account_error().map(str::to_owned) {
+                    // The badge leads to where the key can be fixed.
+                    let badge = widgets::badge(ui, "Account error", t.status.bad.fg);
+                    let response = ui
+                        .interact(badge.rect, badge.id.with("open-accounts"), egui::Sense::click())
+                        .on_hover_text(format!("{error}\nClick to open Settings → Accounts."))
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Account error: open Settings → Accounts"));
+                    if response.clicked() {
+                        self.settings.open(pages::settings::Section::Accounts);
+                        self.go(Page::Settings);
+                    }
                 } else {
                     widgets::faint(ui, "Loading account…");
                 }
@@ -606,7 +637,8 @@ impl App {
             widgets::faint(ui, queue);
             ui.add_space(t.space.section);
             let spent = self.session.spent();
-            widgets::faint(ui, format!("Today {}", spent.today.describe()));
+            let today = if spent.today.is_zero() { "nothing spent".to_owned() } else { format!("{} spent", spent.today.describe()) };
+            widgets::faint(ui, format!("Today: {today}")).on_hover_text("This account's spending since midnight, from the library.");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.add_space(t.space.pad_panel);
                 let rate = self.session.rate_status();
@@ -630,7 +662,35 @@ impl App {
     // --- Dialogs -------------------------------------------------------------------------------
 
     fn dialogs(&mut self, ctx: &egui::Context, t: &Tokens) {
-        let Some(mut dialog) = self.dialog.take() else { return };
+        let Some(mut dialog) = self.dialog.take() else {
+            self.key_check = KeyCheck::default();
+            return;
+        };
+        // A key check finished: close on success, show the reason otherwise.
+        if let Some(task) = self.key_check.task {
+            match self.session.task(task).and_then(|record| record.outcome.clone()) {
+                Some(Ok(_)) => {
+                    self.key_check = KeyCheck::default();
+                    match dialog {
+                        Dialog::ChangeKey { .. } => self.toast(NoticeKind::Success, "Key saved", "Supermachine accepted it."),
+                        _ => {
+                            self.ui.welcomed = true;
+                            let store = self.session.services().keys.name();
+                            self.toast(NoticeKind::Success, "Account added", format!("The key is in the {store}."));
+                        }
+                    }
+                    return;
+                }
+                Some(Err(error)) => {
+                    self.key_check.task = None;
+                    self.key_check.error = Some(error);
+                }
+                None => ctx.request_repaint_after(Duration::from_millis(100)),
+            }
+        }
+        if self.key_check.error.is_some() && dialog.typed_key().is_some_and(|key| key.trim() != self.key_check.checked) {
+            self.key_check.error = None;
+        }
         let frame = Frame::new()
             .fill(t.surface.raised)
             .stroke(Stroke::new(1.0, t.line.divider))
@@ -651,9 +711,37 @@ impl App {
                 if matches!(dialog, Dialog::Welcome { .. }) {
                     self.ui.welcomed = true;
                 }
+                // A check still running must not store the key the user turned away from.
+                if let Some(task) = self.key_check.task.take() {
+                    self.session.cancel_task(task);
+                }
+                self.key_check = KeyCheck::default();
+            }
+            DialogOutcome::Confirm if dialog.typed_key().is_some() => {
+                self.start_key_check(&dialog);
+                self.dialog = Some(dialog);
             }
             DialogOutcome::Confirm => self.confirm_dialog(dialog),
         }
+    }
+
+    /// Sends the typed key to Supermachine; the dialog stays open until the answer.
+    fn start_key_check(&mut self, dialog: &Dialog) {
+        if self.key_check.task.is_some() {
+            return;
+        }
+        let answer = match dialog {
+            Dialog::Welcome { key } => self.run(c::PROFILE_ADD, json!({"name": "My account", "key": key.trim(), "verify": true})),
+            Dialog::AddProfile { name, key } => {
+                let name = if name_is_blank(name) { "My account" } else { name.as_str() };
+                self.run(c::PROFILE_ADD, json!({"name": name, "key": key.trim(), "verify": true}))
+            }
+            Dialog::ChangeKey { profile, key } => self.run(c::PROFILE_SET_KEY, json!({"id": profile, "key": key.trim(), "verify": true})),
+            _ => None,
+        };
+        self.key_check.checked = dialog.typed_key().unwrap_or_default().trim().to_owned();
+        self.key_check.error = None;
+        self.key_check.task = answer.and_then(|answer| answer["task"].as_u64()).map(superimage_engine::TaskId);
     }
 
     fn dialog_body(&mut self, ui: &mut Ui, t: &Tokens, dialog: &mut Dialog) -> DialogOutcome {
@@ -734,6 +822,20 @@ impl App {
                 confirm_enabled = key.trim().len() >= 8;
             }
         }
+        if dialog.typed_key().is_some() {
+            if self.key_check.task.is_some() {
+                ui.add_space(t.space.item);
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    widgets::muted(ui, "Checking the key with Supermachine…");
+                });
+                confirm_label = "Checking…";
+                confirm_enabled = false;
+            } else if let Some(error) = &self.key_check.error {
+                ui.add_space(t.space.item);
+                ui.label(RichText::new(error.as_str()).color(t.status.bad.fg));
+            }
+        }
         ui.add_space(t.space.section);
         let mut outcome = DialogOutcome::Open;
         let footer = vec2(ui.available_width(), t.size.control_md);
@@ -764,14 +866,8 @@ impl App {
                 params["confirm"] = json!(true);
                 self.run(&command, params);
             }
-            Dialog::AddProfile { name, key } if !key.trim().is_empty() => self.add_profile(name, key),
-            Dialog::Welcome { key } if !key.trim().is_empty() => self.add_profile(String::new(), key),
-            Dialog::AddProfile { .. } | Dialog::Welcome { .. } => {}
-            Dialog::ChangeKey { profile, key } => {
-                if self.run(c::PROFILE_SET_KEY, json!({"id": profile, "key": key.trim()})).is_some() {
-                    self.toast(NoticeKind::Success, "Key saved", "");
-                }
-            }
+            // Checked with Supermachine first: see `start_key_check`.
+            Dialog::AddProfile { .. } | Dialog::Welcome { .. } | Dialog::ChangeKey { .. } => {}
             Dialog::SavePreset { name, scope, description } => {
                 let scope = serde_json::to_value(scope).unwrap_or(Value::Null);
                 if self.run(c::PRESET_SAVE, json!({"name": name, "scope": scope, "description": description})).is_some() {
@@ -792,14 +888,6 @@ impl App {
                 params[param.as_str()] = json!(value.trim());
                 self.run(&command, params);
             }
-        }
-    }
-
-    fn add_profile(&mut self, name: String, key: String) {
-        let name = if name_is_blank(&name) { "My account".to_owned() } else { name };
-        self.ui.welcomed = true;
-        if self.run(c::PROFILE_ADD, json!({"name": name, "key": key.trim()})).is_some() {
-            self.toast(NoticeKind::Success, "Account added", format!("The key is in the {}.", self.session.services().keys.name()));
         }
     }
 

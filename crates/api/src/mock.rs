@@ -141,14 +141,14 @@ impl MockApi {
         self.with(|state| state.calls.clone())
     }
 
-    fn check_key(state: &State) -> Result<(), ApiError> {
+    fn require_key(state: &State) -> Result<(), ApiError> {
         if state.key.is_some() { Ok(()) } else { Err(ApiError::NoKey) }
     }
 
     fn submit(&self, submission: Submission<'_>) -> Result<Submitted, ApiError> {
         let Submission { kind, detail, count, credits, gems, prompt, model, video } = submission;
         self.with(|state| {
-            Self::check_key(state)?;
+            Self::require_key(state)?;
             state.calls.push((kind.to_owned(), detail.to_owned()));
             if !state.failures.is_empty() {
                 return Err(state.failures.remove(0));
@@ -230,15 +230,19 @@ impl Api for MockApi {
     }
     fn account(&self) -> Result<Account, ApiError> {
         self.with(|state| {
-            Self::check_key(state)?;
-            if state.key.as_deref() == Some("bad") {
+            Self::require_key(state)?;
+            if state.key.as_deref().is_some_and(|key| key.contains("bad")) {
                 return Err(ApiError::Unauthorized);
             }
             Ok(state.account.clone())
         })
     }
+    /// Keys containing "bad" are rejected.
+    fn check_key(&self, key: &str) -> Result<Account, ApiError> {
+        self.with(|state| if key.contains("bad") { Err(ApiError::Unauthorized) } else { Ok(state.account.clone()) })
+    }
     fn models(&self, list: ModelList) -> Result<Vec<Model>, ApiError> {
-        self.with(|state| Self::check_key(state))?;
+        self.with(|state| Self::require_key(state))?;
         Ok(match list {
             ModelList::Images => self.models.clone(),
             ModelList::Videos => Vec::new(),
@@ -354,7 +358,7 @@ impl Api for MockApi {
         })
     }
     fn images(&self, query: &ImageQuery) -> Result<Page<RemoteImage>, ApiError> {
-        self.with(|state| Self::check_key(state))?;
+        self.with(|state| Self::require_key(state))?;
         match &query.batch_id {
             Some(batch) => Ok(page(self.poll(batch))),
             None => Ok(page(

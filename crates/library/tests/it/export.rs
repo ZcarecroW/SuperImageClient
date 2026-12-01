@@ -69,6 +69,23 @@ fn a_contact_sheet_fits_each_image_into_its_cell_on_a_dark_background() {
 }
 
 #[test]
+fn an_empty_cell_of_a_comparison_grid_keeps_the_pictures_after_it_in_their_columns() {
+    let library = Fixture::fresh();
+    let red = encode(DynamicImage::ImageRgba8(RgbaImage::from_pixel(40, 40, image::Rgba([250, 0, 0, 255]))), ImageFormat::Png);
+    let first = library.add(&red, record("first"), &AddOptions::default()).unwrap();
+    let last = library.add(&red, record("last"), &AddOptions::default()).unwrap();
+
+    // Two columns, the second cell empty: "last" belongs in the second row, first column.
+    let sheet = decode_rgba(&library.contact_sheet_cells(&[Some(first.id), None, Some(last.id)], 2, 40).unwrap(), 0).unwrap();
+    assert_eq!((sheet.width, sheet.height), (2 * 40 + 3 * 8, 2 * 40 + 3 * 8));
+    let at = |x: u32, y: u32| sheet.pixels[((y * sheet.width + x) * 4) as usize];
+    assert_eq!(at(8 + 20, 8 + 20), 250, "the first cell");
+    assert_eq!(at(8 + 40 + 8 + 20, 8 + 20), 0x12, "the empty cell stays empty");
+    assert_eq!(at(8 + 20, 8 + 40 + 8 + 20), 250, "the last picture under the first, not beside it");
+    assert!(library.contact_sheet_cells(&[None, None], 2, 40).is_err(), "nothing to show is an error");
+}
+
+#[test]
 fn two_handles_on_one_database_write_at_the_same_time_without_busy_errors() {
     fn assert_shareable<T: Send + Sync>() {}
     assert_shareable::<Library>();

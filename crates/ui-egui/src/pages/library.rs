@@ -143,6 +143,8 @@ enum PendingKind {
 
 #[derive(Default)]
 struct CloudPage {
+    /// The account this state belongs to ([`superimage_engine::Session::cloud_epoch`]).
+    epoch: u64,
     /// The folder list and the first page were requested.
     started: bool,
     /// The folder being browsed (`None`: all images).
@@ -491,13 +493,20 @@ fn in_order(app: &App, ids: &[ImageId]) -> Vec<LibraryImage> {
 
 /// Asks where to save, then writes the pictures as one PNG grid in the background.
 fn contact_sheet(app: &mut App, pending: &mut Vec<Pending>, ids: Vec<i64>, columns: Option<usize>, suggested: &str) {
-    let Some(path) = app.platform.pick_save.as_ref().and_then(|pick| pick(suggested, "png")) else { return };
-    let mut params = json!({"ids": ids, "path": path});
+    let count = ids.len();
+    let mut params = json!({"ids": ids});
     if let Some(columns) = columns {
         params["columns"] = json!(columns);
     }
+    save_sheet(app, pending, params, count, suggested);
+}
+
+/// Asks where to save, then makes the sheet on a worker; `params` has `ids` or `cells`.
+fn save_sheet(app: &mut App, pending: &mut Vec<Pending>, mut params: Value, pictures: usize, suggested: &str) {
+    let Some(path) = app.platform.pick_save.as_ref().and_then(|pick| pick(suggested, "png")) else { return };
+    params["path"] = json!(path);
     if let Some(task) = app.run_task(c::LIBRARY_CONTACT_SHEET, params) {
-        app.toast(NoticeKind::Info, "Making the contact sheet", format!("{} picture(s)", ids.len()));
+        app.toast(NoticeKind::Info, "Making the contact sheet", format!("{pictures} picture(s)"));
         pending.push(Pending { task, what: PendingKind::Saved(path) });
     }
 }
@@ -768,12 +777,26 @@ fn sheet_view(app: &mut App, pending: &mut Vec<Pending>, sheet: &mut SheetView, 
         columns.entry(grid.x).or_insert_with(|| grid.x_label.clone());
         rows.entry(grid.y).or_insert_with(|| grid.y_label.clone());
     }
-    let at: HashMap<(u32, u32), &LibraryImage> = cells.iter().map(|(grid, image)| ((grid.x, grid.y), *image)).collect();
+    // A request with "Images" 2-4 puts that many pictures in one cell: every cell gets as many
+    // slots as the fullest one, so the columns stay aligned.
+    let mut at: HashMap<(u32, u32), Vec<&LibraryImage>> = HashMap::new();
+    for (grid, image) in &cells {
+        at.entry((grid.x, grid.y)).or_default().push(*image);
+    }
+    let per_cell = at.values().map(Vec::len).max().unwrap_or(1).max(1);
     let (x_axis, y_axis) = cells.first().map(|(grid, _)| (grid.x_axis.clone(), grid.y_axis.clone())).unwrap_or_default();
     let with_rows = !(rows.len() == 1 && y_axis.is_empty());
-    // Row by row, as the contact sheet lays them out.
-    let ordered: Vec<ImageId> =
-        rows.keys().flat_map(|y| columns.keys().filter_map(|x| at.get(&(*x, *y)).map(|image| image.id)).collect::<Vec<_>>()).collect();
+    // Row by row, as the contact sheet lays them out; an empty slot (a failed or deleted
+    // picture) stays empty there too.
+    let mut slots: Vec<Option<ImageId>> = Vec::new();
+    for y in rows.keys() {
+        for x in columns.keys() {
+            for slot in 0..per_cell {
+                slots.push(at.get(&(*x, *y)).and_then(|images| images.get(slot)).map(|image| image.id));
+            }
+        }
+    }
+    let ordered: Vec<ImageId> = slots.iter().flatten().copied().collect();
     let mut open = true;
     let mut export = false;
     Frame::NONE.inner_margin(Margin::same(t.space.pad_panel as i8)).show(ui, |ui| {
@@ -802,9 +825,10 @@ fn sheet_view(app: &mut App, pending: &mut Vec<Pending>, sheet: &mut SheetView, 
             return;
         }
         let header = if with_rows { SHEET_ROW_HEADER } else { 0.0 };
-        let count = columns.len().max(1) as f32;
+        let count = (columns.len() * per_cell).max(1) as f32;
         let fitted = (ui.available_width() - header - GAP * count) / count;
         let side = fitted.clamp(THUMB_MIN, app.ui.thumb_size.max(THUMB_MIN));
+        let column_width = side * per_cell as f32 + GAP * (per_cell - 1) as f32;
         let selection: HashSet<ImageId> = app.session.selection().images.iter().copied().collect();
         egui::ScrollArea::both().id_salt("library-sheet").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(GAP, GAP);
@@ -813,7 +837,7 @@ fn sheet_view(app: &mut App, pending: &mut Vec<Pending>, sheet: &mut SheetView, 
                     ui.allocate_exact_size(vec2(header, SHEET_COLUMN_HEADER), Sense::hover());
                 }
                 for label in columns.values() {
-                    let (rect, response) = ui.allocate_exact_size(vec2(side, SHEET_COLUMN_HEADER), Sense::hover());
+                    let (rect, response) = ui.allocate_exact_size(vec2(column_width, SHEET_COLUMN_HEADER), Sense::hover());
                     header_text(ui, t, label, rect, Align::Center);
                     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ColumnHeader, true, label));
                 }
@@ -826,26 +850,28 @@ fn sheet_view(app: &mut App, pending: &mut Vec<Pending>, sheet: &mut SheetView, 
                         response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::RowHeader, true, label));
                     }
                     for x in columns.keys() {
-                        match at.get(&(*x, *y)) {
-                            Some(image) => {
-                                let response = super::image_tile(app, ui, image, side, selection.contains(&image.id));
-                                if response.clicked() {
-                                    super::select_click(app, ui, image.id, &ordered);
-                                    app.ui.show_inspector = true;
+                        for slot in 0..per_cell {
+                            match at.get(&(*x, *y)).and_then(|images| images.get(slot)) {
+                                Some(image) => {
+                                    let response = super::image_tile(app, ui, image, side, selection.contains(&image.id));
+                                    if response.clicked() {
+                                        super::select_click(app, ui, image.id, &ordered);
+                                        app.ui.show_inspector = true;
+                                    }
+                                    if response.double_clicked() && app.run(c::DRAFT_FROM_IMAGE, json!({"id": image.id.0})).is_some() {
+                                        app.go(Page::Create);
+                                    }
+                                    super::create::tile_menu(app, &response, image);
                                 }
-                                if response.double_clicked() && app.run(c::DRAFT_FROM_IMAGE, json!({"id": image.id.0})).is_some() {
-                                    app.go(Page::Create);
+                                None => {
+                                    let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
+                                    ui.painter().rect_stroke(
+                                        rect.shrink(0.5),
+                                        CornerRadius::ZERO,
+                                        Stroke::new(1.0, t.line.dashed),
+                                        egui::StrokeKind::Inside,
+                                    );
                                 }
-                                super::create::tile_menu(app, &response, image);
-                            }
-                            None => {
-                                let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-                                ui.painter().rect_stroke(
-                                    rect.shrink(0.5),
-                                    CornerRadius::ZERO,
-                                    Stroke::new(1.0, t.line.dashed),
-                                    egui::StrokeKind::Inside,
-                                );
                             }
                         }
                     }
@@ -854,8 +880,9 @@ fn sheet_view(app: &mut App, pending: &mut Vec<Pending>, sheet: &mut SheetView, 
         });
     });
     if export {
-        let ids: Vec<i64> = ordered.iter().map(|id| id.0).collect();
-        contact_sheet(app, pending, ids, Some(columns.len()), "comparison-grid.png");
+        let cells: Vec<Option<i64>> = slots.iter().map(|slot| slot.map(|id| id.0)).collect();
+        let params = json!({"cells": cells, "columns": columns.len() * per_cell});
+        save_sheet(app, pending, params, ordered.len(), "comparison-grid.png");
     }
     if app.dialog.is_none() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
         open = false;
@@ -891,6 +918,10 @@ fn cloud(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
             }
         });
         return;
+    }
+    // Another account: its gallery starts fresh (folder, selection, listing).
+    if page.cloud.epoch != app.session.cloud_epoch() {
+        page.cloud = CloudPage { epoch: app.session.cloud_epoch(), ..CloudPage::default() };
     }
     if !page.cloud.started {
         page.cloud.started = true;

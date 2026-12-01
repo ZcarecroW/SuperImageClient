@@ -638,13 +638,13 @@ fn card(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, model: &M
     let starred = app.session.settings().favorite_models.contains(&model.id.0);
     let star_rect = Rect::from_min_size(pos2(picture.right() - CARD_INSET - STAR_SIDE, picture.top() + CARD_INSET), vec2(STAR_SIDE, STAR_SIDE));
     let star_label = if starred { format!("Unstar {}", model.title) } else { format!("Star {}", model.title) };
-    if star_toggle(ui, t, star_rect, starred, &star_label).clicked() {
+    if star_toggle(ui, t, star_rect, starred, &star_label, &model.id).clicked() {
         app.run(c::MODELS_TOGGLE_FAVORITE, json!({"model": model.id}));
     }
     if page.showcase {
         let chosen = page.chosen.contains(&model.id);
         let box_rect = Rect::from_min_size(picture.min + vec2(CARD_INSET, CARD_INSET), vec2(CHECKBOX_SIDE, CHECKBOX_SIDE));
-        if checkbox(ui, t, box_rect, chosen, &format!("Include {} in the showcase", model.title)).clicked() {
+        if checkbox(ui, t, box_rect, chosen, &format!("Include {} in the showcase", model.title), &model.id).clicked() {
             if chosen {
                 page.chosen.retain(|id| id != &model.id);
             } else {
@@ -678,8 +678,9 @@ fn cover(area: Rect, w: f32, h: f32) -> Rect {
 }
 
 /// The star on a card: a toggle drawn over the picture.
-fn star_toggle(ui: &mut Ui, t: &Tokens, rect: Rect, on: bool, label: &str) -> Response {
-    let response = ui.interact(rect, ui.make_persistent_id(("star", label)), Sense::click());
+/// `key` keeps the id stable while the label changes with the state (focus survives a toggle).
+fn star_toggle(ui: &mut Ui, t: &Tokens, rect: Rect, on: bool, label: &str, key: &RemoteId) -> Response {
+    let response = ui.interact(rect, ui.make_persistent_id(("star", key)), Sense::click());
     let radius = CornerRadius::same(t.radius.control);
     ui.painter().rect_filled(rect, radius, if response.hovered() { t.surface.raised } else { t.surface.scrim });
     let ink = if on { t.status.badge } else { t.text.on_accent };
@@ -695,8 +696,8 @@ fn star_toggle(ui: &mut Ui, t: &Tokens, rect: Rect, on: bool, label: &str) -> Re
 }
 
 /// A check box drawn over a card's picture.
-fn checkbox(ui: &mut Ui, t: &Tokens, rect: Rect, on: bool, label: &str) -> Response {
-    let response = ui.interact(rect, ui.make_persistent_id(("pick", label)), Sense::click());
+fn checkbox(ui: &mut Ui, t: &Tokens, rect: Rect, on: bool, label: &str, key: &RemoteId) -> Response {
+    let response = ui.interact(rect, ui.make_persistent_id(("pick", key)), Sense::click());
     let radius = CornerRadius::same(t.radius.control);
     let (fill, edge) = if on { (t.accent.strong, t.accent.strong) } else { (t.surface.scrim, t.text.on_accent) };
     ui.painter().rect(rect, radius, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
@@ -968,6 +969,10 @@ fn ensure_extra(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, model: &Model
     if loaded {
         return true;
     }
+    if !app.session.has_key() {
+        widgets::faint(ui, format!("Add an API key to see its {noun}."));
+        return false;
+    }
     let key = (model.id.clone(), extra);
     if busy {
         ui.horizontal(|ui| {
@@ -1074,7 +1079,8 @@ fn my_notes(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, model
     }
     if let Some((_, text)) = page.note_draft.as_mut() {
         let response = widgets::text_area(ui, text, "Your notes on this model", 3, id);
-        if response.lost_focus() && *text != note.notes {
+        // Saved as typed: leaving by the rail or another card draws no "lost focus" frame.
+        if response.changed() && *text != note.notes {
             app.run(c::MODELS_SET_NOTE, json!({"model": model.id, "notes": text}));
         }
     }

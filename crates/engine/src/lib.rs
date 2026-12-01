@@ -109,6 +109,8 @@ pub struct Session {
     next_task: u64,
     pub(crate) claude: ClaudeState,
     pub(crate) cloud: CloudState,
+    /// Counts account changes: pages that keep their own cloud state reset it when this moves.
+    cloud_epoch: u64,
     notices: Vec<Notice>,
     pub(crate) spent_session: Cost,
     library_revision: u64,
@@ -148,6 +150,7 @@ impl Session {
             next_task: 1,
             claude: ClaudeState::default(),
             cloud: CloudState::default(),
+            cloud_epoch: 0,
             notices: Vec::new(),
             spent_session: Cost::ZERO,
             library_revision: 0,
@@ -367,6 +370,14 @@ impl Session {
 
     /// Gives the API client the active profile's key (the environment variable wins).
     pub(crate) fn apply_key(&mut self) {
+        // Whatever went wrong with the previous key is not about this one, and the cloud gallery
+        // shown belongs to the previous account: listings still on their way are dropped.
+        self.account_error = None;
+        self.cloud = CloudState::default();
+        self.cloud_epoch += 1;
+        for task in self.tasks.values().filter(|task| task.kind == TaskKind::Cloud && task.outcome.is_none()) {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
         let from_env = std::env::var(superimage_platform::ENV_API_KEY).ok().filter(|key| !key.trim().is_empty());
         let key = from_env.or_else(|| {
             let profile = self.settings.active()?;
@@ -536,6 +547,11 @@ impl Session {
         &self.cloud
     }
 
+    /// Moves on every account change (see [`Session::cloud`]).
+    pub fn cloud_epoch(&self) -> u64 {
+        self.cloud_epoch
+    }
+
     // --- Library -----------------------------------------------------------------------------
 
     pub fn library(&self) -> &Arc<Library> {
@@ -623,7 +639,7 @@ impl Session {
 
     fn task_finished(&mut self, id: TaskId, result: Result<TaskOutput, String>) {
         let outcome = match result {
-            Ok(output) => Ok(commands::apply_task_output(self, id, output)),
+            Ok(output) => commands::apply_task_output(self, id, output),
             Err(error) => {
                 let kind = self.tasks.get(&id).map(|task| task.kind.clone());
                 commands::task_failed(self, kind.as_ref(), &error);

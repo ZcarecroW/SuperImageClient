@@ -54,6 +54,15 @@ fn window_states() {
         render(page, Appearance::Dark, [1280.0, 800.0], 1.5, 4, &dir.join(format!("{name}-150.png")));
     }
     if only.is_empty() {
+        // The very first start: no key, the welcome dialog.
+        let ui = UiState { appearance: Appearance::Dark, page: Page::Create, ..UiState::default() };
+        let mut harness = Harness::builder()
+            .with_context_setup(superimage_ui_egui::theme::install_fonts)
+            .with_size(egui::vec2(window[0], window[1]))
+            .wgpu()
+            .build_eframe(move |cc| App::headless(&cc.egui_ctx, fixture::without_key(), ui));
+        harness.run_steps(6);
+        harness.render().unwrap().save(dir.join("welcome.png")).unwrap();
         render(Page::Create, Appearance::Dark, window, 1.0, 0, &dir.join("create-empty.png"));
         render(Page::Library, Appearance::Dark, window, 1.0, 0, &dir.join("library-empty.png"));
     }

@@ -91,6 +91,14 @@ pub fn button(ui: &mut Ui, label: &str, variant: Variant) -> Response {
     button_full(ui, None, label, variant, 0.0)
 }
 
+/// Gives a button a fuller accessible name than its visible label: "Rename…" on every account
+/// card becomes "Rename My account…", so repeated controls stay apart for a screen reader.
+pub fn named(response: Response, name: &str) -> Response {
+    let enabled = response.enabled();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    response
+}
+
 /// A push button with an icon before the label.
 pub fn icon_text_button(ui: &mut Ui, icon: Icon, label: &str, variant: Variant) -> Response {
     button_full(ui, Some(icon), label, variant, 0.0)

@@ -126,6 +126,7 @@ enum Command {
     /// Send a request to the running app's control channel.
     Send {
         method: String,
+        /// JSON parameters, or "-" to read them from stdin.
         #[arg(default_value = "null")]
         params: String,
     },
@@ -364,6 +365,15 @@ fn execute(command: Command) -> Result<Option<Value>, CliError> {
         }
         Command::McpInstall { scope, dry_run } => mcp_install(&scope, dry_run),
         Command::Send { method, params } => {
+            // "-": the JSON comes from stdin (long parameters, or a key that must stay out of the
+            // process list).
+            let params = if params == "-" {
+                let mut text = String::new();
+                std::io::stdin().read_to_string(&mut text).map_err(|error| CliError::Command(error.to_string()))?;
+                text
+            } else {
+                params
+            };
             let params: Value = serde_json::from_str(&params).map_err(|error| CliError::Usage(format!("params is not JSON: {error}")))?;
             let dirs = superimage_platform::app_dirs();
             let mut client = ControlClient::connect(&dirs.data).map_err(|error| CliError::Command(error.to_string()))?;
@@ -449,13 +459,14 @@ fn store_key(profile: &str) -> Result<Option<Value>, CliError> {
     let services = real_services(RealOptions { cli_exe: None, background: false }).map_err(CliError::Setup)?;
     let mut session = Session::open(services);
     let existing = session.settings().profiles.iter().find(|candidate| candidate.name == profile).map(|candidate| candidate.id.clone());
-    let answer = match existing {
-        Some(id) => run(&mut session, c::PROFILE_SET_KEY, json!({"id": id, "key": key}))?,
-        None => run(&mut session, c::PROFILE_ADD, json!({"name": profile, "key": key}))?,
+    // Supermachine is asked first: a refused key is not stored.
+    let check = match existing {
+        Some(id) => run(&mut session, c::PROFILE_SET_KEY, json!({"id": id, "key": key, "verify": true}))?,
+        None => run(&mut session, c::PROFILE_ADD, json!({"name": profile, "key": key, "verify": true}))?,
     };
-    let account = run(&mut session, c::ACCOUNT_REFRESH, Value::Null)?;
-    let checked = wait_answer(&mut session, &account, Duration::from_secs(30));
-    Ok(Some(json!({"profile": profile, "stored": answer, "keychain": session.services().keys.name(), "account": checked.ok()})))
+    let stored = wait_answer(&mut session, &check, Duration::from_secs(30))?;
+    let account = session.account().cloned();
+    Ok(Some(json!({"profile": profile, "stored": stored, "keychain": session.services().keys.name(), "account": account})))
 }
 
 fn serve_mcp(args: McpArgs) -> Result<(), CliError> {

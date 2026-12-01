@@ -1200,31 +1200,42 @@ fn list_form(app: &mut App, ui: &mut Ui, t: &Tokens) {
         ui.set_width(ui.available_width());
         ui.label(RichText::new(if editing { "Edit list" } else { "New list" }).family(theme::semibold()).size(t.font.title));
         ui.add_space(t.space.stack);
+        // The name as the engine stores it (it drops anything but letters, digits, - and _).
+        let mut name = String::new();
         ui.horizontal(|ui| {
             widgets::text_field(ui, &mut draft.name, "List name", LIST_NAME_FIELD);
-            let name: String = draft.name.trim().chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+            name = draft.name.trim().chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
             if !name.is_empty() {
                 widgets::faint(ui, format!("In a prompt: __{name}__"));
             } else {
                 widgets::faint(ui, "Letters, digits, - and _");
             }
         });
+        // Saving under another list's name would replace that list's values.
+        let renamed = draft.original.as_ref().is_none_or(|original| !original.eq_ignore_ascii_case(&name));
+        let taken = renamed && app.session.workspace().wildcards.iter().any(|list| list.name.eq_ignore_ascii_case(&name));
         widgets::text_area(ui, &mut draft.values, "List values, one per line", 4, egui::Id::unique(("tools-list-values", draft.original.clone())));
         ui.add_space(t.space.stack);
         ui.horizontal(|ui| {
             let count = draft.values.lines().filter(|line| !line.trim().is_empty()).count();
-            let ready = !draft.name.trim().is_empty() && count > 0;
+            let ready = !name.is_empty() && count > 0 && !taken;
+            let why = if taken { format!("There is already a list named __{name}__.") } else { "Give it a name and at least one value.".to_owned() };
             let response = ui
                 .add_enabled_ui(ready, |ui| widgets::icon_text_button(ui, Icon::Check, "Save list", Variant::Accent))
                 .inner
-                .on_disabled_hover_text("Give it a name and at least one value.");
-            if response.clicked() && app.run(c::WILDCARD_SET, json!({"name": draft.name.trim(), "values": draft.values})).is_some() {
+                .on_disabled_hover_text(why);
+            if let Some(saved) = response.clicked().then(|| app.run(c::WILDCARD_SET, json!({"name": name, "values": draft.values}))).flatten() {
+                // Renamed: the old list goes, judged by the name the engine really stored.
+                let stored = saved["name"].as_str().unwrap_or(&name).to_owned();
                 if let Some(original) = &draft.original
-                    && !original.eq_ignore_ascii_case(draft.name.trim())
+                    && !original.eq_ignore_ascii_case(&stored)
                 {
                     app.run(c::WILDCARD_DELETE, json!({"name": original}));
                 }
                 close = true;
+            }
+            if taken {
+                ui.label(RichText::new(format!("__{name}__ already exists")).size(t.font.caption).color(t.status.warn.fg));
             }
             if widgets::button(ui, "Cancel", Variant::Ghost).clicked() {
                 close = true;

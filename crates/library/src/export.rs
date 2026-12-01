@@ -104,9 +104,23 @@ impl Library {
     /// square on a dark background with 8 px gaps; no text. A sheet that would be too large has
     /// its cells made smaller.
     pub fn contact_sheet(&self, ids: &[ImageId], columns: u32, cell: u32) -> Result<Vec<u8>, LibraryError> {
-        let images = self.existing(ids)?;
+        let images: Vec<Option<LibraryImage>> = self.existing(ids)?.into_iter().map(Some).collect();
+        self.sheet(&images, columns, cell)
+    }
+
+    /// A contact sheet laid out cell by cell, row by row: `None` leaves its cell empty, so a
+    /// comparison grid with a failed or deleted picture keeps its columns.
+    pub fn contact_sheet_cells(&self, cells: &[Option<ImageId>], columns: u32, cell: u32) -> Result<Vec<u8>, LibraryError> {
+        let present: Vec<ImageId> = cells.iter().flatten().copied().collect();
+        let mut found: std::collections::HashMap<ImageId, LibraryImage> =
+            self.existing(&present)?.into_iter().map(|image| (image.id, image)).collect();
+        let cells: Vec<Option<LibraryImage>> = cells.iter().map(|id| id.and_then(|id| found.remove(&id))).collect();
+        self.sheet(&cells, columns, cell)
+    }
+
+    fn sheet(&self, images: &[Option<LibraryImage>], columns: u32, cell: u32) -> Result<Vec<u8>, LibraryError> {
         let count = u32::try_from(images.len()).unwrap_or(u32::MAX);
-        if count == 0 {
+        if images.iter().all(Option::is_none) {
             return Err(LibraryError::BadImage("no images were chosen for the contact sheet".to_owned()));
         }
         let columns = columns.clamp(1, count);
@@ -117,7 +131,8 @@ impl Library {
         let height = rows * cell + (rows + 1) * SHEET_GAP;
 
         let mut sheet = RgbImage::from_pixel(width, height, image::Rgb(SHEET_BACKGROUND));
-        for (index, image) in (0u32..).zip(&images) {
+        for (index, image) in (0u32..).zip(images) {
+            let Some(image) = image else { continue };
             let fitted = pictures::fit_cell(&self.picture(image)?, cell);
             let tile = pictures::flatten(&fitted, |_, _| SHEET_BACKGROUND);
             let (column, row) = (index % columns, index / columns);

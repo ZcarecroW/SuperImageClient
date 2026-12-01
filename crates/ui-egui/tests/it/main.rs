@@ -24,11 +24,57 @@ use superimage_ui_egui::{App, UiState};
 #[test]
 fn every_page_draws_and_every_control_has_a_name() {
     let mut harness = harness(with_images(2));
+    // Two accounts: every account card repeats its buttons.
+    assert!(harness.state_mut().run(c::PROFILE_ADD, json!({"name": "Second", "key": "sk-second-000000"})).is_some());
     for page in Page::ALL {
         harness.state_mut().go(page);
         harness.run_steps(3);
+        assert_eq!(duplicate_control_names(&harness), Vec::<String>::new(), "on {page:?}");
     }
+    // The Create form changes with its mode.
+    harness.state_mut().go(Page::Create);
+    for mode in ["single", "batch", "grid"] {
+        harness.state_mut().run(c::DRAFT_SET, json!({"mode": mode}));
+        harness.run_steps(3);
+        assert_eq!(duplicate_control_names(&harness), Vec::<String>::new(), "in {mode} mode");
+    }
+    // With both grid axes chosen, each gets its own values field.
+    let axes = json!({"grid": {"x": {"kind": "seed", "values": ["1", "2"]}, "y": {"kind": "guidance", "values": ["4", "9"]}}});
+    assert!(harness.state_mut().run(c::DRAFT_SET, axes).is_some());
+    harness.run_steps(3);
+    assert_eq!(duplicate_control_names(&harness), Vec::<String>::new(), "with both grid axes");
     // kittest's accessibility check fails the run when an input has no name.
+}
+
+/// Controls that share a name on screen: a screen reader cannot tell them apart (and kittest's
+/// get_by_label cannot either).
+fn duplicate_control_names(harness: &Harness<'static, App>) -> Vec<String> {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{By, NodeT as _};
+    let mut seen = std::collections::BTreeMap::<String, usize>::new();
+    for node in harness.query_all(By::new()) {
+        let node = node.accesskit_node();
+        let control = matches!(
+            node.role(),
+            Role::Button
+                | Role::CheckBox
+                | Role::Switch
+                | Role::RadioButton
+                | Role::TextInput
+                | Role::MultilineTextInput
+                | Role::PasswordInput
+                | Role::SearchInput
+                | Role::Slider
+                | Role::SpinButton
+                | Role::ComboBox
+                | Role::Tab
+                | Role::Link
+        );
+        if let Some(name) = node.label().filter(|name| control && !name.is_empty()) {
+            *seen.entry(name).or_default() += 1;
+        }
+    }
+    seen.into_iter().filter(|(_, count)| *count > 1).map(|(name, count)| format!("{name} ×{count}")).collect()
 }
 
 #[test]
@@ -108,16 +154,44 @@ fn spending_above_the_threshold_asks_in_a_dialog_and_generates_on_yes() {
 }
 
 fn harness(session: Session) -> Harness<'static, App> {
+    harness_with(session, UiState { welcomed: true, ..UiState::default() })
+}
+
+fn harness_with(session: Session, ui: UiState) -> Harness<'static, App> {
     let mut harness =
         Harness::builder().with_context_setup(superimage_ui_egui::theme::install_fonts).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
             |ui, app: &mut App| {
                 app.step(&ui.ctx().clone());
                 app.draw(ui);
             },
-            App::headless(&egui::Context::default(), session, UiState { welcomed: true, ..UiState::default() }),
+            App::headless(&egui::Context::default(), session, ui),
         );
     harness.run();
     harness
+}
+
+#[test]
+fn the_welcome_dialog_stores_a_key_only_after_supermachine_accepts_it() {
+    let mut harness = harness_with(fixture::without_key(), UiState::default());
+    harness.get_by_label("API key").focus();
+    harness.get_by_label("API key").type_text("sk-bad-1234567890");
+    harness.run();
+    harness.get_by_label("Start").click();
+    settle(&mut harness);
+    assert!(harness.state().dialog.is_some(), "a refused key keeps the dialog open");
+    assert!(harness.query_by_label_contains("does not accept this key").is_some(), "and says why");
+    assert!(harness.state().session.settings().profiles.is_empty(), "nothing was stored");
+
+    harness.get_by_label("API key").focus();
+    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    harness.get_by_label("API key").type_text("sk-good-1234567890");
+    harness.run();
+    assert!(harness.query_by_label_contains("does not accept this key").is_none(), "typing another key clears the error");
+    harness.get_by_label("Start").click();
+    settle(&mut harness);
+    assert!(harness.state().dialog.is_none(), "an accepted key closes the dialog");
+    assert_eq!(harness.state().session.settings().profiles.len(), 1);
+    assert!(harness.state().session.has_key());
 }
 
 /// Runs frames until no background task is left, at most a few seconds. Tasks the app starts
