@@ -1,0 +1,42 @@
+[package]
+name = "superimage-ui-egui"
+description = "SuperImage Studio's egui shell: theme tokens, icons, window chrome, pages and the app state."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+autotests = false
+
+[lints]
+workspace = true
+
+[dependencies]
+superimage-core.workspace = true
+superimage-engine.workspace = true
+superimage-api.workspace = true
+superimage-library.workspace = true
+superimage-claude.workspace = true
+superimage-platform.workspace = true
+superimage-automation.workspace = true
+egui.workspace = true
+eframe.workspace = true
+log.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+# Nucleo SVG icons rasterised per display scaling (see the rust-desktop-integrations skill)
+resvg = { version = "0.50", default-features = false }
+
+[dev-dependencies]
+superimage-api = { workspace = true, features = ["mock"] }
+# `wgpu`, `snapshot` and `eframe` are for tests/snapshot.rs, which renders the window offscreen.
+egui_kittest = { workspace = true, features = ["wgpu", "snapshot", "eframe"] }
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[[test]]
+name = "snapshot"
+path = "tests/snapshot.rs"

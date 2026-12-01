@@ -1,0 +1,5 @@
+# Append to apps/superimage-cli/Cargo.toml.
+
+[build-dependencies]
+# Icon + VERSIONINFO in superimage-cli.exe (build.rs). Inert on other targets.
+winresource = "0.1"

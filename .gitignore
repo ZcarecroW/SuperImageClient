@@ -1,0 +1,7 @@
+/target
+/dist
+*.log
+.DS_Store
+# Local Claude Code settings and scratch notes stay on this machine.
+.claude/settings.local.json
+/plan

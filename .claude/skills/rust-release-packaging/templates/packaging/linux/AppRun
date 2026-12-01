@@ -1,0 +1,15 @@
+#!/bin/sh
+# AppImage entry point. Starts the desktop app, or the CLI when the AppImage is called through a
+# link named superimage-cli* or with --cli as the first argument:
+#   ./SuperImage.AppImage --cli mcp
+#   ln -s ~/Apps/superimage.AppImage ~/.local/bin/superimage-cli && superimage-cli commands
+# The AppImage runtime sets ARGV0 to the name the AppImage was started by.
+HERE=$(dirname "$(readlink -f "$0")")
+case "${ARGV0##*/}" in
+    superimage-cli*) exec "$HERE/usr/bin/superimage-cli" "$@" ;;
+esac
+if [ "${1:-}" = "--cli" ]; then
+    shift
+    exec "$HERE/usr/bin/superimage-cli" "$@"
+fi
+exec "$HERE/usr/bin/superimage" "$@"

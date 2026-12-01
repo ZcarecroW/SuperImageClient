@@ -1,0 +1,761 @@
+//! The engine (layer 2: no UI): the session and the command registry.
+//!
+//! Every change goes through a command with a stable id ([`Session::execute`]), so the window,
+//! the CLI, the MCP server and tests can all do the same things. The workspace (the Create form,
+//! presets, snippets, wildcard lists) is the undoable document; settings, the library, the queue
+//! and the cloud gallery change through commands too, without undo.
+//!
+//! Network and disk work happens off the calling thread: the queue runner thread works through
+//! jobs, and one-off tasks run on their own threads. Both report through a channel that
+//! [`Session::pump`] drains (the UI calls it every frame; the CLI while it waits).
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+pub mod catalog;
+pub mod commands;
+mod events;
+mod history;
+pub mod planning;
+mod runner;
+mod services;
+mod state;
+mod tasks;
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value, json};
+use superimage_core::budget::Spent;
+use superimage_core::{Account, Cost, ImageId, Job, JobId, RemoteId, Settings, Workspace, now_millis};
+use superimage_library::Library;
+
+pub use catalog::Catalog;
+pub use commands::{CommandSpec, catalog as command_catalog, find, list};
+pub use events::{Notice, NoticeKind};
+pub use planning::Plan;
+pub use services::{RealOptions, Services, library_database, real as real_services};
+pub use state::{ClaudeState, CloudState, DirectorState, Selection};
+pub use tasks::{TaskId, TaskKind, TaskRecord};
+use events::Event;
+use history::History;
+use runner::{Runner, RunnerConfig, Shared};
+use tasks::TaskOutput;
+
+/// Save the workspace this long after the last change.
+const WORKSPACE_SAVE_DELAY: Duration = Duration::from_millis(1500);
+/// Look for library entries added by another process this often.
+const LIBRARY_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+
+/// Why a command did not run. The `Display` text is shown to users.
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum CommandError {
+    #[error("Unknown command `{0}`.")]
+    Unknown(String),
+    #[error("{why}")]
+    Disabled { command: &'static str, why: &'static str },
+    #[error("`{command}` needs `{name}`: {expected}.")]
+    BadParam { command: &'static str, name: &'static str, expected: &'static str },
+    /// Above the confirmation threshold: ask, then run again with `confirm: true`.
+    #[error("{reason}")]
+    NeedsConfirmation { command: &'static str, reason: String, cost: Cost },
+    /// A budget limit or the balance stops it.
+    #[error("{0}")]
+    Blocked(String),
+    #[error("{0}")]
+    NotFound(String),
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl CommandError {
+    /// A short machine-readable code for scripts.
+    pub fn code(&self) -> &'static str {
+        match self {
+            CommandError::Unknown(_) => "UNKNOWN_COMMAND",
+            CommandError::Disabled { .. } => "DISABLED",
+            CommandError::BadParam { .. } => "BAD_PARAM",
+            CommandError::NeedsConfirmation { .. } => "NEEDS_CONFIRMATION",
+            CommandError::Blocked(_) => "BLOCKED",
+            CommandError::NotFound(_) => "NOT_FOUND",
+            CommandError::Failed(_) => "FAILED",
+        }
+    }
+}
+
+/// Everything about the open work. One per window (or CLI run).
+pub struct Session {
+    workspace: Workspace,
+    history: History,
+    revision: u64,
+    saved_revision: u64,
+    changed_at: Option<Instant>,
+    pub(crate) selection: Selection,
+    pub(crate) settings: Settings,
+    settings_revision: u64,
+    pub(crate) services: Services,
+    pub(crate) catalog: Catalog,
+    pub(crate) account: Option<Account>,
+    pub(crate) account_error: Option<String>,
+    pub(crate) shared: Arc<Shared>,
+    runner_thread: Option<std::thread::JoinHandle<()>>,
+    manual_runner: Option<Runner>,
+    pub(crate) events_tx: Sender<Event>,
+    events_rx: Receiver<Event>,
+    pub(crate) tasks: BTreeMap<TaskId, TaskRecord>,
+    next_task: u64,
+    pub(crate) claude: ClaudeState,
+    pub(crate) cloud: CloudState,
+    notices: Vec<Notice>,
+    pub(crate) spent_session: Cost,
+    library_revision: u64,
+    last_library_check: Option<Instant>,
+    latest_library_id: Option<ImageId>,
+    /// Random state for seeds and prompt sampling.
+    pub(crate) random: superimage_core::wildcards::SplitMix64,
+}
+
+impl Session {
+    /// Opens the session: settings, workspace, cached catalog, the saved queue; starts the runner.
+    pub fn open(services: Services) -> Session {
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        let settings = if services.persist { load_settings(&services.config_dir) } else { Settings::default() };
+        let workspace = if services.persist { load_workspace(&services.data_dir) } else { Workspace::default() };
+        let shared = Arc::new(Shared::new());
+        let mut session = Session {
+            workspace,
+            history: History::default(),
+            revision: 0,
+            saved_revision: 0,
+            changed_at: None,
+            selection: Selection::default(),
+            settings,
+            settings_revision: 0,
+            services: services.clone(),
+            catalog: Catalog::default(),
+            account: None,
+            account_error: None,
+            shared: shared.clone(),
+            runner_thread: None,
+            manual_runner: None,
+            events_tx: events_tx.clone(),
+            events_rx,
+            tasks: BTreeMap::new(),
+            next_task: 1,
+            claude: ClaudeState::default(),
+            cloud: CloudState::default(),
+            notices: Vec::new(),
+            spent_session: Cost::ZERO,
+            library_revision: 0,
+            last_library_check: None,
+            latest_library_id: None,
+            random: superimage_core::wildcards::SplitMix64(now_millis() as u64 ^ 0x5EED),
+        };
+        session.services.library.set_thumbnail_size(session.settings.library.thumbnail_size);
+        session.load_cached_catalog();
+        session.restore_queue();
+        session.apply_key();
+        session.update_runner_config();
+        let runner = Runner::new(shared, services.api.clone(), services.library.clone(), events_tx);
+        if services.background {
+            session.runner_thread = runner.spawn();
+        } else {
+            session.manual_runner = Some(runner);
+        }
+        session.latest_library_id = session.services.library.latest_id().ok().flatten();
+        session
+    }
+
+    // --- Commands ----------------------------------------------------------------------------
+
+    /// Runs a command. `params` is a JSON object, or `Null` for defaults: a command never asks.
+    /// A panic inside a command is caught and reported as a failure.
+    pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        let spec = find(id).ok_or_else(|| CommandError::Unknown(id.to_owned()))?;
+        if let Err(why) = (spec.enabled)(self) {
+            return Err(CommandError::Disabled { command: spec.id, why });
+        }
+        let params = if params.is_null() { Value::Object(Default::default()) } else { params.clone() };
+        let run = spec.run;
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self, &params))) {
+            Ok(result) => result,
+            Err(_) => {
+                log::error!("command {id} panicked");
+                Err(CommandError::Failed(format!("Something went wrong in {id}.")))
+            }
+        }
+    }
+
+    /// Whether `id` would run now.
+    pub fn enabled(&self, id: &str) -> bool {
+        find(id).is_some_and(|spec| (spec.enabled)(self).is_ok())
+    }
+
+    /// Why `id` cannot run now, if it cannot.
+    pub fn disabled_reason(&self, id: &str) -> Option<&'static str> {
+        find(id).and_then(|spec| (spec.enabled)(self).err())
+    }
+
+    // --- Workspace and undo ------------------------------------------------------------------
+
+    pub fn workspace(&self) -> &Workspace {
+        &self.workspace
+    }
+
+    pub fn draft(&self) -> &superimage_core::Draft {
+        &self.workspace.draft
+    }
+
+    /// Counts every workspace change; the UI compares it to know when to refresh.
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Changes the workspace as one undo step labelled `label`. An error restores it; a change
+    /// that changed nothing leaves no step. Inside a gesture the gesture is the step.
+    pub fn edit<T>(&mut self, label: &str, change: impl FnOnce(&mut Workspace) -> Result<T, CommandError>) -> Result<T, CommandError> {
+        let before = self.workspace.clone();
+        match change(&mut self.workspace) {
+            Ok(answer) => {
+                if self.workspace != before {
+                    self.history.record(label, before);
+                    self.touch();
+                }
+                Ok(answer)
+            }
+            Err(error) => {
+                self.workspace = before;
+                Err(error)
+            }
+        }
+    }
+
+    fn touch(&mut self) {
+        self.revision += 1;
+        self.changed_at = Some(Instant::now());
+    }
+
+    /// Starts a gesture (typing in the prompt, dragging a slider): every edit until
+    /// [`Session::commit_gesture`] is one undo step; [`Session::cancel_gesture`] takes them back.
+    pub fn begin_gesture(&mut self, label: &str) {
+        self.commit_gesture();
+        self.history.begin_gesture(label, &self.workspace);
+    }
+
+    pub fn commit_gesture(&mut self) {
+        self.history.commit_gesture(&self.workspace);
+    }
+
+    pub fn cancel_gesture(&mut self) {
+        if let Some(start) = self.history.cancel_gesture()
+            && start != self.workspace
+        {
+            self.workspace = start;
+            self.touch();
+        }
+    }
+
+    pub fn in_gesture(&self) -> bool {
+        self.history.in_gesture()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.history.can_undo()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.history.can_redo()
+    }
+
+    pub fn undo_label(&self) -> Option<&str> {
+        self.history.undo_label()
+    }
+
+    pub fn redo_label(&self) -> Option<&str> {
+        self.history.redo_label()
+    }
+
+    pub(crate) fn undo(&mut self) -> bool {
+        self.commit_gesture();
+        match self.history.undo(&self.workspace) {
+            Some(previous) => {
+                self.workspace = previous;
+                self.touch();
+                true
+            }
+            None => false,
+        }
+    }
+
+    pub(crate) fn redo(&mut self) -> bool {
+        self.commit_gesture();
+        match self.history.redo(&self.workspace) {
+            Some(next) => {
+                self.workspace = next;
+                self.touch();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Writes the workspace if it changed and has been quiet for a moment (or `force`).
+    pub fn save_workspace(&mut self, force: bool) {
+        if !self.services.persist || self.revision == self.saved_revision {
+            return;
+        }
+        let quiet = self.changed_at.is_none_or(|at| at.elapsed() >= WORKSPACE_SAVE_DELAY);
+        if !force && (!quiet || self.in_gesture()) {
+            return;
+        }
+        let path = self.services.data_dir.join("workspace.json");
+        match self.workspace.write(env!("CARGO_PKG_VERSION")) {
+            Ok(bytes) => match superimage_platform::write_atomic(&path, &bytes) {
+                Ok(()) => self.saved_revision = self.revision,
+                Err(error) => log::warn!("couldn't save the workspace: {error}"),
+            },
+            Err(error) => log::warn!("couldn't save the workspace: {error}"),
+        }
+    }
+
+    // --- Settings ----------------------------------------------------------------------------
+
+    pub fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub fn settings_revision(&self) -> u64 {
+        self.settings_revision
+    }
+
+    /// Replaces the settings, applies what changed and saves them.
+    pub(crate) fn set_settings(&mut self, settings: Settings) {
+        let key_changed = settings.active_profile != self.settings.active_profile;
+        let claude_path_changed = settings.claude.cli_path != self.settings.claude.cli_path;
+        self.settings = settings;
+        self.settings_revision += 1;
+        self.services.library.set_thumbnail_size(self.settings.library.thumbnail_size);
+        if key_changed {
+            self.apply_key();
+        }
+        if claude_path_changed {
+            self.claude.status = None;
+        }
+        self.update_runner_config();
+        if self.services.persist {
+            let path = self.services.config_dir.join("settings.json");
+            if let Err(error) = superimage_platform::write_atomic(&path, &self.settings.to_json()) {
+                self.notice(Notice::error("Couldn't save the settings", error.to_string()));
+            }
+        }
+    }
+
+    pub(crate) fn update_runner_config(&self) {
+        let profile_id = self.settings.active().map(|profile| profile.id.clone()).unwrap_or_default();
+        self.shared.set_config(RunnerConfig {
+            generation: self.settings.generation.clone(),
+            embed_metadata: self.settings.library.embed_metadata,
+            profile_id,
+            watch_folders: self.settings.watch_folders.clone(),
+            poll_now: !self.services.background,
+        });
+    }
+
+    /// Gives the API client the active profile's key (the environment variable wins).
+    pub(crate) fn apply_key(&mut self) {
+        let from_env = std::env::var(superimage_platform::ENV_API_KEY).ok().filter(|key| !key.trim().is_empty());
+        let key = from_env.or_else(|| {
+            let profile = self.settings.active()?;
+            match self.services.keys.get(&profile.id) {
+                Ok(key) => key,
+                Err(error) => {
+                    self.account_error = Some(error.to_string());
+                    None
+                }
+            }
+        });
+        self.services.api.set_key(key.map(|key| key.trim().to_owned()));
+        self.account = None;
+    }
+
+    pub fn has_key(&self) -> bool {
+        self.services.api.has_key()
+    }
+
+    pub fn active_profile_id(&self) -> String {
+        self.settings.active().map(|profile| profile.id.clone()).unwrap_or_default()
+    }
+
+    // --- Catalog, account --------------------------------------------------------------------
+
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
+
+    pub fn account(&self) -> Option<&Account> {
+        self.account.as_ref()
+    }
+
+    pub fn account_error(&self) -> Option<&str> {
+        self.account_error.as_deref()
+    }
+
+    fn load_cached_catalog(&mut self) {
+        if let Ok(Some((json, at))) = self.services.library.cache_get("catalog")
+            && let Ok(mut catalog) = serde_json::from_str::<Catalog>(&json)
+        {
+            catalog.fetched_at = at;
+            self.catalog = catalog;
+        }
+    }
+
+    /// Whether the catalog should be fetched again.
+    pub fn catalog_is_stale(&self) -> bool {
+        self.catalog.is_empty() || now_millis() - self.catalog.fetched_at > catalog::MAX_AGE_MS
+    }
+
+    // --- Selection ---------------------------------------------------------------------------
+
+    pub fn selection(&self) -> &Selection {
+        &self.selection
+    }
+
+    /// The image commands act on when given none: the focused one, else the first selected.
+    pub fn focused_image(&self) -> Option<ImageId> {
+        self.selection.focus.or_else(|| self.selection.images.first().copied())
+    }
+
+    // --- Queue -------------------------------------------------------------------------------
+
+    /// A copy of every job in the queue (newest last).
+    pub fn jobs(&self) -> Vec<Job> {
+        self.shared.queue().jobs.clone()
+    }
+
+    pub fn job(&self, id: JobId) -> Option<Job> {
+        self.shared.queue().job(id).cloned()
+    }
+
+    pub fn queue_paused(&self) -> bool {
+        self.shared.queue().paused
+    }
+
+    /// Unfinished jobs and their estimated cost.
+    pub fn queue_summary(&self) -> (usize, Cost) {
+        let queue = self.shared.queue();
+        (queue.jobs.iter().filter(|job| !job.state.is_finished()).count(), runner::pending_cost(&queue))
+    }
+
+    pub fn rate_status(&self) -> superimage_api::RateStatus {
+        self.services.api.rate_status()
+    }
+
+    fn restore_queue(&mut self) {
+        let Ok(Some((json, _))) = self.services.library.cache_get("jobs") else { return };
+        let Ok(jobs) = serde_json::from_str::<Vec<Job>>(&json) else { return };
+        let held = self.shared.queue().restore(jobs);
+        if held > 0 {
+            self.notice(Notice::info("Queue paused", format!("{held} job(s) from the last session are on hold. Resume the queue to send them.")));
+        }
+    }
+
+    pub(crate) fn queue_jobs(&mut self, jobs: Vec<Job>) -> Vec<JobId> {
+        let ids = {
+            let mut queue = self.shared.queue();
+            jobs.into_iter().map(|job| queue.push(job)).collect()
+        };
+        self.shared.wake();
+        ids
+    }
+
+    /// What has been spent today (this profile, from the library's records) and this session.
+    pub fn spent(&self) -> Spent {
+        let today = self.services.library.spent_since(start_of_today(), Some(&self.active_profile_id())).unwrap_or(Cost::ZERO);
+        Spent { today, session: self.spent_session }
+    }
+
+    /// Steps the runner once when it has no thread of its own (tests).
+    pub fn step_runner(&mut self) -> bool {
+        match self.manual_runner.as_mut() {
+            Some(runner) => runner.tick(),
+            None => false,
+        }
+    }
+
+    // --- Background tasks --------------------------------------------------------------------
+
+    pub(crate) fn start_task(&mut self, kind: TaskKind, label: &str, work: impl FnOnce(Arc<AtomicBool>) -> Result<TaskOutput, String> + Send + 'static) -> TaskId {
+        let id = TaskId(self.next_task);
+        self.next_task += 1;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.tasks.insert(id, TaskRecord { id, kind: kind.clone(), label: label.to_owned(), outcome: None, cancel: cancel.clone() });
+        let name = match &kind {
+            TaskKind::Claude(_) => "claude",
+            TaskKind::Cloud => "cloud",
+            _ => "work",
+        };
+        tasks::spawn(self.events_tx.clone(), id, name, move || work(cancel));
+        id
+    }
+
+    pub fn tasks(&self) -> impl Iterator<Item = &TaskRecord> {
+        self.tasks.values()
+    }
+
+    /// Whether a task of this kind is still running.
+    pub fn busy(&self, kind: &TaskKind) -> bool {
+        self.tasks.values().any(|task| &task.kind == kind && task.outcome.is_none())
+    }
+
+    pub fn task(&self, id: TaskId) -> Option<&TaskRecord> {
+        self.tasks.get(&id)
+    }
+
+    pub fn cancel_task(&mut self, id: TaskId) {
+        if let Some(task) = self.tasks.get(&id) {
+            task.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
+    // --- Claude, cloud -----------------------------------------------------------------------
+
+    pub fn claude(&self) -> &ClaudeState {
+        &self.claude
+    }
+
+    pub fn cloud(&self) -> &CloudState {
+        &self.cloud
+    }
+
+    // --- Library -----------------------------------------------------------------------------
+
+    pub fn library(&self) -> &Arc<Library> {
+        &self.services.library
+    }
+
+    /// Counts library changes (new results, edits, entries from another process).
+    pub fn library_revision(&self) -> u64 {
+        self.library_revision
+    }
+
+    pub(crate) fn library_changed(&mut self) {
+        self.library_revision += 1;
+        self.latest_library_id = self.services.library.latest_id().ok().flatten();
+    }
+
+    pub fn services(&self) -> &Services {
+        &self.services
+    }
+
+    // --- Events and notices ------------------------------------------------------------------
+
+    pub(crate) fn notice(&mut self, notice: Notice) {
+        self.notices.push(notice);
+    }
+
+    /// Notices since the last call: toasts and desktop notifications for the window.
+    pub fn take_notices(&mut self) -> Vec<Notice> {
+        std::mem::take(&mut self.notices)
+    }
+
+    /// Applies what worker threads reported. Returns whether anything changed (repaint).
+    pub fn pump(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(event) = self.events_rx.try_recv() {
+            changed = true;
+            self.handle(event);
+        }
+        if self.last_library_check.is_none_or(|at| at.elapsed() >= LIBRARY_CHECK_INTERVAL) {
+            self.last_library_check = Some(Instant::now());
+            let latest = self.services.library.latest_id().ok().flatten();
+            if latest != self.latest_library_id {
+                self.latest_library_id = latest;
+                self.library_revision += 1;
+                changed = true;
+            }
+        }
+        self.save_workspace(false);
+        changed
+    }
+
+    fn handle(&mut self, event: Event) {
+        match event {
+            Event::JobChanged => {}
+            Event::JobFinished { ok, label, images, error } => {
+                if ok {
+                    let body = if images == 1 { label } else { format!("{label} ({images} images)") };
+                    self.notice(Notice { kind: NoticeKind::Success, title: "Ready".into(), body, desktop: true });
+                } else if let Some(error) = error {
+                    self.notice(Notice { kind: NoticeKind::Error, title: format!("Failed: {label}"), body: error, desktop: true });
+                }
+            }
+            Event::Spent { cost, credits_left, gems_left } => {
+                self.spent_session += cost;
+                if let Some(account) = self.account.as_mut() {
+                    if let Some(credits) = credits_left {
+                        account.credits = credits;
+                    } else {
+                        account.credits -= cost.credits;
+                    }
+                    if let Some(gems) = gems_left {
+                        account.gems = gems;
+                    } else {
+                        account.gems -= cost.gems;
+                    }
+                }
+            }
+            Event::LibraryChanged => self.library_changed(),
+            Event::Task { id, result } => self.task_finished(id, result),
+            Event::Stream(event) => self.claude.director.log.push(event),
+            Event::WatchFound { folder, path } => commands::watch_found(self, &folder, path),
+        }
+    }
+
+    fn task_finished(&mut self, id: TaskId, result: Result<TaskOutput, String>) {
+        let outcome = match result {
+            Ok(output) => Ok(commands::apply_task_output(self, id, output)),
+            Err(error) => {
+                let kind = self.tasks.get(&id).map(|task| task.kind.clone());
+                commands::task_failed(self, kind.as_ref(), &error);
+                Err(error)
+            }
+        };
+        if let Some(task) = self.tasks.get_mut(&id) {
+            task.outcome = Some(outcome);
+        }
+        // Keep the record list short: finished tasks older than the last 100 are dropped.
+        if self.tasks.len() > 150 {
+            let finished: Vec<TaskId> = self.tasks.values().filter(|task| task.outcome.is_some()).map(|task| task.id).collect();
+            for old in finished.iter().take(finished.len().saturating_sub(100)) {
+                self.tasks.remove(old);
+            }
+        }
+    }
+
+    // --- Waiting (CLI, MCP) ------------------------------------------------------------------
+
+    /// Pumps until the task finished or `timeout` passed; returns its outcome.
+    pub fn wait_task(&mut self, id: TaskId, timeout: Duration) -> Option<Result<Value, String>> {
+        let start = Instant::now();
+        loop {
+            self.pump();
+            if let Some(outcome) = self.tasks.get(&id).and_then(|task| task.outcome.clone()) {
+                return Some(outcome);
+            }
+            if start.elapsed() >= timeout {
+                return None;
+            }
+            if !self.step_runner() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+
+    /// Pumps until every job is finished or `timeout` passed; returns the jobs.
+    pub fn wait_jobs(&mut self, ids: &[JobId], timeout: Duration) -> Vec<Job> {
+        let start = Instant::now();
+        loop {
+            self.pump();
+            let jobs: Vec<Job> = ids.iter().filter_map(|id| self.job(*id)).collect();
+            if jobs.iter().all(|job| job.state.is_finished()) || start.elapsed() >= timeout {
+                return jobs;
+            }
+            if !self.step_runner() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
+
+    /// A summary for scripts and agents.
+    pub fn inspect(&self) -> Value {
+        let (pending, pending_cost) = self.queue_summary();
+        json!({
+            "profile": self.settings.active(),
+            "account": self.account,
+            "hasKey": self.has_key(),
+            "models": self.catalog.models.len(),
+            "draft": self.workspace.draft,
+            "queue": {"pending": pending, "pendingCost": pending_cost, "paused": self.queue_paused()},
+            "selection": self.selection,
+            "spent": self.spent(),
+            "canUndo": self.can_undo(),
+            "canRedo": self.can_redo(),
+        })
+    }
+
+    /// Stops the background threads and saves. Called when the window closes.
+    pub fn shutdown(&mut self) {
+        self.commit_gesture();
+        self.save_workspace(true);
+        self.shared.stop.store(true, Ordering::Relaxed);
+        self.shared.wake();
+        if let Some(thread) = self.runner_thread.take() {
+            let _ = thread.join();
+        }
+        self.claude.director.cancel.store(true, Ordering::Relaxed);
+    }
+
+    /// The path of the `superimage-cli` binary agents use, if known.
+    pub fn cli_exe(&self) -> Option<PathBuf> {
+        self.services.cli_exe.clone()
+    }
+
+    /// The models Claude may advise on or use (classic and premium image models).
+    pub(crate) fn model_by_key(&self, key: &str) -> Option<&superimage_core::Model> {
+        self.catalog.find(key)
+    }
+
+    /// The model of the form.
+    pub fn draft_model(&self) -> Option<&superimage_core::Model> {
+        self.workspace.draft.model_id.as_ref().and_then(|id| self.catalog.model(id))
+    }
+
+    pub(crate) fn remote_id_of(&self, image: ImageId) -> Option<RemoteId> {
+        self.services.library.get(image).ok().flatten().and_then(|image| image.remote_id)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn load_settings(dir: &std::path::Path) -> Settings {
+    let path = dir.join("settings.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => match Settings::from_json(&bytes) {
+            Ok(settings) => settings,
+            Err(error) => {
+                // Keep the broken file for the user; start from defaults.
+                let aside = dir.join(format!("settings.broken-{}.json", now_millis()));
+                let _ = std::fs::rename(&path, aside);
+                log::warn!("settings could not be read ({error}); using defaults");
+                Settings::default()
+            }
+        },
+        Err(_) => Settings::default(),
+    }
+}
+
+fn load_workspace(dir: &std::path::Path) -> Workspace {
+    let path = dir.join("workspace.json");
+    match std::fs::read(&path) {
+        Ok(bytes) => Workspace::read(&bytes).unwrap_or_else(|error| {
+            let aside = dir.join(format!("workspace.broken-{}.json", now_millis()));
+            let _ = std::fs::rename(&path, aside);
+            log::warn!("the workspace could not be read ({error}); starting fresh");
+            Workspace::default()
+        }),
+        Err(_) => Workspace::default(),
+    }
+}
+
+/// Unix ms of local midnight today.
+pub fn start_of_today() -> i64 {
+    let now = chrono::Local::now();
+    now.date_naive().and_hms_opt(0, 0, 0).and_then(|midnight| midnight.and_local_timezone(chrono::Local).earliest()).map_or(0, |midnight| midnight.timestamp_millis())
+}

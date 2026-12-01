@@ -1,0 +1,57 @@
+[package]
+name = "superimage-platform"
+description = "Operating-system services: keychain, folders, notifications, image clipboard, opening files. No UI framework."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+autotests = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["notifications"]
+# Desktop notifications through notify-rust. Optional only so that a macOS cross-check from another
+# OS can leave out mac-notification-sys, whose build script needs Apple's clang and SDK
+# (`cargo clippy -p superimage-platform --target aarch64-apple-darwin --no-default-features`).
+# Without it `notify` logs that notifications are not built in.
+notifications = ["dep:notify-rust"]
+
+[dependencies]
+thiserror.workspace = true
+log.workspace = true
+# Secrets: keyring 4 is only a v1-compatible wrapper; the Entry API lives in keyring-core and each
+# OS store is its own crate, chosen at runtime (see the rust-desktop-integrations skill). MIT OR Apache-2.0.
+keyring-core = "1.1"
+# MIT OR Apache-2.0. Default feature "z" = pure-Rust zbus on Linux (no libdbus needed to build).
+notify-rust = { version = "4.19", optional = true }
+# MIT OR Apache-2.0. Default "image-data"; "wayland-data-control" = native Wayland clipboard where the
+# compositor offers the data-control protocol (else X11/XWayland).
+arboard = { version = "3.7", features = ["wayland-data-control"] }
+# MIT. ShellExecuteExW on Windows instead of spawning powershell.exe.
+open = { version = "5.4", features = ["shellexecute-on-windows"] }
+# MIT OR Apache-2.0 (dirs-sys -> option-ext is MPL-2.0).
+directories = "6"
+# MIT. Default feature "real-sys" provides the free functions.
+which = "8"
+
+[target.'cfg(windows)'.dependencies]
+# MIT OR Apache-2.0. Windows Credential Manager (generic credentials).
+windows-native-keyring-store = "1.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# MIT OR Apache-2.0. Generic password in the login keychain.
+apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# MIT OR Apache-2.0. Secret Service (GNOME Keyring, KWallet, KeePassXC) over pure-Rust zbus, Rust crypto.
+zbus-secret-service-keyring-store = { version = "1.0", features = ["crypto-rust"] }
+# MIT OR Apache-2.0. Kernel keyring fallback for desktops without Secret Service (lost on reboot).
+linux-keyutils-keyring-store = "1.0"
+
+# One integration binary per crate.
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

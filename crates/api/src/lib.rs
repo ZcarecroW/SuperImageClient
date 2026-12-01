@@ -1,0 +1,112 @@
+//! The Supermachine HTTP client (layer 1: no UI). See the `supermachine-api` skill for how the
+//! API really behaves, and `rust-http-client` for ureq 3.
+//!
+//! [`Api`] is the interface the engine uses; [`HttpApi`] talks to the real service and
+//! [`MockApi`] (feature `mock`) simulates it for tests. Every call blocks: call them from worker
+//! threads, never from the UI thread.
+#![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+mod error;
+mod http;
+#[cfg(feature = "mock")]
+mod mock;
+/// GitHub release checks and verified downloads for the self-updater.
+pub mod updates;
+
+pub use error::ApiError;
+pub use http::{ApiConfig, HttpApi};
+#[cfg(feature = "mock")]
+pub use mock::MockApi;
+use serde::Serialize;
+use superimage_core::RemoteId;
+use superimage_core::remote::{Account, Category, Character, DryRun, Folder, ImagePrompt, Lora, Model, Page, RemoteImage, RemoteVideo, Submitted};
+use superimage_core::request::{ClassicRequest, GemRequest, ToolRequest};
+
+/// The production endpoint.
+pub const DEFAULT_BASE_URL: &str = "https://dev.supermachine.art/v1";
+/// The largest download accepted (a 4× upscale PNG can be large; videos larger still).
+pub const MAX_DOWNLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// One of the two rate-limit budgets, as the last response reported it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateBudget {
+    /// Requests allowed per window (10 for writes, 60 for reads); 0 = not known yet.
+    pub limit: u32,
+    pub remaining: u32,
+    /// Unix seconds when the window resets.
+    pub reset_at: i64,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RateStatus {
+    pub reads: RateBudget,
+    pub writes: RateBudget,
+}
+
+/// Which models `models` lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ModelList {
+    /// Classic and premium image models (`GET /models`).
+    Images,
+    /// Video models (`GET /models?type=video`).
+    Videos,
+}
+
+/// A gallery listing request (`GET /images`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageQuery {
+    pub batch_id: Option<RemoteId>,
+    pub folder_id: Option<RemoteId>,
+    pub page: u32,
+    pub per_page: u32,
+}
+
+/// Everything the app asks of Supermachine. Listing calls that the API pages (`models`, `loras`,
+/// `characters`, `folders`) fetch every page and return the whole list.
+pub trait Api: Send + Sync {
+    /// Sets (or clears) the API key used from now on.
+    fn set_key(&self, key: Option<String>);
+    fn has_key(&self) -> bool;
+    /// The rate-limit budgets as the last responses reported them.
+    fn rate_status(&self) -> RateStatus;
+
+    fn account(&self) -> Result<Account, ApiError>;
+    fn models(&self, list: ModelList) -> Result<Vec<Model>, ApiError>;
+    fn gem_models(&self) -> Result<Vec<Model>, ApiError>;
+    fn model_categories(&self) -> Result<Vec<Category>, ApiError>;
+    fn loras(&self, model_id: &RemoteId) -> Result<Vec<Lora>, ApiError>;
+    fn lora_categories(&self) -> Result<Vec<Category>, ApiError>;
+    fn characters(&self, model_id: &RemoteId) -> Result<Vec<Character>, ApiError>;
+    fn character_categories(&self) -> Result<Vec<Category>, ApiError>;
+
+    /// `POST /generate`.
+    fn generate(&self, request: &ClassicRequest) -> Result<Submitted, ApiError>;
+    /// `POST /generate` with `dryRun: true`: the price without spending (uses the write budget).
+    fn dry_run(&self, request: &ClassicRequest) -> Result<DryRun, ApiError>;
+    /// `POST /generate/gem`.
+    fn generate_gem(&self, request: &GemRequest) -> Result<Submitted, ApiError>;
+    /// An asynchronous tool (`POST /tools/…`); `ImageToPrompt` is refused here, see [`Api::image_to_prompt`].
+    fn tool(&self, request: &ToolRequest) -> Result<Submitted, ApiError>;
+    /// `POST /tools/image-to-prompt` (answers at once). `image` is base64.
+    fn image_to_prompt(&self, image: &str) -> Result<ImagePrompt, ApiError>;
+
+    fn images(&self, query: &ImageQuery) -> Result<Page<RemoteImage>, ApiError>;
+    fn image(&self, id: &RemoteId) -> Result<RemoteImage, ApiError>;
+    /// `folder` `None` moves to "uncategorised" (folder 0).
+    fn move_image(&self, id: &RemoteId, folder: Option<&RemoteId>) -> Result<(), ApiError>;
+    fn delete_image(&self, id: &RemoteId) -> Result<(), ApiError>;
+    fn videos(&self, batch_id: Option<&RemoteId>, page: u32) -> Result<Page<RemoteVideo>, ApiError>;
+    fn video(&self, id: &RemoteId) -> Result<RemoteVideo, ApiError>;
+    fn delete_video(&self, id: &RemoteId) -> Result<(), ApiError>;
+
+    fn folders(&self) -> Result<Vec<Folder>, ApiError>;
+    fn create_folder(&self, name: &str) -> Result<Folder, ApiError>;
+    fn rename_folder(&self, id: &RemoteId, name: &str) -> Result<(), ApiError>;
+    fn delete_folder(&self, id: &RemoteId, delete_images: bool) -> Result<(), ApiError>;
+
+    /// Downloads a result file (no auth header; `https` only), refusing more than `max_bytes`.
+    fn download(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, ApiError>;
+}

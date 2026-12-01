@@ -1,0 +1,33 @@
+[package]
+name = "superimage-engine"
+description = "SuperImage Studio's engine: the session (workspace with undo, selection, settings), the command registry, the job queue runner and background tasks. No UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+autotests = false
+
+[lints]
+workspace = true
+
+[dependencies]
+superimage-core.workspace = true
+superimage-api.workspace = true
+superimage-library.workspace = true
+superimage-claude.workspace = true
+superimage-platform.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+base64.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+superimage-api = { workspace = true, features = ["mock"] }
+
+# One integration binary per crate.
+[[test]]
+name = "it"
+path = "tests/it/main.rs"

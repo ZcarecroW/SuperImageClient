@@ -1,0 +1,21 @@
+[package]
+name = "superimage-automation"
+description = "SuperImage Studio's automation: the MCP server for agents and the control channel into the running app. No UI."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+superimage-core.workspace = true
+superimage-engine.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+superimage-library.workspace = true
+base64.workspace = true

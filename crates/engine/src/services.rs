@@ -1,0 +1,64 @@
+//! What the session talks to: the API, the library, Claude, the keychain, and where files live.
+//! The desktop app and the CLI fill this with real services; tests with mocks.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use superimage_api::Api;
+use superimage_claude::ClaudeRunner;
+use superimage_library::Library;
+use superimage_platform::KeyStore;
+
+#[derive(Clone)]
+pub struct Services {
+    pub api: Arc<dyn Api>,
+    pub library: Arc<Library>,
+    pub claude: Arc<dyn ClaudeRunner>,
+    pub keys: Arc<dyn KeyStore>,
+    /// `settings.json` lives here.
+    pub config_dir: PathBuf,
+    /// `workspace.json` lives here.
+    pub data_dir: PathBuf,
+    /// The `superimage-cli` executable, for agent runs that need the MCP server.
+    pub cli_exe: Option<PathBuf>,
+    /// Write settings and the workspace to disk (off in tests).
+    pub persist: bool,
+    /// Start the queue runner and watch-folder threads (off in tests that step manually).
+    pub background: bool,
+}
+
+/// Where the library's index lives inside a library folder.
+pub fn library_database(root: &std::path::Path) -> PathBuf {
+    root.join(".superimage").join("library.sqlite")
+}
+
+/// How the real services are put together (desktop app and CLI).
+pub struct RealOptions {
+    /// The `superimage-cli` executable, for agent runs.
+    pub cli_exe: Option<PathBuf>,
+    /// Start the queue runner thread.
+    pub background: bool,
+}
+
+/// The services of a real run: the folders from the OS (and `SUPERIMAGE_*` overrides), the
+/// library where the settings say, the HTTP client, the Claude CLI and the keychain.
+pub fn real(options: RealOptions) -> Result<Services, String> {
+    let dirs = superimage_platform::app_dirs();
+    let settings = std::fs::read(dirs.config.join("settings.json")).ok().and_then(|bytes| superimage_core::Settings::from_json(&bytes).ok()).unwrap_or_default();
+    let root = if settings.library.dir.trim().is_empty() { dirs.default_library.clone() } else { PathBuf::from(settings.library.dir.trim()) };
+    std::fs::create_dir_all(&root).map_err(|error| format!("Couldn't create the library folder {}: {error}", root.display()))?;
+    std::fs::create_dir_all(&dirs.data).map_err(|error| format!("Couldn't create {}: {error}", dirs.data.display()))?;
+    let library = Library::open(&root, &library_database(&root)).map_err(|error| format!("Couldn't open the library in {}: {error}", root.display()))?;
+    let claude_path = Some(settings.claude.cli_path.trim()).filter(|path| !path.is_empty()).map(PathBuf::from);
+    Ok(Services {
+        api: Arc::new(superimage_api::HttpApi::new(superimage_api::ApiConfig::default())),
+        library: Arc::new(library),
+        claude: Arc::new(superimage_claude::ClaudeCli::new(claude_path)),
+        keys: superimage_platform::keystore(),
+        config_dir: dirs.config,
+        data_dir: dirs.data,
+        cli_exe: options.cli_exe,
+        persist: true,
+        background: options.background,
+    })
+}

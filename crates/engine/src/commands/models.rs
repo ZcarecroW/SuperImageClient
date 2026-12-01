@@ -1,0 +1,408 @@
+//! Models, accounts and profiles, settings, statistics, watch folders, and the session summary.
+
+use serde_json::{Value, json};
+use superimage_api::ModelList;
+use superimage_core::library::ModelNote;
+use superimage_core::remote::{Account, Category, Model};
+use superimage_core::settings::{Profile, WatchFolder};
+use superimage_core::{ModelKind, RemoteId, Settings, ToolKind, now_millis};
+
+use super::{CommandSpec, Params, always, needs_key};
+use crate::tasks::{TaskKind, TaskOutput};
+use crate::{CommandError, Notice, Session};
+
+pub const MODELS_REFRESH: &str = "models.refresh";
+pub const MODELS_LIST: &str = "models.list";
+pub const MODELS_GET: &str = "models.get";
+pub const MODELS_SELECT: &str = "models.select";
+pub const MODELS_LORAS: &str = "models.loras";
+pub const MODELS_CHARACTERS: &str = "models.characters";
+pub const MODELS_SET_NOTE: &str = "models.setNote";
+pub const MODELS_TOGGLE_FAVORITE: &str = "models.toggleFavorite";
+pub const ACCOUNT_REFRESH: &str = "account.refresh";
+pub const PROFILE_ADD: &str = "profile.add";
+pub const PROFILE_SET_KEY: &str = "profile.setKey";
+pub const PROFILE_SWITCH: &str = "profile.switch";
+pub const PROFILE_RENAME: &str = "profile.rename";
+pub const PROFILE_REMOVE: &str = "profile.remove";
+pub const SETTINGS_GET: &str = "settings.get";
+pub const SETTINGS_UPDATE: &str = "settings.update";
+pub const STATS_USAGE: &str = "stats.usage";
+pub const WATCH_ADD: &str = "watch.add";
+pub const WATCH_REMOVE: &str = "watch.remove";
+pub const SESSION_INSPECT: &str = "session.inspect";
+
+const fn spec(id: &'static str, label: &'static str, group: &'static str, help: &'static str, params: &'static str, run: super::Run) -> CommandSpec {
+    CommandSpec { id, label, group, help, shortcut: None, params, query: false, spends: false, enabled: always, run }
+}
+
+pub(crate) const SPECS: &[CommandSpec] = &[
+    CommandSpec { enabled: needs_key, ..spec(MODELS_REFRESH, "Refresh models", "Models", "Loads the model catalog (classic, premium and video models) from Supermachine.", "{}", refresh_models) },
+    CommandSpec {
+        query: true,
+        ..spec(MODELS_LIST, "List models", "Models", "The catalog, filtered.", "{kind?: classic|premium|video, category?, text?, favorites?, capability?}", list_models)
+    },
+    CommandSpec { query: true, ..spec(MODELS_GET, "Model details", "Models", "Everything about one model, with your notes.", "{model}", get_model) },
+    spec(MODELS_SELECT, "Show model", "Models", "Shows a model in the model browser.", "{model}", select_model),
+    CommandSpec { enabled: needs_key, ..spec(MODELS_LORAS, "Load LoRA styles", "Models", "Loads the LoRA styles a model supports.", "{model?}", loras) },
+    CommandSpec { enabled: needs_key, ..spec(MODELS_CHARACTERS, "Load characters", "Models", "Loads the consistent characters a model supports.", "{model?}", characters) },
+    spec(MODELS_SET_NOTE, "Edit model notes", "Models", "Your own notes and rating (0-5) for a model.", "{model, notes?, rating?}", set_note),
+    spec(MODELS_TOGGLE_FAVORITE, "Star model", "Models", "Stars or unstars a model; starred models come first.", "{model}", toggle_favorite),
+    CommandSpec { enabled: needs_key, ..spec(ACCOUNT_REFRESH, "Refresh balance", "Account", "Reloads the account: plan, credits and gems.", "{}", refresh_account) },
+    spec(PROFILE_ADD, "Add account…", "Account", "Adds a Supermachine account (the key goes into the system keychain) and switches to it.", "{name, key}", add_profile),
+    spec(PROFILE_SET_KEY, "Change API key", "Account", "Replaces the API key of a profile.", "{id?, key}", set_key),
+    spec(PROFILE_SWITCH, "Switch account", "Account", "Makes another profile the active one.", "{id}", switch_profile),
+    spec(PROFILE_RENAME, "Rename account", "Account", "Renames a profile.", "{id?, name}", rename_profile),
+    spec(PROFILE_REMOVE, "Remove account", "Account", "Removes a profile and deletes its key from the keychain.", "{id}", remove_profile),
+    CommandSpec { query: true, ..spec(SETTINGS_GET, "Get settings", "Settings", "All preferences.", "{}", get_settings) },
+    spec(SETTINGS_UPDATE, "Change settings", "Settings", "Changes preferences with a JSON merge patch, e.g. {\"budget\": {\"dailyCredits\": 50}}.", "{patch}", update_settings),
+    CommandSpec { query: true, ..spec(STATS_USAGE, "Usage statistics", "Account", "Credits and gems spent per day, model and kind.", "{days?}", usage) },
+    spec(WATCH_ADD, "Add watch folder", "Tools", "Sends every new image in a folder through a tool automatically.", "{path, tool, settings?}", add_watch),
+    spec(WATCH_REMOVE, "Remove watch folder", "Tools", "Stops watching a folder.", "{id}", remove_watch),
+    CommandSpec { query: true, ..spec(SESSION_INSPECT, "Session summary", "Help", "Account, form, queue, selection and spending at a glance.", "{}", inspect) },
+];
+
+fn failed(error: impl ToString) -> CommandError {
+    CommandError::Failed(error.to_string())
+}
+
+fn refresh_models(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    if session.busy(&TaskKind::Catalog) {
+        return Ok(json!({ "running": true }));
+    }
+    let api = session.services.api.clone();
+    let id = session.start_task(TaskKind::Catalog, "Loading models", move |_| {
+        let images = api.models(ModelList::Images).map_err(|error| error.to_string())?;
+        // Video models need gems; a failure there should not cost the image catalog.
+        let videos = api.models(ModelList::Videos).unwrap_or_default();
+        let categories = api.model_categories().unwrap_or_default();
+        Ok(TaskOutput::Catalog { images, videos, categories })
+    });
+    Ok(json!({ "task": id }))
+}
+
+pub(crate) fn catalog_loaded(session: &mut Session, images: Vec<Model>, videos: Vec<Model>, categories: Vec<Category>) -> Value {
+    let mut models = images;
+    for video in videos {
+        if !models.iter().any(|model| model.id == video.id) {
+            models.push(video);
+        }
+    }
+    session.catalog.models = models;
+    session.catalog.categories = categories;
+    session.catalog.fetched_at = now_millis();
+    if let Ok(json) = serde_json::to_string(&session.catalog)
+        && let Err(error) = session.library().cache_put("catalog", &json)
+    {
+        log::warn!("couldn't cache the catalog: {error}");
+    }
+    // A fresh form gets a sensible model.
+    let missing = session.draft().model_id.as_ref().is_none_or(|id| session.catalog.model(id).is_none());
+    if missing && let Some(model) = session.catalog.default_model().cloned() {
+        let _ = session.edit("Choose model", |workspace| {
+            workspace.draft.adapt_to(&model);
+            Ok(())
+        });
+    }
+    json!({
+        "models": session.catalog.models.len(),
+        "classic": session.catalog.count(ModelKind::Classic),
+        "premium": session.catalog.count(ModelKind::GemImage),
+        "video": session.catalog.count(ModelKind::Video),
+    })
+}
+
+fn model_of(session: &Session, p: &Params<'_>) -> Result<Model, CommandError> {
+    let key = p.opt_str("model")?.or(p.opt_str("id")?);
+    let model = match key {
+        Some(key) => session.catalog.find(&key),
+        None => session.selection.model.as_ref().and_then(|id| session.catalog.model(id)).or_else(|| session.draft_model()),
+    };
+    model.cloned().ok_or_else(|| CommandError::NotFound("No such model; refresh the models or check the id.".into()))
+}
+
+fn list_models(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(MODELS_LIST, params);
+    let kind = p.opt_str("kind")?;
+    let category = p.opt_str("category")?.map(|category| category.to_lowercase());
+    let text = p.opt_str("text")?.map(|text| text.to_lowercase());
+    let favorites = p.bool_or("favorites", false)?;
+    let capability = p.opt_str("capability")?;
+    let starred = &session.settings.favorite_models;
+    let models: Vec<Value> = session
+        .catalog
+        .models
+        .iter()
+        .filter(|model| match kind.as_deref() {
+            Some("classic") => model.kind() == ModelKind::Classic,
+            Some("premium" | "gem") => model.kind() == ModelKind::GemImage,
+            Some("video") => model.kind() == ModelKind::Video,
+            _ => true,
+        })
+        .filter(|model| category.as_ref().is_none_or(|category| model.categories.iter().any(|c| c.name.to_lowercase() == *category)))
+        .filter(|model| text.as_ref().is_none_or(|text| model.title.to_lowercase().contains(text) || model.description.to_lowercase().contains(text)))
+        .filter(|model| !favorites || starred.contains(&model.id.0))
+        .filter(|model| match capability.as_deref() {
+            Some("img2img") => model.capabilities.img2img,
+            Some("lora") => model.capabilities.lora,
+            Some("character") => model.capabilities.character,
+            Some("controlnet") => model.capabilities.controlnet,
+            _ => true,
+        })
+        .map(|model| {
+            json!({"id": model.id, "slug": model.slug, "title": model.title, "kind": model.kind(), "categories": model.categories.iter().map(|c| &c.name).collect::<Vec<_>>(),
+                   "price": model.price_range(), "capabilities": model.capabilities, "favorite": starred.contains(&model.id.0)})
+        })
+        .collect();
+    Ok(Value::Array(models))
+}
+
+fn get_model(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let model = model_of(session, &Params::new(MODELS_GET, params))?;
+    let note = session.library().model_note(&model.id).unwrap_or_default();
+    Ok(json!({ "model": model, "kind": model.kind(), "price": model.price_range(), "note": note,
+               "loras": session.catalog.loras.get(&model.id), "characters": session.catalog.characters.get(&model.id) }))
+}
+
+fn select_model(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let model = model_of(session, &Params::new(MODELS_SELECT, params))?;
+    session.selection.model = Some(model.id.clone());
+    Ok(Value::Null)
+}
+
+fn loras(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let model = model_of(session, &Params::new(MODELS_LORAS, params))?;
+    if let Some(loras) = session.catalog.loras.get(&model.id) {
+        return Ok(json!({ "loras": loras }));
+    }
+    let api = session.services.api.clone();
+    let id = model.id.clone();
+    let task = session.start_task(TaskKind::Loras(model.id.clone()), "Loading LoRA styles", move |_| {
+        api.loras(&id).map(|loras| TaskOutput::Loras { model: id, loras }).map_err(|error| error.to_string())
+    });
+    Ok(json!({ "task": task }))
+}
+
+fn characters(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let model = model_of(session, &Params::new(MODELS_CHARACTERS, params))?;
+    if let Some(characters) = session.catalog.characters.get(&model.id) {
+        return Ok(json!({ "characters": characters }));
+    }
+    let api = session.services.api.clone();
+    let id = model.id.clone();
+    let task = session.start_task(TaskKind::Characters(model.id.clone()), "Loading characters", move |_| {
+        api.characters(&id).map(|characters| TaskOutput::Characters { model: id, characters }).map_err(|error| error.to_string())
+    });
+    Ok(json!({ "task": task }))
+}
+
+fn set_note(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(MODELS_SET_NOTE, params);
+    let model = model_of(session, &p)?;
+    let mut note = session.library().model_note(&model.id).unwrap_or(ModelNote { model_id: model.id.clone(), ..ModelNote::default() });
+    if let Some(notes) = p.opt_str("notes")? {
+        note.notes = notes;
+    }
+    if let Some(rating) = p.opt_u64("rating")? {
+        note.rating = rating.min(5) as u8;
+    }
+    session.library().set_model_note(&note).map_err(failed)?;
+    session.library_changed();
+    Ok(Value::Null)
+}
+
+fn toggle_favorite(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let model = model_of(session, &Params::new(MODELS_TOGGLE_FAVORITE, params))?;
+    let mut settings = session.settings.clone();
+    let starred = if settings.favorite_models.contains(&model.id.0) {
+        settings.favorite_models.retain(|id| id != &model.id.0);
+        false
+    } else {
+        settings.favorite_models.push(model.id.0.clone());
+        true
+    };
+    session.set_settings(settings);
+    Ok(json!({ "favorite": starred }))
+}
+
+fn refresh_account(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let api = session.services.api.clone();
+    let profile_id = session.active_profile_id();
+    let id = session.start_task(TaskKind::Account, "Loading the account", move |_| {
+        api.account().map(|account| TaskOutput::Account { profile_id, account }).map_err(|error| error.to_string())
+    });
+    Ok(json!({ "task": id }))
+}
+
+pub(crate) fn account_loaded(session: &mut Session, profile_id: &str, account: Account) -> Value {
+    let mut settings = session.settings.clone();
+    if let Some(profile) = settings.profiles.iter_mut().find(|profile| profile.id == profile_id)
+        && profile.email != account.email
+    {
+        profile.email = account.email.clone();
+        session.set_settings(settings);
+    }
+    // Ignore an answer that arrives after the user switched to another profile.
+    if session.active_profile_id() == profile_id || profile_id.is_empty() {
+        session.account = Some(account.clone());
+        session.account_error = None;
+    }
+    serde_json::to_value(&account).unwrap_or_default()
+}
+
+/// "…r17rto": the end of a key, enough to tell keys apart.
+fn key_hint(key: &str) -> String {
+    let tail: String = key.chars().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect();
+    format!("…{tail}")
+}
+
+fn valid_key(command: &'static str, key: &str) -> Result<String, CommandError> {
+    let key = key.trim().to_owned();
+    if key.len() < 8 || key.contains(char::is_whitespace) {
+        return Err(CommandError::BadParam { command, name: "key", expected: "a Supermachine API key (sk-…)" });
+    }
+    Ok(key)
+}
+
+fn add_profile(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(PROFILE_ADD, params);
+    let key = valid_key(PROFILE_ADD, &p.str("key")?)?;
+    let name = p.opt_str("name")?.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| format!("Account {}", session.settings.profiles.len() + 1));
+    let id = superimage_platform::random_id();
+    session.services.keys.set(&id, &key).map_err(|error| CommandError::Failed(format!("Couldn't store the key: {error}")))?;
+    let mut settings = session.settings.clone();
+    settings.profiles.push(Profile { id: id.clone(), name, email: String::new(), key_hint: key_hint(&key) });
+    settings.active_profile = id.clone();
+    session.set_settings(settings);
+    session.apply_key();
+    refresh_account(session, &Value::Null)?;
+    if session.catalog_is_stale() {
+        refresh_models(session, &Value::Null)?;
+    }
+    Ok(json!({ "id": id }))
+}
+
+fn profile_id(session: &Session, p: &Params<'_>) -> Result<String, CommandError> {
+    let id = p.opt_str("id")?.unwrap_or_else(|| session.active_profile_id());
+    if session.settings.profiles.iter().any(|profile| profile.id == id) { Ok(id) } else { Err(CommandError::NotFound(format!("There is no profile \"{id}\"."))) }
+}
+
+fn set_key(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(PROFILE_SET_KEY, params);
+    let id = profile_id(session, &p)?;
+    let key = valid_key(PROFILE_SET_KEY, &p.str("key")?)?;
+    session.services.keys.set(&id, &key).map_err(|error| CommandError::Failed(format!("Couldn't store the key: {error}")))?;
+    let mut settings = session.settings.clone();
+    if let Some(profile) = settings.profiles.iter_mut().find(|profile| profile.id == id) {
+        profile.key_hint = key_hint(&key);
+    }
+    session.set_settings(settings);
+    if id == session.active_profile_id() {
+        session.apply_key();
+        refresh_account(session, &Value::Null)?;
+    }
+    Ok(Value::Null)
+}
+
+fn switch_profile(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let id = profile_id(session, &Params::new(PROFILE_SWITCH, params))?;
+    let mut settings = session.settings.clone();
+    settings.active_profile = id;
+    session.set_settings(settings);
+    session.apply_key();
+    session.cloud = crate::CloudState::default();
+    if session.has_key() {
+        refresh_account(session, &Value::Null)?;
+    }
+    Ok(Value::Null)
+}
+
+fn rename_profile(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(PROFILE_RENAME, params);
+    let id = profile_id(session, &p)?;
+    let name = p.str("name")?;
+    let mut settings = session.settings.clone();
+    if let Some(profile) = settings.profiles.iter_mut().find(|profile| profile.id == id) {
+        profile.name = name;
+    }
+    session.set_settings(settings);
+    Ok(Value::Null)
+}
+
+fn remove_profile(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let id = profile_id(session, &Params::new(PROFILE_REMOVE, params))?;
+    if let Err(error) = session.services.keys.delete(&id) {
+        session.notice(Notice::error("The key could not be removed from the keychain", error.to_string()));
+    }
+    let mut settings = session.settings.clone();
+    settings.profiles.retain(|profile| profile.id != id);
+    if settings.active_profile == id {
+        settings.active_profile = settings.profiles.first().map(|profile| profile.id.clone()).unwrap_or_default();
+    }
+    session.set_settings(settings);
+    session.apply_key();
+    Ok(Value::Null)
+}
+
+fn get_settings(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    Ok(serde_json::to_value(session.settings()).unwrap_or_default())
+}
+
+fn update_settings(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let patch = params.get("patch").cloned().unwrap_or_else(|| params.clone());
+    // Profiles change through their own commands (the keychain must follow).
+    if patch.get("profiles").is_some() {
+        return Err(CommandError::BadParam { command: SETTINGS_UPDATE, name: "patch.profiles", expected: "profile.* commands instead" });
+    }
+    let settings: Settings = session.settings.patched(&patch).map_err(|error| CommandError::Failed(format!("The settings change was not applied: {error}")))?;
+    session.set_settings(settings);
+    Ok(serde_json::to_value(session.settings()).unwrap_or_default())
+}
+
+fn usage(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let days = Params::new(STATS_USAGE, params).opt_u64("days")?.unwrap_or(30).clamp(1, 3650) as i64;
+    let since = crate::start_of_today() - (days - 1) * 86_400_000;
+    let offset = chrono::Local::now().offset().local_minus_utc() / 60;
+    let report = session.library().usage(since, offset).map_err(failed)?;
+    Ok(json!({ "days": days, "report": report, "spent": session.spent() }))
+}
+
+fn add_watch(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(WATCH_ADD, params);
+    let path = p.str("path")?;
+    if !std::path::Path::new(&path).is_dir() {
+        return Err(CommandError::Failed(format!("{path} is not a folder.")));
+    }
+    let tool: ToolKind = serde_json::from_value(Value::from(p.str("tool")?))
+        .map_err(|_| CommandError::BadParam { command: WATCH_ADD, name: "tool", expected: "upscale, removeBackground, instruct or fluxImg2Img" })?;
+    if matches!(tool, ToolKind::FaceSwap | ToolKind::ImageToPrompt) {
+        return Err(CommandError::BadParam { command: WATCH_ADD, name: "tool", expected: "a tool that needs one image (not face swap or image to prompt)" });
+    }
+    let settings = p.get("settings").and_then(Value::as_object).cloned().unwrap_or_default();
+    let id = superimage_platform::random_id();
+    let mut all = session.settings.clone();
+    all.watch_folders.push(WatchFolder { id: id.clone(), path, enabled: true, tool, settings });
+    session.set_settings(all);
+    Ok(json!({ "id": id }))
+}
+
+fn remove_watch(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let id = Params::new(WATCH_REMOVE, params).str("id")?;
+    let mut settings = session.settings.clone();
+    let before = settings.watch_folders.len();
+    settings.watch_folders.retain(|folder| folder.id != id);
+    if settings.watch_folders.len() == before {
+        return Err(CommandError::NotFound(format!("There is no watch folder \"{id}\".")));
+    }
+    session.set_settings(settings);
+    Ok(Value::Null)
+}
+
+fn inspect(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    Ok(session.inspect())
+}
+
+/// The model ids a script may name: id, slug or title.
+pub fn resolve_model(session: &Session, key: &str) -> Option<RemoteId> {
+    session.catalog.find(key).map(|model| model.id.clone())
+}

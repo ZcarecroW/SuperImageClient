@@ -1,0 +1,13 @@
+# Changes to the root Cargo.toml for the public GPL release (the version stays the one source of
+# truth: release.yml fails when the pushed tag vX.Y.Z differs from it).
+
+[workspace.package]
+version = "0.1.0"                 # bump this, commit, then tag vX.Y.Z
+license = "GPL-3.0-or-later"      # was "MIT OR Apache-2.0"; also replace the README's licence section
+repository = "https://github.com/ZcarecroW/SuperImageClient"
+homepage = "https://github.com/ZcarecroW/SuperImageClient"
+
+# Each app then inherits them:
+#   repository.workspace = true
+#   homepage.workspace = true
+# and the GPL text goes in LICENSE at the repository root (the MSI, zip, .deb and tarball ship it).

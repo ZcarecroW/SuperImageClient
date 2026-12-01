@@ -1,0 +1,249 @@
+//! Textures for library thumbnails, full-size previews and web images (model previews, the
+//! cloud gallery). Decoding and downloading happen on worker threads; the newest request is
+//! served first (what the user scrolled to), and the least recently used textures are dropped.
+
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Condvar, Mutex};
+
+use egui::{ColorImage, TextureHandle, TextureOptions};
+use superimage_api::Api;
+use superimage_core::ImageId;
+use superimage_library::{Library, Rgba, decode_rgba};
+
+/// Decoding threads.
+const WORKERS: usize = 4;
+/// Textures kept before the least recently used are dropped.
+const CAPACITY: usize = 500;
+/// Longest side of a full-size preview texture.
+const FULL_SIDE: u32 = 2048;
+/// Longest side of a web image texture (cards, cloud gallery).
+const WEB_SIDE: u32 = 640;
+/// Largest web image downloaded.
+const WEB_MAX_BYTES: u64 = 25 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ImageKey {
+    Thumb(ImageId),
+    Full(ImageId),
+    Web(u64),
+}
+
+enum Slot {
+    Loading,
+    Ready(TextureHandle),
+    Failed,
+}
+
+struct Request {
+    key: ImageKey,
+    url: Option<String>,
+}
+
+#[derive(Default)]
+struct Queue {
+    stack: Vec<Request>,
+    stop: bool,
+}
+
+pub struct ImageCache {
+    slots: HashMap<ImageKey, Slot>,
+    recent: VecDeque<ImageKey>,
+    queue: Arc<(Mutex<Queue>, Condvar)>,
+    results: Receiver<(ImageKey, Result<ColorImage, String>)>,
+}
+
+impl ImageCache {
+    pub fn new(library: Arc<Library>, api: Arc<dyn Api>, cache_dir: PathBuf, ctx: egui::Context) -> Self {
+        let queue: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
+        let (sender, results) = channel();
+        for index in 0..WORKERS {
+            let worker = Worker { library: library.clone(), api: api.clone(), cache_dir: cache_dir.join("web"), sender: sender.clone(), ctx: ctx.clone() };
+            let queue = queue.clone();
+            let _ = std::thread::Builder::new().name(format!("superimage-images-{index}")).spawn(move || worker.run(&queue));
+        }
+        Self { slots: HashMap::new(), recent: VecDeque::new(), queue, results }
+    }
+
+    /// The texture, if loaded; otherwise asks for it and returns `None` for now.
+    pub fn get(&mut self, key: ImageKey) -> Option<TextureHandle> {
+        self.touch(key);
+        match self.slots.get(&key) {
+            Some(Slot::Ready(texture)) => Some(texture.clone()),
+            Some(Slot::Loading | Slot::Failed) => None,
+            None => {
+                self.request(key, None);
+                None
+            }
+        }
+    }
+
+    pub fn thumb(&mut self, id: ImageId) -> Option<TextureHandle> {
+        self.get(ImageKey::Thumb(id))
+    }
+
+    /// The full-size preview, falling back to the thumbnail while it loads.
+    pub fn full(&mut self, id: ImageId) -> Option<TextureHandle> {
+        self.get(ImageKey::Full(id)).or_else(|| self.get(ImageKey::Thumb(id)))
+    }
+
+    /// A web image by URL.
+    pub fn web(&mut self, url: &str) -> Option<TextureHandle> {
+        if !url.starts_with("https://") {
+            return None;
+        }
+        let key = ImageKey::Web(hash(url));
+        self.touch(key);
+        match self.slots.get(&key) {
+            Some(Slot::Ready(texture)) => Some(texture.clone()),
+            Some(_) => None,
+            None => {
+                self.request(key, Some(url.to_owned()));
+                None
+            }
+        }
+    }
+
+    /// Whether loading this key failed (shown as a placeholder, not retried).
+    pub fn failed(&self, key: ImageKey) -> bool {
+        matches!(self.slots.get(&key), Some(Slot::Failed))
+    }
+
+    /// Forgets an image (after an edit or delete) so it is loaded again when shown.
+    pub fn forget(&mut self, id: ImageId) {
+        self.slots.remove(&ImageKey::Thumb(id));
+        self.slots.remove(&ImageKey::Full(id));
+    }
+
+    /// Takes finished decodes and turns them into textures. Call once per frame.
+    pub fn pump(&mut self, ctx: &egui::Context) {
+        while let Ok((key, result)) = self.results.try_recv() {
+            let slot = match result {
+                Ok(image) => Slot::Ready(ctx.load_texture(format!("{key:?}"), image, TextureOptions::LINEAR)),
+                Err(error) => {
+                    log::debug!("image {key:?} failed: {error}");
+                    Slot::Failed
+                }
+            };
+            self.slots.insert(key, slot);
+        }
+        while self.slots.len() > CAPACITY {
+            let Some(oldest) = self.recent.pop_front() else { break };
+            if !matches!(self.slots.get(&oldest), Some(Slot::Loading)) {
+                self.slots.remove(&oldest);
+            }
+        }
+    }
+
+    fn touch(&mut self, key: ImageKey) {
+        if let Some(position) = self.recent.iter().rposition(|recent| *recent == key) {
+            if position + 1 == self.recent.len() {
+                return;
+            }
+            self.recent.remove(position);
+        }
+        self.recent.push_back(key);
+        if self.recent.len() > CAPACITY * 2 {
+            self.recent.pop_front();
+        }
+    }
+
+    fn request(&mut self, key: ImageKey, url: Option<String>) {
+        self.slots.insert(key, Slot::Loading);
+        let (lock, wake) = &*self.queue;
+        if let Ok(mut queue) = lock.lock() {
+            queue.stack.push(Request { key, url });
+            wake.notify_one();
+        }
+    }
+}
+
+impl Drop for ImageCache {
+    fn drop(&mut self) {
+        let (lock, wake) = &*self.queue;
+        if let Ok(mut queue) = lock.lock() {
+            queue.stop = true;
+            wake.notify_all();
+        }
+    }
+}
+
+fn hash(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn color_image(rgba: Rgba) -> ColorImage {
+    ColorImage::from_rgba_unmultiplied([rgba.width as usize, rgba.height as usize], &rgba.pixels)
+}
+
+struct Worker {
+    library: Arc<Library>,
+    api: Arc<dyn Api>,
+    cache_dir: PathBuf,
+    sender: Sender<(ImageKey, Result<ColorImage, String>)>,
+    ctx: egui::Context,
+}
+
+impl Worker {
+    fn run(&self, queue: &(Mutex<Queue>, Condvar)) {
+        let (lock, wake) = queue;
+        loop {
+            let request = {
+                let Ok(mut guard) = lock.lock() else { return };
+                loop {
+                    if guard.stop {
+                        return;
+                    }
+                    // Newest first: the last thing scrolled to is what the user looks at.
+                    if let Some(request) = guard.stack.pop() {
+                        break request;
+                    }
+                    guard = match wake.wait(guard) {
+                        Ok(guard) => guard,
+                        Err(_) => return,
+                    };
+                }
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.load(&request))).unwrap_or_else(|_| Err("decoder stopped".into()));
+            if self.sender.send((request.key, result)).is_err() {
+                return;
+            }
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn load(&self, request: &Request) -> Result<ColorImage, String> {
+        match request.key {
+            ImageKey::Thumb(id) => {
+                let image = self.library.get(id).map_err(|error| error.to_string())?.ok_or("gone")?;
+                self.library.thumbnail_rgba(&image).map(color_image).map_err(|error| error.to_string())
+            }
+            ImageKey::Full(id) => {
+                let image = self.library.get(id).map_err(|error| error.to_string())?.ok_or("gone")?;
+                if image.is_video() {
+                    return self.library.thumbnail_rgba(&image).map(color_image).map_err(|error| error.to_string());
+                }
+                self.library.image_rgba(&image, FULL_SIDE).map(color_image).map_err(|error| error.to_string())
+            }
+            ImageKey::Web(key) => {
+                let url = request.url.as_deref().ok_or("no url")?;
+                let path = self.cache_dir.join(format!("{key:016x}"));
+                let bytes = match std::fs::read(&path) {
+                    Ok(bytes) => bytes,
+                    Err(_) => {
+                        let bytes = self.api.download(url, WEB_MAX_BYTES).map_err(|error| error.to_string())?;
+                        let _ = std::fs::create_dir_all(&self.cache_dir);
+                        let _ = superimage_platform::write_atomic(&path, &bytes);
+                        bytes
+                    }
+                };
+                decode_rgba(&bytes, WEB_SIDE).map(color_image).map_err(|error| error.to_string())
+            }
+        }
+    }
+}

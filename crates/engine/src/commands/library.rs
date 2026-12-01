@@ -1,0 +1,267 @@
+//! The local library: search, selection, ratings, tags, notes, deleting, importing, exporting.
+
+use std::path::PathBuf;
+
+use serde_json::{Value, json};
+use superimage_core::library::normalize_tag;
+use superimage_core::{ImageId, LibraryQuery};
+
+use super::{CommandSpec, Params, always};
+use crate::tasks::{TaskKind, TaskOutput};
+use crate::{CommandError, Session};
+
+pub const LIBRARY_SEARCH: &str = "library.search";
+pub const LIBRARY_GET: &str = "library.get";
+pub const LIBRARY_SELECT: &str = "library.select";
+pub const LIBRARY_RATE: &str = "library.setRating";
+pub const LIBRARY_FAVORITE: &str = "library.setFavorite";
+pub const LIBRARY_TOGGLE_FAVORITE: &str = "library.toggleFavorite";
+pub const LIBRARY_ADD_TAGS: &str = "library.addTags";
+pub const LIBRARY_REMOVE_TAGS: &str = "library.removeTags";
+pub const LIBRARY_SET_TITLE: &str = "library.setTitle";
+pub const LIBRARY_SET_NOTES: &str = "library.setNotes";
+pub const LIBRARY_DELETE: &str = "library.delete";
+pub const LIBRARY_IMPORT: &str = "library.import";
+pub const LIBRARY_EXPORT_ZIP: &str = "library.exportZip";
+pub const LIBRARY_CONTACT_SHEET: &str = "library.contactSheet";
+pub const LIBRARY_LINEAGE: &str = "library.lineage";
+pub const LIBRARY_TAGS: &str = "library.tags";
+
+const fn spec(id: &'static str, label: &'static str, help: &'static str, params: &'static str, run: super::Run) -> CommandSpec {
+    CommandSpec { id, label, group: "Library", help, shortcut: None, params, query: false, spends: false, enabled: always, run }
+}
+
+pub(crate) const SPECS: &[CommandSpec] = &[
+    CommandSpec {
+        query: true,
+        ..spec(
+            LIBRARY_SEARCH,
+            "Search library",
+            "Finds library images by text (prompt, title, tags, notes) and filters.",
+            "{text?, modelId?, kinds?, minRating?, favoritesOnly?, tag?, since?, until?, folderId?, gridId?, parentId?, sort?: newest|oldest|rating|relevance, limit?, offset?}",
+            search,
+        )
+    },
+    CommandSpec { query: true, ..spec(LIBRARY_GET, "Get image", "One library image with everything stored about it.", "{id?}", get) },
+    spec(LIBRARY_SELECT, "Select images", "Selects library images (what commands act on when given no ids).", "{ids, focus?}", select),
+    spec(LIBRARY_RATE, "Rate", "Sets the star rating (0-5) of images.", "{ids?, rating}", set_rating),
+    spec(LIBRARY_FAVORITE, "Set favourite", "Marks images as favourites or not.", "{ids?, favorite}", set_favorite),
+    CommandSpec { shortcut: Some("F"), ..spec(LIBRARY_TOGGLE_FAVORITE, "Toggle favourite", "Flips the favourite mark of the selected images.", "{ids?}", toggle_favorite) },
+    spec(LIBRARY_ADD_TAGS, "Add tags", "Adds tags to images.", "{ids?, tags}", add_tags),
+    spec(LIBRARY_REMOVE_TAGS, "Remove tags", "Removes tags from images.", "{ids?, tags}", remove_tags),
+    spec(LIBRARY_SET_TITLE, "Set title", "Gives an image a title.", "{id?, title}", set_title),
+    spec(LIBRARY_SET_NOTES, "Set notes", "Writes notes on an image.", "{id?, notes}", set_notes),
+    // No shortcut here: the window's Delete key goes through a confirmation (ui.library.delete).
+    CommandSpec {
+        ..spec(LIBRARY_DELETE, "Delete images", "Removes images from the library and deletes their files. With cloud: true also from the Supermachine gallery.", "{ids?, keepFiles?, cloud?}", delete)
+    },
+    spec(LIBRARY_IMPORT, "Import images", "Copies image files into the library.", "{paths}", import),
+    spec(LIBRARY_EXPORT_ZIP, "Export as ZIP", "Writes the images, a JSON file per image with its settings, and an index into a ZIP file.", "{ids?, path}", export_zip),
+    spec(LIBRARY_CONTACT_SHEET, "Export contact sheet", "Writes the images as one PNG grid.", "{ids?, path, columns?, cell?}", contact_sheet),
+    CommandSpec { query: true, ..spec(LIBRARY_LINEAGE, "Show family", "The image's ancestors and descendants (upscales, edits, variations).", "{id?}", lineage) },
+    CommandSpec { query: true, ..spec(LIBRARY_TAGS, "List tags", "Every tag with how many images carry it.", "{}", tags) },
+];
+
+fn failed(error: impl ToString) -> CommandError {
+    CommandError::Failed(error.to_string())
+}
+
+fn search(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let query: LibraryQuery = serde_json::from_value(params.clone()).map_err(|_| CommandError::BadParam {
+        command: LIBRARY_SEARCH,
+        name: "params",
+        expected: "search fields (see `commands`)",
+    })?;
+    let query = LibraryQuery { limit: query.limit.clamp(1, 1000), ..query };
+    let result = session.library().search(&query).map_err(failed)?;
+    Ok(json!({ "total": result.total, "images": result.images }))
+}
+
+fn get(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let id = Params::new(LIBRARY_GET, params).image("id", session)?;
+    let image = session.library().get(id).map_err(failed)?.ok_or_else(|| CommandError::NotFound(format!("There is no library image #{id}.")))?;
+    let path = session.library().file_path(&image);
+    let mut value = serde_json::to_value(&image).unwrap_or_default();
+    if let Some(object) = value.as_object_mut() {
+        object.insert("path".into(), Value::from(path.to_string_lossy().into_owned()));
+    }
+    Ok(value)
+}
+
+/// Selecting is not an edit: no undo step.
+fn select(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_SELECT, params);
+    let ids: Vec<ImageId> = match p.get("ids") {
+        None => Vec::new(),
+        Some(_) => p.images("ids", session)?,
+    };
+    let focus = match p.get("focus") {
+        Some(_) => Some(p.image("focus", session)?),
+        None => ids.last().copied(),
+    };
+    session.selection.images = ids;
+    session.selection.focus = focus;
+    Ok(Value::Null)
+}
+
+fn set_rating(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_RATE, params);
+    let ids = p.images("ids", session)?;
+    let rating = p.opt_u64("rating")?.filter(|rating| *rating <= 5).ok_or(CommandError::BadParam { command: LIBRARY_RATE, name: "rating", expected: "0 to 5" })? as u8;
+    let changed = session.library().set_rating(&ids, rating).map_err(failed)?;
+    session.library_changed();
+    Ok(json!({ "changed": changed }))
+}
+
+fn set_favorite(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_FAVORITE, params);
+    let ids = p.images("ids", session)?;
+    let favorite = p.bool_or("favorite", true)?;
+    let changed = session.library().set_favorite(&ids, favorite).map_err(failed)?;
+    session.library_changed();
+    Ok(json!({ "changed": changed }))
+}
+
+fn toggle_favorite(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let ids = Params::new(LIBRARY_TOGGLE_FAVORITE, params).images("ids", session)?;
+    let images = session.library().get_many(&ids).map_err(failed)?;
+    // All on unless all are already on.
+    let favorite = !images.iter().all(|image| image.favorite);
+    session.library().set_favorite(&ids, favorite).map_err(failed)?;
+    session.library_changed();
+    Ok(json!({ "favorite": favorite }))
+}
+
+fn tag_list(p: &Params<'_>) -> Result<Vec<String>, CommandError> {
+    let tags: Vec<String> = p.strings("tags")?.iter().filter_map(|tag| normalize_tag(tag)).collect();
+    if tags.is_empty() { Err(CommandError::BadParam { command: p.command, name: "tags", expected: "one or more tags" }) } else { Ok(tags) }
+}
+
+fn add_tags(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_ADD_TAGS, params);
+    let ids = p.images("ids", session)?;
+    let tags = tag_list(&p)?;
+    let changed = session.library().add_tags(&ids, &tags).map_err(failed)?;
+    session.library_changed();
+    Ok(json!({ "changed": changed }))
+}
+
+fn remove_tags(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_REMOVE_TAGS, params);
+    let ids = p.images("ids", session)?;
+    let tags = tag_list(&p)?;
+    let changed = session.library().remove_tags(&ids, &tags).map_err(failed)?;
+    session.library_changed();
+    Ok(json!({ "changed": changed }))
+}
+
+fn set_title(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_SET_TITLE, params);
+    let id = p.image("id", session)?;
+    let title = p.str("title")?;
+    session.library().set_title(id, title.trim()).map_err(failed)?;
+    session.library_changed();
+    Ok(Value::Null)
+}
+
+fn set_notes(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_SET_NOTES, params);
+    let id = p.image("id", session)?;
+    let notes = p.str("notes")?;
+    session.library().set_notes(id, &notes).map_err(failed)?;
+    session.library_changed();
+    Ok(Value::Null)
+}
+
+fn delete(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_DELETE, params);
+    let ids = p.images("ids", session)?;
+    let keep_files = p.bool_or("keepFiles", false)?;
+    let cloud = p.bool_or("cloud", false)?;
+    let remote: Vec<_> = if cloud {
+        session.library().get_many(&ids).map_err(failed)?.into_iter().filter_map(|image| image.remote_id.map(|remote| (remote, image.kind))).collect()
+    } else {
+        Vec::new()
+    };
+    let deleted = session.library().delete(&ids, !keep_files).map_err(failed)?;
+    session.selection.images.retain(|id| !ids.contains(id));
+    if session.selection.focus.is_some_and(|focus| ids.contains(&focus)) {
+        session.selection.focus = None;
+    }
+    session.library_changed();
+    if !remote.is_empty() {
+        let api = session.services.api.clone();
+        session.start_task(TaskKind::Cloud, "Deleting from the cloud gallery", move |_| {
+            let mut failures = 0;
+            for (id, kind) in &remote {
+                let result = if *kind == superimage_core::MediaKind::Video { api.delete_video(id) } else { api.delete_image(id) };
+                if result.is_err() {
+                    failures += 1;
+                }
+            }
+            if failures > 0 { Err(format!("{failures} image(s) could not be deleted from the cloud gallery.")) } else { Ok(TaskOutput::Done(json!({ "deletedInCloud": remote.len() }))) }
+        });
+    }
+    Ok(json!({ "deleted": deleted }))
+}
+
+fn import(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let paths: Vec<PathBuf> = Params::new(LIBRARY_IMPORT, params).strings("paths")?.into_iter().map(PathBuf::from).collect();
+    if paths.is_empty() {
+        return Err(CommandError::BadParam { command: LIBRARY_IMPORT, name: "paths", expected: "image file paths" });
+    }
+    let library = session.services.library.clone();
+    let profile = session.active_profile_id();
+    let id = session.start_task(TaskKind::Other("import".into()), "Importing images", move |_| {
+        let mut imported = Vec::new();
+        let mut errors = Vec::new();
+        for path in &paths {
+            let record = superimage_core::LibraryImage { profile_id: profile.clone(), ..super::generate::imported_record("") };
+            match library.import_file(path, record) {
+                Ok(image) => imported.push(image.id),
+                Err(error) => errors.push(format!("{}: {error}", path.display())),
+            }
+        }
+        Ok(TaskOutput::Done(json!({ "imported": imported, "errors": errors, "libraryChanged": true })))
+    });
+    Ok(json!({ "task": id }))
+}
+
+fn export_zip(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_EXPORT_ZIP, params);
+    let ids = p.images("ids", session)?;
+    let path = PathBuf::from(p.str("path")?);
+    let library = session.services.library.clone();
+    let id = session.start_task(TaskKind::Other("export".into()), "Exporting a ZIP", move |_| {
+        let file = std::fs::File::create(&path).map_err(|error| format!("Couldn't create {}: {error}", path.display()))?;
+        let count = library.export_zip(&ids, std::io::BufWriter::new(file)).map_err(|error| error.to_string())?;
+        Ok(TaskOutput::Done(json!({ "written": path, "images": count })))
+    });
+    Ok(json!({ "task": id }))
+}
+
+fn contact_sheet(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_CONTACT_SHEET, params);
+    let ids = p.images("ids", session)?;
+    let path = PathBuf::from(p.str("path")?);
+    let columns = p.opt_u64("columns")?.unwrap_or_else(|| (ids.len() as f64).sqrt().ceil() as u64).clamp(1, 16) as u32;
+    let cell = p.opt_u64("cell")?.unwrap_or(512).clamp(64, 2048) as u32;
+    let library = session.services.library.clone();
+    let id = session.start_task(TaskKind::Other("export".into()), "Exporting a contact sheet", move |_| {
+        let png = library.contact_sheet(&ids, columns, cell).map_err(|error| error.to_string())?;
+        superimage_platform::write_atomic(&path, &png).map_err(|error| format!("Couldn't write {}: {error}", path.display()))?;
+        Ok(TaskOutput::Done(json!({ "written": path })))
+    });
+    Ok(json!({ "task": id }))
+}
+
+fn lineage(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let id = Params::new(LIBRARY_LINEAGE, params).image("id", session)?;
+    let family = session.library().lineage(id).map_err(failed)?;
+    Ok(serde_json::to_value(family).unwrap_or_default())
+}
+
+fn tags(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    let tags = session.library().all_tags().map_err(failed)?;
+    Ok(Value::Array(tags.into_iter().map(|(tag, count)| json!({ "tag": tag, "count": count })).collect()))
+}

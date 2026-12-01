@@ -1,0 +1,369 @@
+//! Turning the form into jobs: a single request, a batch (wildcards, repeats), a comparison grid,
+//! a model showcase, or variations of an image. Pure: reads the catalog, returns jobs to queue.
+
+use serde::Serialize;
+use serde_json::{Map, Value, json};
+use superimage_core::draft::DraftError;
+use superimage_core::grid::{AxisKind, GridError};
+use superimage_core::library::GridRef;
+use superimage_core::remote::{Model, ModelKind};
+use superimage_core::request::{ControlNet, GemRequest, Img2Img, ToolKind, ToolRequest};
+use superimage_core::wildcards::{self, SplitMix64, WildcardError, WildcardList, WildcardMode};
+use superimage_core::{ComposeMode, Draft, Estimate, ImageId, ImageRef, Job, JobId, JobRequest, JobState, RemoteId, cost, now_millis};
+
+use crate::catalog::Catalog;
+
+/// The most jobs one click may queue.
+pub const MAX_JOBS: usize = 200;
+
+/// What a click on Generate would do.
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Plan {
+    #[serde(skip)]
+    pub jobs: Vec<Job>,
+    pub job_count: usize,
+    pub images: u32,
+    pub estimate: Estimate,
+    /// Things worth knowing that do not stop the plan ("3 models don't offer this size; adapted").
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum PlanError {
+    #[error(transparent)]
+    Draft(#[from] DraftError),
+    #[error(transparent)]
+    Wildcard(#[from] WildcardError),
+    #[error(transparent)]
+    Grid(#[from] GridError),
+    #[error("The model catalog is not loaded yet. Check your API key, then refresh the models.")]
+    NoCatalog,
+    #[error("The model \"{0}\" is not in the catalog.")]
+    UnknownModel(String),
+    #[error("This would queue {0} jobs; at most {MAX_JOBS} can be queued at once.")]
+    TooMany(usize),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Shared inputs of every plan.
+pub struct PlanContext<'a> {
+    pub catalog: &'a Catalog,
+    pub wildcards: &'a [WildcardList],
+    pub profile_id: &'a str,
+    /// Seeds for random choices (prompt sampling, the shared seed of a grid).
+    pub seed: u64,
+}
+
+impl PlanContext<'_> {
+    fn model(&self, id: Option<&RemoteId>) -> Result<&Model, PlanError> {
+        if self.catalog.is_empty() {
+            return Err(PlanError::NoCatalog);
+        }
+        let id = id.ok_or(DraftError::NoModel)?;
+        self.catalog.model(id).or_else(|| self.catalog.find(id.as_str())).ok_or_else(|| PlanError::UnknownModel(id.to_string()))
+    }
+}
+
+/// The jobs for the form as it is.
+pub fn plan(draft: &Draft, context: &PlanContext<'_>) -> Result<Plan, PlanError> {
+    let model = context.model(draft.model_id.as_ref())?;
+    let group = format!("g{}", now_millis());
+    let mut plan = Plan::default();
+    match draft.mode {
+        ComposeMode::Single => {
+            let prompt = if wildcards::has_variations(&draft.prompt) {
+                wildcards::expand_random(&draft.prompt, context.wildcards, 1, context.seed)?.into_iter().next().unwrap_or_default()
+            } else {
+                draft.prompt.clone()
+            };
+            plan.jobs.push(job_for(draft, model, &prompt, draft.seed, None, None, context)?);
+        }
+        ComposeMode::Batch => {
+            let prompts = match draft.batch.wildcard_mode {
+                WildcardMode::Matrix => wildcards::expand_all(&draft.prompt, context.wildcards)?,
+                WildcardMode::Random => wildcards::expand_random(&draft.prompt, context.wildcards, draft.batch.random_count.max(1) as usize, context.seed)?,
+            };
+            let repeats = draft.batch.repeats.max(1) as usize;
+            let total = prompts.len() * repeats;
+            if total > MAX_JOBS {
+                return Err(PlanError::TooMany(total));
+            }
+            for prompt in &prompts {
+                for repeat in 0..repeats {
+                    // A fixed seed steps per repeat, so repeats differ but the batch can be remade.
+                    let seed = draft.seed.map(|seed| seed.wrapping_add(repeat as u64));
+                    plan.jobs.push(job_for(draft, model, prompt, seed, Some(&group), None, context)?);
+                }
+            }
+        }
+        ComposeMode::Grid => {
+            let shared_seed = draft.seed.unwrap_or_else(|| SplitMix64(context.seed).next_seed());
+            let cells = draft.grid.cells(draft, shared_seed)?;
+            let axis_name = |axis: &Option<superimage_core::grid::Axis>| axis.as_ref().map(|axis| axis.kind.label().to_owned()).unwrap_or_default();
+            let (x_axis, y_axis) = (axis_name(&draft.grid.x), axis_name(&draft.grid.y));
+            let mut adapted = 0;
+            for cell in cells {
+                let cell_model = context.model(cell.draft.model_id.as_ref())?;
+                let mut cell_draft = cell.draft.clone();
+                if cell_model.id != model.id || cell_model.resolution(cell_draft.width, cell_draft.height).is_none() {
+                    let before = (cell_draft.width, cell_draft.height);
+                    cell_draft.adapt_to(cell_model);
+                    if before != (cell_draft.width, cell_draft.height) {
+                        adapted += 1;
+                    }
+                }
+                let mut x_label = cell.x_label.clone();
+                let mut y_label = cell.y_label.clone();
+                for (axis, label) in [(&draft.grid.x, &mut x_label), (&draft.grid.y, &mut y_label)] {
+                    if axis.as_ref().is_some_and(|axis| axis.kind == AxisKind::Model)
+                        && let Some(found) = context.catalog.find(label)
+                    {
+                        *label = found.title.clone();
+                    }
+                }
+                let grid = GridRef { id: group.clone(), x: cell.x as u32, y: cell.y as u32, x_label, y_label, x_axis: x_axis.clone(), y_axis: y_axis.clone() };
+                plan.jobs.push(job_for(&cell_draft, cell_model, &cell.prompt, cell_draft.seed, Some(&group), Some(grid), context)?);
+            }
+            if adapted > 0 {
+                plan.warnings.push(format!("{adapted} cell(s) use a different size because their model does not offer the chosen one."));
+            }
+        }
+    }
+    finish(plan)
+}
+
+/// One image per model with the same prompt: a quick way to compare models.
+pub fn showcase(base: &Draft, models: &[RemoteId], prompt: &str, context: &PlanContext<'_>) -> Result<Plan, PlanError> {
+    if prompt.trim().is_empty() {
+        return Err(DraftError::NoPrompt.into());
+    }
+    let group = format!("showcase{}", now_millis());
+    let seed = base.seed.unwrap_or_else(|| SplitMix64(context.seed).next_seed());
+    let mut plan = Plan::default();
+    for (index, id) in models.iter().enumerate() {
+        let model = context.model(Some(id))?;
+        let mut draft = Draft { prompt: prompt.to_owned(), count: 1, seed: Some(seed), mode: ComposeMode::Single, ..base.clone() };
+        draft.gem_values = Map::new();
+        draft.adapt_to(model);
+        let grid = GridRef { id: group.clone(), x: index as u32, y: 0, x_label: model.title.clone(), y_label: String::new(), x_axis: "Model".into(), y_axis: String::new() };
+        plan.jobs.push(job_for(&draft, model, prompt, Some(seed), Some(&group), Some(grid), context)?);
+    }
+    finish(plan)
+}
+
+/// A tool job on one image.
+pub fn tool_job(tool: ToolKind, image: ImageRef, second: Option<ImageRef>, settings: Map<String, Value>, parent: Option<ImageId>, prompt: &str, profile_id: &str) -> Job {
+    let request = ToolRequest { tool, image: String::new(), second_image: None, settings: settings.clone(), folder_id: None };
+    let estimate = cost::tool(tool);
+    let title = match tool {
+        ToolKind::Upscale => format!("Upscaled ×{}", settings.get("factor").and_then(Value::as_f64).map_or_else(|| "1.5".to_owned(), cost::amount)),
+        other => other.label().to_owned(),
+    };
+    Job {
+        id: JobId(0),
+        label: format!("{} · {}", tool.label(), image.describe()),
+        request: JobRequest::Tool { request, image, second_image: second },
+        state: JobState::Queued,
+        estimate,
+        expected: 1,
+        created_at: now_millis(),
+        group: None,
+        grid: None,
+        parent,
+        model_id: None,
+        model_title: tool.label().to_owned(),
+        params: json!({"tool": tool, "settings": settings, "prompt": prompt, "title": title}),
+        attempts: 0,
+        profile_id: profile_id.to_owned(),
+    }
+}
+
+fn finish(mut plan: Plan) -> Result<Plan, PlanError> {
+    if plan.jobs.len() > MAX_JOBS {
+        return Err(PlanError::TooMany(plan.jobs.len()));
+    }
+    plan.job_count = plan.jobs.len();
+    plan.images = plan.jobs.iter().map(|job| job.expected).sum();
+    plan.estimate = plan.jobs.iter().map(|job| job.estimate.clone()).sum();
+    Ok(plan)
+}
+
+/// The job for one prompt with `model`.
+fn job_for(draft: &Draft, model: &Model, prompt: &str, seed: Option<u64>, group: Option<&String>, grid: Option<GridRef>, context: &PlanContext<'_>) -> Result<Job, PlanError> {
+    let (request, estimate, expected) = match model.kind() {
+        ModelKind::Classic => {
+            let mut request = draft.classic_request(model, prompt, seed, None, None)?;
+            // Input images travel as references and are read when the job is sent.
+            let caps = model.capabilities;
+            let img2img = draft.img2img.as_ref().filter(|_| caps.img2img);
+            let controlnet = draft.controlnet.as_ref().filter(|_| caps.controlnet);
+            if let Some(input) = img2img {
+                request.img2img = Some(Img2Img { image: String::new(), strength: input.strength.clamp(0.0, 1.0) });
+            }
+            if let Some(input) = controlnet {
+                request.controlnet = Some(ControlNet { image: String::new(), module_id: 1, kind: input.kind.clone() });
+            }
+            let estimate = cost::classic(model, request.width, request.height, request.count);
+            let expected = request.count;
+            (
+                JobRequest::Classic { request, img2img: img2img.map(|input| input.image.clone()), controlnet: controlnet.map(|input| input.image.clone()) },
+                estimate,
+                expected,
+            )
+        }
+        ModelKind::GemImage | ModelKind::Video => {
+            let schema = model.schema().unwrap_or_default();
+            let mut values = draft.gem_values.clone();
+            if schema.field("positivePrompt").is_some() {
+                let text = draft.effective_prompt(prompt);
+                if text.is_empty() {
+                    return Err(DraftError::NoPrompt.into());
+                }
+                values.insert("positivePrompt".into(), Value::from(text));
+            }
+            if let (Some(seed), Some(_)) = (seed, schema.field("seed")) {
+                values.insert("seed".into(), Value::from(seed));
+            }
+            for field in &schema.inputs {
+                let missing = values.get(&field.name).is_none_or(|value| value.is_null() || value.as_str().is_some_and(str::is_empty));
+                if field.required && missing {
+                    return Err(DraftError::MissingField { field: field.label().to_owned() }.into());
+                }
+            }
+            values.retain(|_, value| !value.is_null());
+            let estimate = cost::gem(model, &values);
+            let expected = draft.images_per_job(Some(model));
+            let video = model.kind() == ModelKind::Video;
+            (JobRequest::Gem { request: GemRequest { model_id: model.id.clone(), form_values: values, folder_id: draft.folder_id.clone(), previous_task_id: None, dry_run: false }, video }, estimate, expected)
+        }
+    };
+    let shown_prompt = draft.effective_prompt(prompt);
+    let short: String = shown_prompt.chars().take(60).collect();
+    Ok(Job {
+        id: JobId(0),
+        label: format!("{} · {short}", model.title),
+        request,
+        state: JobState::Queued,
+        estimate,
+        expected,
+        created_at: now_millis(),
+        group: group.cloned(),
+        grid,
+        parent: draft.img2img.as_ref().and_then(|input| match input.image {
+            ImageRef::Library(id) => Some(id),
+            _ => None,
+        }),
+        model_id: Some(model.id.clone()),
+        model_title: model.title.clone(),
+        params: json!({
+            "prompt": shown_prompt,
+            "promptAsTyped": prompt,
+            "negativePrompt": draft.negative_prompt,
+            "width": draft.width,
+            "height": draft.height,
+            "steps": draft.steps_for(model),
+            "guidance": draft.guidance_for(model),
+            "sampler": draft.sampler,
+            "seed": seed,
+            "style": draft.style,
+            "character": draft.character,
+            "options": draft.options,
+            "gemValues": if model.kind() == ModelKind::Classic { Value::Null } else { Value::Object(draft.gem_values.clone()) },
+            "model": model.title,
+            "modelId": model.id,
+            "draft": draft,
+        }),
+        attempts: 0,
+        profile_id: context.profile_id.to_owned(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use superimage_core::grid::{Axis, GridPlan};
+
+    fn catalog() -> Catalog {
+        let models: Vec<Model> = serde_json::from_value(json!([
+            {"id": "a", "title": "Alpha", "type": "diy", "config": {"steps": {"default": 20, "min": 20, "max": 40}, "guidance": {"default": 7, "min": 5, "max": 12},
+              "resolutions": [{"width": 512, "height": 512, "creditCost": 1}, {"width": 768, "height": 768, "creditCost": 1.3}]}},
+            {"id": "b", "title": "Beta", "type": "diy", "config": {"resolutions": [{"width": 1024, "height": 1024, "creditCost": 2}]}},
+            {"id": "g", "title": "Gem", "type": "image", "usesGems": true, "gemPrice": 60,
+             "inputSchema": {"inputs": [{"name": "positivePrompt", "type": "textarea", "required": true}, {"name": "numberResults", "type": "slider", "default": 2}]}}
+        ]))
+        .unwrap();
+        Catalog { models, fetched_at: 1, ..Catalog::default() }
+    }
+
+    fn context(catalog: &Catalog) -> PlanContext<'_> {
+        PlanContext { catalog, wildcards: &[], profile_id: "p", seed: 7 }
+    }
+
+    #[test]
+    fn a_batch_queues_every_prompt_times_repeats_and_prices_them_all() {
+        let catalog = catalog();
+        let draft = Draft {
+            model_id: Some("a".into()),
+            mode: ComposeMode::Batch,
+            prompt: "a {red|blue} fox".into(),
+            width: 512,
+            height: 512,
+            count: 2,
+            batch: superimage_core::draft::BatchSettings { repeats: 3, ..Default::default() },
+            ..Default::default()
+        };
+        let plan = plan(&draft, &context(&catalog)).unwrap();
+        assert_eq!(plan.job_count, 6);
+        assert_eq!(plan.images, 12);
+        assert!((plan.estimate.cost.credits - 12.0).abs() < 1e-9);
+        assert!(plan.jobs.iter().all(|job| job.group == plan.jobs[0].group));
+    }
+
+    #[test]
+    fn a_model_grid_adapts_each_cell_to_its_model_and_says_so() {
+        let catalog = catalog();
+        let draft = Draft {
+            model_id: Some("a".into()),
+            mode: ComposeMode::Grid,
+            prompt: "a fox".into(),
+            width: 512,
+            height: 512,
+            grid: GridPlan { x: Some(Axis { kind: AxisKind::Model, values: vec!["a".into(), "b".into()] }), y: None },
+            ..Default::default()
+        };
+        let plan = plan(&draft, &context(&catalog)).unwrap();
+        assert_eq!(plan.job_count, 2);
+        let JobRequest::Classic { request, .. } = &plan.jobs[1].request else { panic!("classic") };
+        assert_eq!((request.width, request.model.as_str()), (1024, "Beta"));
+        assert_eq!(plan.jobs[1].grid.as_ref().unwrap().x_label, "Beta");
+        assert!(!plan.warnings.is_empty());
+        // Every cell shares one seed, so only the model differs.
+        let seeds: Vec<Option<u64>> = plan.jobs.iter().map(|job| match &job.request {
+            JobRequest::Classic { request, .. } => request.seed,
+            _ => None,
+        }).collect();
+        assert!(seeds[0].is_some() && seeds[0] == seeds[1]);
+    }
+
+    #[test]
+    fn a_premium_model_needs_its_required_fields_and_counts_its_results() {
+        let catalog = catalog();
+        let empty = Draft { model_id: Some("g".into()), ..Default::default() };
+        assert!(matches!(plan(&empty, &context(&catalog)), Err(PlanError::Draft(DraftError::NoPrompt))));
+        let mut draft = Draft { model_id: Some("g".into()), prompt: "a fox".into(), ..Default::default() };
+        draft.adapt_to(catalog.model(&"g".into()).unwrap());
+        let plan = plan(&draft, &context(&catalog)).unwrap();
+        assert_eq!(plan.images, 2);
+        assert!((plan.estimate.cost.gems - 120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn without_a_catalog_or_model_the_plan_says_what_is_missing() {
+        let empty = Catalog::default();
+        assert_eq!(plan(&Draft::default(), &context(&empty)).unwrap_err(), PlanError::NoCatalog);
+        let catalog = catalog();
+        assert!(matches!(plan(&Draft::default(), &context(&catalog)), Err(PlanError::Draft(DraftError::NoModel))));
+    }
+}

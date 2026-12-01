@@ -1,0 +1,24 @@
+[package]
+name = "superimage-cli"
+description = "SuperImage Studio without a window: generate, run tools, search the library, and serve MCP for agents."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+superimage-core.workspace = true
+superimage-engine.workspace = true
+superimage-automation.workspace = true
+superimage-platform.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+log.workspace = true
+env_logger.workspace = true

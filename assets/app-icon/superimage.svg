@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- SuperImage Studio app icon. Own design (CC0 within this project): a dark tile with a large
+       white four-point spark (the generated image) and a small blue one (the accent). -->
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1e1f22"/>
+      <stop offset="1" stop-color="#0a0a0c"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#tile)"/>
+  <rect x="16.5" y="16.5" width="479" height="479" rx="107.5" fill="none" stroke="#ffffff" stroke-opacity="0.15"/>
+  <path d="M232 112 Q252 252 400 280 Q252 308 232 448 Q212 308 64 280 Q212 252 232 112 Z" fill="#f2f1ee"/>
+  <path d="M380 84 Q389 141 446 150 Q389 159 380 216 Q371 159 314 150 Q371 141 380 84 Z" fill="#2d81ff"/>
+</svg>

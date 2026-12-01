@@ -1,0 +1,123 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![forbid(unsafe_code)]
+
+//! SuperImage Studio's desktop binary: arguments, logging, the window, the control channel for
+//! agents, and the platform services (file pickers). Everything else lives in the crates.
+
+use std::process::ExitCode;
+
+use superimage_engine::{RealOptions, Session, real_services};
+use superimage_ui_egui::{APP_ID, APP_NAME, App, Platform, window};
+
+const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
+const MIN_SIZE: [f32; 2] = [960.0, 600.0];
+const USAGE: &str = "Usage: superimage [--version] [--help] [--no-control]";
+
+fn main() -> ExitCode {
+    let mut control = true;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            // `--version` answers without opening a window, so installers and scripts can ask.
+            "--version" | "-V" => {
+                println!("{APP_NAME} {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            "--help" | "-h" => {
+                println!("{USAGE}\n\n--no-control  do not open the local control channel that superimage-cli and Claude Code use to drive the window");
+                return ExitCode::SUCCESS;
+            }
+            "--no-control" => control = false,
+            other => {
+                eprintln!("error: unknown argument {other}\n{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+    }
+
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,superimage=info")).init();
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("internal error: {info}");
+        previous(info);
+    }));
+
+    let cli_exe = superimage_platform::current_exe_sibling("superimage-cli");
+    let services = match real_services(RealOptions { cli_exe, background: true }) {
+        Ok(services) => services,
+        Err(error) => {
+            eprintln!("error: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let data_dir = services.data_dir.clone();
+    let session = Session::open(services);
+
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/app-icon/superimage-256.png")).ok();
+    let mut viewport = egui::ViewportBuilder::default().with_title(APP_NAME).with_app_id(APP_ID).with_inner_size(DEFAULT_SIZE).with_min_inner_size(MIN_SIZE);
+    if let Some(icon) = icon {
+        viewport = viewport.with_icon(icon);
+    }
+    let options = eframe::NativeOptions { viewport: window::chromeless(viewport), persist_window: true, ..Default::default() };
+    let result = eframe::run_native(
+        APP_ID,
+        options,
+        Box::new(move |cc| {
+            superimage_ui_egui::theme::install_fonts(&cc.egui_ctx);
+            let ctx = cc.egui_ctx.clone();
+            let (server, requests) = if control {
+                match superimage_automation::ControlServer::start(&data_dir, Box::new(move || ctx.request_repaint())) {
+                    Ok((server, requests)) => (Some(server), Some(requests)),
+                    Err(error) => {
+                        log::warn!("the control channel is off: {error}");
+                        (None, None)
+                    }
+                }
+            } else {
+                (None, None)
+            };
+            let app = App::new(cc, session, platform(), requests);
+            Ok(Box::new(Hosted { app, _server: server }))
+        }),
+    );
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// The app plus the control server, which stops (and removes its files) when the window closes.
+struct Hosted {
+    app: App,
+    _server: Option<superimage_automation::ControlServer>,
+}
+
+impl eframe::App for Hosted {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.app.logic(ctx, frame);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.app.ui(ui, frame);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        self.app.save(storage);
+    }
+
+    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
+        self.app.clear_color(visuals)
+    }
+}
+
+fn platform() -> Platform {
+    let images = || rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]);
+    Platform {
+        pick_images: Some(Box::new(move |many| if many { images().pick_files().unwrap_or_default() } else { images().pick_file().into_iter().collect() })),
+        pick_folder: Some(Box::new(|| rfd::FileDialog::new().pick_folder())),
+        pick_save: Some(Box::new(|name, extension| rfd::FileDialog::new().add_filter(extension.to_uppercase(), &[extension]).set_file_name(name).save_file())),
+        desktop: true,
+    }
+}

@@ -1,0 +1,78 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "apps/*", "xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.95"
+publish = false
+repository = "https://github.com/ZcarecroW/SuperImageClient"
+authors = ["ZcarecroW"]
+
+[workspace.dependencies]
+# internal: one crate per layer, lower layers never depend on higher ones (docs/architecture.md)
+superimage-core = { path = "crates/core" }
+superimage-api = { path = "crates/api" }
+superimage-library = { path = "crates/library" }
+superimage-claude = { path = "crates/claude" }
+superimage-platform = { path = "crates/platform" }
+superimage-engine = { path = "crates/engine" }
+superimage-automation = { path = "crates/automation" }
+superimage-ui-egui = { path = "crates/ui-egui" }
+
+# foundation
+log = "0.4"
+env_logger = "0.11"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+thiserror = "2"
+# dates for display and "today" in statistics
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# base64 for images in API requests and Claude attachments
+base64 = "0.23"
+# command-line parsing for superimage-cli
+clap = { version = "4.6", features = ["derive", "env"] }
+# version comparison for the updater
+semver = "1"
+# release checksums for the updater
+sha2 = "0.11"
+# blocking HTTP with rustls + ring (see the rust-http-client skill; webpki-roots is CDLA-Permissive-2.0)
+ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzip", "json"] }
+# the library index: bundled SQLite with FTS5 (see the rust-storage-images skill)
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+# decoding results and inputs, thumbnails, JPEG for Claude
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
+# ZIP export, pure-Rust deflate
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "time"] }
+
+# ui (one egui version for the whole workspace)
+egui = "0.37"
+# `clipboard`: without it `ctx.copy_text` and Ctrl+C/Ctrl+V in text fields silently do nothing.
+eframe = { version = "0.37", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "wayland", "x11", "persistence"] }
+egui_kittest = "0.37"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+wildcard_imports = "deny"
+
+# Dependencies optimised even in dev builds: an unoptimised egui is too slow to judge the UI by.
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+debug = 0
+strip = true

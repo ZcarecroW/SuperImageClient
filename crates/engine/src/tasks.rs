@@ -1,0 +1,83 @@
+//! One-off background work (refreshing the catalog, listing the cloud gallery, asking Claude …).
+//! Each task runs on its own thread and reports back through the session's event channel; the
+//! command that started it answers at once with the task's id.
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::Sender;
+
+use serde::Serialize;
+use serde_json::Value;
+use superimage_claude::tasks::{Advice, Critique, PromptIdea, Rewrite, Storyboard, Tagging};
+use superimage_core::remote::{Account, Category, Character, Folder, Lora, Model, Page, RemoteImage};
+use superimage_core::{ClaudeTask, ImageId, RemoteId};
+
+use crate::events::Event;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize)]
+#[serde(transparent)]
+pub struct TaskId(pub u64);
+
+/// What a finished task hands back.
+pub(crate) enum TaskOutput {
+    Account { profile_id: String, account: Account },
+    Catalog { images: Vec<Model>, videos: Vec<Model>, categories: Vec<Category> },
+    Loras { model: RemoteId, loras: Vec<Lora> },
+    Characters { model: RemoteId, characters: Vec<Character> },
+    Folders(Vec<Folder>),
+    CloudImages { folder: Option<RemoteId>, page: Page<RemoteImage> },
+    /// Image to prompt.
+    Described { text: String },
+    Ideas(Vec<PromptIdea>),
+    Rewrite(Rewrite),
+    Translation(String),
+    Critique { image: ImageId, critique: Critique },
+    Tagged { done: Vec<(ImageId, Tagging)>, failed: usize },
+    Advice(Advice),
+    Storyboard(Storyboard),
+    ChatReply(String),
+    DirectorDone { report: String },
+    ClaudeChecked { path: String, version: String },
+    /// Anything else: a JSON answer for scripts (folder created, images imported …).
+    Done(Value),
+}
+
+/// What kind of work a task is, for "busy" indicators.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "detail", rename_all = "camelCase")]
+pub enum TaskKind {
+    Account,
+    Catalog,
+    Loras(RemoteId),
+    Characters(RemoteId),
+    Cloud,
+    ImageToPrompt,
+    Claude(ClaudeTask),
+    ClaudeCheck,
+    Other(String),
+}
+
+/// A task's progress as the session records it.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskRecord {
+    pub id: TaskId,
+    pub kind: TaskKind,
+    pub label: String,
+    /// `None` while running.
+    pub outcome: Option<Result<Value, String>>,
+    #[serde(skip)]
+    pub cancel: Arc<AtomicBool>,
+}
+
+/// Runs `work` on a new thread and reports its result as an event.
+pub(crate) fn spawn(events: Sender<Event>, id: TaskId, name: &str, work: impl FnOnce() -> Result<TaskOutput, String> + Send + 'static) {
+    let reply = events.clone();
+    let spawned = std::thread::Builder::new().name(format!("superimage-task-{name}")).spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|_| Err("the task stopped unexpectedly".to_owned()));
+        let _ = reply.send(Event::Task { id, result });
+    });
+    if let Err(error) = spawned {
+        let _ = events.send(Event::Task { id, result: Err(format!("couldn't start a worker: {error}")) });
+    }
+}

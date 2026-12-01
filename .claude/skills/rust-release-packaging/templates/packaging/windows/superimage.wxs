@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  SuperImage Studio MSI, built by packaging/windows/package.ps1 (do not run wix by hand unless
+  you pass the same -d values).
+
+  Schema: http://wixtoolset.org/schemas/v4/wxs is the namespace of WiX v4, v5, v6 and v7 alike.
+  The UI namespace needs the WixToolset.UI.wixext extension (`wix extension add`, `-ext`).
+
+  Per-user install into %LOCALAPPDATA%\Programs\SuperImage Studio: no UAC prompt, so the in-app
+  updater can run the next MSI without elevation. Both exes share that folder, and the folder is
+  appended to the user's PATH so `superimage-cli` works in a new terminal.
+
+  Preprocessor variables (wix build -d Name=Value):
+    Version     numeric MSI version major.minor.patch, at most 255.255.65535
+    BinDir      folder holding superimage.exe and superimage-cli.exe
+    IconFile    superimage.ico (Add/Remove Programs icon)
+    LicenseRtf  the licence as RTF, shown by WixUI_Minimal
+
+  NEVER change the UpgradeCode: a new MSI finds and replaces the installed one through it.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+  <Package Name="SuperImage Studio"
+           Manufacturer="SuperImage Studio contributors"
+           Version="$(var.Version)"
+           UpgradeCode="87A5FF9D-063A-49E2-96CF-BBC0349D992F"
+           Scope="perUser"
+           Language="1033"
+           Compressed="yes">
+
+    <!-- Default schedule (afterInstallValidate): the old product is removed before the new one is
+         installed, so file-version rules can never keep an old exe. AllowSameVersionUpgrades lets
+         1.3.0-rc.1 -> 1.3.0 (both MSI version 1.3.0) and a rebuilt tag upgrade instead of adding
+         a second entry to Installed apps. -->
+    <MajorUpgrade AllowSameVersionUpgrades="yes"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconFile)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/ZcarecroW/SuperImageClient" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/ZcarecroW/SuperImageClient/issues" />
+    <Property Id="ARPURLUPDATEINFO" Value="https://github.com/ZcarecroW/SuperImageClient/releases" />
+
+    <!-- WixUI_Minimal: one licence page, then install. It already sets ARPNOMODIFY (defining it
+         here again fails with WIX0091). -->
+    <ui:WixUI Id="WixUI_Minimal" />
+    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLFOLDER" Name="SuperImage Studio" />
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Per-user components: each has an HKCU registry value as its KeyPath (ICE38) and the
+         user-profile folders are removed on uninstall (ICE64). The values double as the marker
+         the in-app updater reads to tell an MSI install from the portable zip.
+         A component holding a file AND a registry KeyPath cannot get a generated GUID (WIX0230),
+         so these two carry fixed GUIDs: keep them as long as the component keeps its KeyPath. -->
+    <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
+      <Component Id="GuiExe" Guid="2EEB4C49-194C-4F45-86D9-2FC5D467F887">
+        <File Id="SuperImageExe" Source="$(var.BinDir)\superimage.exe" />
+        <RegistryValue Root="HKCU" Key="Software\SuperImage Studio\Installer" Name="InstallDir" Type="string" Value="[INSTALLFOLDER]" KeyPath="yes" />
+        <!-- Start Menu entry, in the same component as its target (else ICE69). The
+             AppUserModelID ties toast notifications (notify-rust) and taskbar pins to the app. -->
+        <Shortcut Id="AppShortcut" Directory="ProgramMenuFolder" Name="SuperImage Studio" Description="SuperImage Studio" Target="[#SuperImageExe]" WorkingDirectory="INSTALLFOLDER">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="io.github.zcarecrow.superimage" />
+        </Shortcut>
+        <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+        <RemoveFolder Id="RemoveProgramsFolder" Directory="ProgramsFolder" On="uninstall" />
+      </Component>
+      <Component Id="CliExe" Guid="FFBF8A22-2DC1-456E-A282-4C9367F0A392">
+        <File Id="SuperImageCliExe" Source="$(var.BinDir)\superimage-cli.exe" />
+        <RegistryValue Root="HKCU" Key="Software\SuperImage Studio\Installer" Name="Version" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+        <!-- Appends to the user's PATH (HKCU\Environment); removed again on uninstall. Takes
+             effect in terminals started after the install. -->
+        <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" Permanent="no" System="no" />
+      </Component>
+    </ComponentGroup>
+
+    <StandardDirectory Id="ProgramMenuFolder" />
+
+    <Feature Id="Main" Title="SuperImage Studio">
+      <ComponentGroupRef Id="AppFiles" />
+    </Feature>
+  </Package>
+</Wix>
