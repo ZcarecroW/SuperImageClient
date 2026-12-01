@@ -145,6 +145,9 @@ Lint workflows: `actionlint .github/workflows/*.yml` (install shellcheck too, or
 
 ## Pitfalls (all real, most hit while verifying)
 
+Repository
+- **Scripts committed from Windows lose the executable bit** (mode 100644), and the macOS and Linux jobs then stop with `packaging/…/package.sh: Permission denied` (exit 126). After adding the templates run `git ls-files -- "*.sh" | xargs git update-index --chmod=+x` (PowerShell: `git ls-files -- "*.sh" | % { git update-index --chmod=+x -- $_ }`) and check with `git ls-files -s -- "*.sh"` (100755). Hit in the first dry run of SuperImage Studio, 2026-12-01.
+
 WiX / MSI
 - **WiX v7 refuses every command, even `wix build --help` and `wix extension add`, with `WIX7015` until the OSMF EULA is accepted** (`wix eula accept wix7` per user+machine, or `-acceptEula wix7` per call; MSBuild `<AcceptEula>wix7</AcceptEula>`). The fee applies above US$10k/year revenue from projects using WiX. This is the project owner's decision: never accept it for them; the template leaves `WIX_EULA: ""` so the job stops with an explanation. `wix --version` works without it. WiX 5.0.2 builds the same .wxs with no EULA.
 - `WIX0230`: a component with a file **and** a registry KeyPath cannot get an auto GUID. Per-user components need exactly that (ICE38: HKCU KeyPath), so give them fixed `Guid="…"` and keep each GUID as long as the component keeps its KeyPath.
