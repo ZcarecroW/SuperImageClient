@@ -44,11 +44,13 @@ pub struct RealOptions {
 /// library where the settings say, the HTTP client, the Claude CLI and the keychain.
 pub fn real(options: RealOptions) -> Result<Services, String> {
     let dirs = superimage_platform::app_dirs();
-    let settings = std::fs::read(dirs.config.join("settings.json")).ok().and_then(|bytes| superimage_core::Settings::from_json(&bytes).ok()).unwrap_or_default();
+    let settings =
+        std::fs::read(dirs.config.join("settings.json")).ok().and_then(|bytes| superimage_core::Settings::from_json(&bytes).ok()).unwrap_or_default();
     let root = if settings.library.dir.trim().is_empty() { dirs.default_library.clone() } else { PathBuf::from(settings.library.dir.trim()) };
     std::fs::create_dir_all(&root).map_err(|error| format!("Couldn't create the library folder {}: {error}", root.display()))?;
     std::fs::create_dir_all(&dirs.data).map_err(|error| format!("Couldn't create {}: {error}", dirs.data.display()))?;
-    let library = Library::open(&root, &library_database(&root)).map_err(|error| format!("Couldn't open the library in {}: {error}", root.display()))?;
+    let library =
+        Library::open(&root, &library_database(&root)).map_err(|error| format!("Couldn't open the library in {}: {error}", root.display()))?;
     let claude_path = Some(settings.claude.cli_path.trim()).filter(|path| !path.is_empty()).map(PathBuf::from);
     Ok(Services {
         api: Arc::new(superimage_api::HttpApi::new(superimage_api::ApiConfig::default())),

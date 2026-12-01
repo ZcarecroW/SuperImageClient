@@ -19,7 +19,11 @@ use superimage_engine::commands as c;
 use superimage_engine::{RealOptions, Session, TaskId, real_services};
 
 #[derive(Parser)]
-#[command(name = "superimage-cli", version, about = "SuperImage Studio from the command line: generate with Supermachine, run tools, search the library, serve MCP")]
+#[command(
+    name = "superimage-cli",
+    version,
+    about = "SuperImage Studio from the command line: generate with Supermachine, run tools, search the library, serve MCP"
+)]
 struct Cli {
     /// Print JSON on one line.
     #[arg(long, global = true)]
@@ -300,7 +304,8 @@ fn execute(command: Command) -> Result<Option<Value>, CliError> {
                 let value = serde_json::from_str(value).unwrap_or_else(|_| Value::from(value));
                 map.insert(key.to_owned(), value);
             }
-            let answer = run(&mut session, c::TOOL_RUN, json!({"tool": tool, "image": image, "secondImage": second, "settings": map, "confirm": confirm}))?;
+            let answer =
+                run(&mut session, c::TOOL_RUN, json!({"tool": tool, "image": image, "secondImage": second, "settings": map, "confirm": confirm}))?;
             let jobs = wait_answer(&mut session, &answer, Duration::from_secs(600))?;
             Ok(Some(report_jobs(&session, &jobs, out.as_deref())?))
         }
@@ -312,7 +317,11 @@ fn execute(command: Command) -> Result<Option<Value>, CliError> {
         Command::Search { text, min_rating, tag, limit } => {
             let mut session = open_library_session()?;
             let sort = if text.is_some() { "relevance" } else { "newest" };
-            Ok(Some(run(&mut session, c::LIBRARY_SEARCH, json!({"text": text.unwrap_or_default(), "minRating": min_rating, "tag": tag, "limit": limit, "sort": sort}))?))
+            Ok(Some(run(
+                &mut session,
+                c::LIBRARY_SEARCH,
+                json!({"text": text.unwrap_or_default(), "minRating": min_rating, "tag": tag, "limit": limit, "sort": sort}),
+            )?))
         }
         Command::Export { out, ids } => {
             let mut session = open_library_session()?;
@@ -373,7 +382,8 @@ fn generate(args: GenerateArgs) -> Result<Option<Value>, CliError> {
     let mut session = open_session(!args.quote)?;
     let (width, height) = match &args.size {
         Some(size) => {
-            let (width, height) = superimage_core::grid::parse_size(size).ok_or_else(|| CliError::Usage(format!("--size {size}: expected WIDTHxHEIGHT")))?;
+            let (width, height) =
+                superimage_core::grid::parse_size(size).ok_or_else(|| CliError::Usage(format!("--size {size}: expected WIDTHxHEIGHT")))?;
             (Some(width), Some(height))
         }
         None => (None, None),
@@ -449,7 +459,13 @@ fn store_key(profile: &str) -> Result<Option<Value>, CliError> {
 }
 
 fn serve_mcp(args: McpArgs) -> Result<(), CliError> {
-    let limits = Limits { max_credits: args.max_credits, max_gems: args.max_gems, max_images: args.max_images, images: !args.no_images, read_roots: args.allow_read };
+    let limits = Limits {
+        max_credits: args.max_credits,
+        max_gems: args.max_gems,
+        max_images: args.max_images,
+        images: !args.no_images,
+        read_roots: args.allow_read,
+    };
     let (stdin, stdout) = (std::io::stdin().lock(), std::io::stdout().lock());
     if !args.headless {
         let dirs = superimage_platform::app_dirs();
@@ -477,12 +493,23 @@ fn mcp_install(scope: &str, dry_run: bool) -> Result<Option<Value>, CliError> {
         return Err(CliError::Usage("--scope must be local, project or user".into()));
     }
     let exe = cli_exe().ok_or_else(|| CliError::Setup("couldn't find this program's path".into()))?;
-    let args = ["mcp".to_owned(), "add".to_owned(), "--scope".to_owned(), scope.to_owned(), "superimage".to_owned(), "--".to_owned(), exe.to_string_lossy().into_owned(), "mcp".to_owned()];
-    let shown = format!("claude {}", args.iter().map(|arg| if arg.contains(' ') { format!("\"{arg}\"") } else { arg.clone() }).collect::<Vec<_>>().join(" "));
+    let args = [
+        "mcp".to_owned(),
+        "add".to_owned(),
+        "--scope".to_owned(),
+        scope.to_owned(),
+        "superimage".to_owned(),
+        "--".to_owned(),
+        exe.to_string_lossy().into_owned(),
+        "mcp".to_owned(),
+    ];
+    let shown =
+        format!("claude {}", args.iter().map(|arg| if arg.contains(' ') { format!("\"{arg}\"") } else { arg.clone() }).collect::<Vec<_>>().join(" "));
     if dry_run {
         return Ok(Some(json!({"command": shown})));
     }
-    let claude = superimage_platform::find_on_path("claude", &[]).ok_or_else(|| CliError::Setup(format!("Claude Code was not found. Install it, then run: {shown}")))?;
+    let claude = superimage_platform::find_on_path("claude", &[])
+        .ok_or_else(|| CliError::Setup(format!("Claude Code was not found. Install it, then run: {shown}")))?;
     let output = std::process::Command::new(claude).args(&args).output().map_err(|error| CliError::Command(error.to_string()))?;
     if output.status.success() {
         Ok(Some(json!({"registered": true, "command": shown, "output": String::from_utf8_lossy(&output.stdout).trim()})))

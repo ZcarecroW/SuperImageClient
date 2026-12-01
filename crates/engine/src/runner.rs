@@ -118,7 +118,13 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub fn new() -> Self {
-        Self { queue: Mutex::new(QueueState::default()), config: Mutex::new(RunnerConfig::default()), signal: Mutex::new(false), wake: Condvar::new(), stop: AtomicBool::new(false) }
+        Self {
+            queue: Mutex::new(QueueState::default()),
+            config: Mutex::new(RunnerConfig::default()),
+            signal: Mutex::new(false),
+            wake: Condvar::new(),
+            stop: AtomicBool::new(false),
+        }
     }
 
     pub fn queue(&self) -> MutexGuard<'_, QueueState> {
@@ -210,7 +216,12 @@ impl Runner {
         }
         let due: Vec<Job> = {
             let queue = self.shared.queue();
-            queue.jobs.iter().filter(|job| matches!(job.state, JobState::Running { .. }) && queue.next_poll.get(&job.id).is_none_or(|at| *at <= now)).cloned().collect()
+            queue
+                .jobs
+                .iter()
+                .filter(|job| matches!(job.state, JobState::Running { .. }) && queue.next_poll.get(&job.id).is_none_or(|at| *at <= now))
+                .cloned()
+                .collect()
         };
         for job in due {
             busy = true;
@@ -508,7 +519,8 @@ impl Runner {
     /// Downloads one result and files it in the library.
     fn store(&self, job: &Job, item: &Item, index: usize, count: usize, config: &RunnerConfig) -> Result<ImageId, String> {
         let url = item.url.clone().unwrap_or_default();
-        let bytes = self.api.download(&url, MAX_DOWNLOAD_BYTES).map_err(|error| format!("Couldn't download the result: {}", describe_api_error(&error)))?;
+        let bytes =
+            self.api.download(&url, MAX_DOWNLOAD_BYTES).map_err(|error| format!("Couldn't download the result: {}", describe_api_error(&error)))?;
         let share = 1.0 / count.max(1) as f64;
         let params = &job.params;
         let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -575,7 +587,11 @@ impl Runner {
             let current: HashMap<PathBuf, u64> = entries
                 .filter_map(Result::ok)
                 .filter(|entry| {
-                    entry.path().extension().and_then(|extension| extension.to_str()).is_some_and(|extension| WATCH_EXTENSIONS.contains(&extension.to_lowercase().as_str()))
+                    entry
+                        .path()
+                        .extension()
+                        .and_then(|extension| extension.to_str())
+                        .is_some_and(|extension| WATCH_EXTENSIONS.contains(&extension.to_lowercase().as_str()))
                 })
                 .filter_map(|entry| Some((entry.path(), entry.metadata().ok()?.len())))
                 .collect();
@@ -604,13 +620,18 @@ impl Runner {
 /// Reads the bytes of an input image (library, file or URL), with a size limit.
 pub(crate) fn read_image(library: &Library, api: &dyn Api, image: &ImageRef) -> Result<Vec<u8>, ApiError> {
     match image {
-        ImageRef::Library(id) => library.read_file(*id).map_err(|error| ApiError::Invalid { message: error.to_string(), available_resolutions: Vec::new() }),
+        ImageRef::Library(id) => {
+            library.read_file(*id).map_err(|error| ApiError::Invalid { message: error.to_string(), available_resolutions: Vec::new() })
+        }
         ImageRef::File(path) => {
-            let size = std::fs::metadata(path).map_err(|error| ApiError::Invalid { message: format!("Couldn't read {path}: {error}"), available_resolutions: Vec::new() })?.len();
+            let size = std::fs::metadata(path)
+                .map_err(|error| ApiError::Invalid { message: format!("Couldn't read {path}: {error}"), available_resolutions: Vec::new() })?
+                .len();
             if size > MAX_INPUT_BYTES {
                 return Err(ApiError::TooLarge(MAX_INPUT_BYTES));
             }
-            std::fs::read(path).map_err(|error| ApiError::Invalid { message: format!("Couldn't read {path}: {error}"), available_resolutions: Vec::new() })
+            std::fs::read(path)
+                .map_err(|error| ApiError::Invalid { message: format!("Couldn't read {path}: {error}"), available_resolutions: Vec::new() })
         }
         ImageRef::Url(url) => api.download(url, MAX_INPUT_BYTES),
     }

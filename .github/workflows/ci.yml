@@ -1,0 +1,74 @@
+# The repository gate, `cargo xtask ci` (rustfmt check, layer check, clippy -D warnings, tests),
+# on Linux, Windows and macOS.
+#
+# Actions are pinned to release tags. To pin to commits instead (immune to a moved tag), use the
+# SHA and keep the tag as a comment, e.g.
+#   uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+#   uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+# (`gh api repos/OWNER/REPO/commits/TAG --jq .sha` prints the SHA of a tag.)
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# Explicit bash = `bash -eo pipefail` (the implicit default has no pipefail), Git Bash on Windows.
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # The same pinned toolchain as release.yml: new lints arrive when this is bumped, not at random.
+  RUST_TOOLCHAIN: "1.100.1"
+  # Do not set RUSTFLAGS here: it would replace the crt-static flags in .cargo/config.toml.
+
+jobs:
+  ci:
+    name: ci (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # ubuntu-24.04, not ubuntu-22.04: GitHub deprecated the 22.04 image on 2026-09-17 and
+        # retires it on 2027-04-17 (failing "brownout" days in March/April 2027). The release
+        # build keeps the glibc 2.35 baseline by running in an ubuntu:22.04 container instead.
+        os: [ubuntu-24.04, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup is preinstalled on GitHub's Linux, Windows and macOS images.
+      - name: Install Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup default "$RUST_TOOLCHAIN"
+
+      # With the current crate features nothing else is needed: winit, glutin, xkbcommon, X11,
+      # Wayland and rfd's portal are loaded with dlopen() at run time, keyring and notify-rust
+      # talk D-Bus through zbus (pure Rust), ureq uses rustls+ring, and SQLite is bundled (cc).
+      # Add libgtk-3-dev if rfd's gtk3 feature is enabled, libdbus-1-dev for keyring's
+      # dbus-secret-service store or notify-rust's `d` feature.
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config
+
+      - uses: Swatinem/rust-cache@v2.9.3
+        with:
+          # Pull requests read the cache that main writes; they do not each write their own.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: cargo xtask ci
+        run: cargo xtask ci

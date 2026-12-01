@@ -85,7 +85,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .collect();
     matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     matches.truncate(40);
-    let (up, down, enter, escape) = ctx.input(|input| (input.key_pressed(Key::ArrowUp), input.key_pressed(Key::ArrowDown), input.key_pressed(Key::Enter), input.key_pressed(Key::Escape)));
+    let (up, down, enter, escape) = ctx.input(|input| {
+        (input.key_pressed(Key::ArrowUp), input.key_pressed(Key::ArrowDown), input.key_pressed(Key::Enter), input.key_pressed(Key::Escape))
+    });
     if escape {
         app.palette.open = false;
         app.palette.query.clear();
@@ -108,51 +110,54 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .corner_radius(CornerRadius::same(t.radius.window))
         .shadow(ctx.global_style().visuals.window_shadow)
         .inner_margin(Margin::same(10));
-    egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, t.size.bar_title + 40.0)).show(ctx, |ui| {
-        frame.show(ui, |ui| {
-            ui.set_width(WIDTH);
-            let field = widgets::text_field(ui, &mut app.palette.query, "Type a command…", f32::INFINITY);
-            if app.palette.just_opened {
-                field.request_focus();
-                app.palette.just_opened = false;
-            }
-            if field.changed() {
-                app.palette.selected = 0;
-            }
-            ui.add_space(6.0);
-            egui::ScrollArea::vertical().max_height(ROWS as f32 * t.size.control_md).show(ui, |ui| {
-                for (index, (_, entry)) in matches.iter().enumerate() {
-                    let enabled = menus::enabled(app, entry.id);
-                    let selected = index == app.palette.selected;
-                    let response = ui
-                        .add_enabled_ui(enabled, |ui| {
-                            ui.horizontal(|ui| {
-                                let row = widgets::list_row(ui, None, entry.label, entry.shortcut.unwrap_or(entry.group), selected);
-                                if selected {
-                                    row.scroll_to_me(None);
-                                }
-                                row
+    egui::Area::new(egui::Id::unique("palette")).order(egui::Order::Foreground).anchor(Align2::CENTER_TOP, vec2(0.0, t.size.bar_title + 40.0)).show(
+        ctx,
+        |ui| {
+            frame.show(ui, |ui| {
+                ui.set_width(WIDTH);
+                let field = widgets::text_field(ui, &mut app.palette.query, "Type a command…", f32::INFINITY);
+                if app.palette.just_opened {
+                    field.request_focus();
+                    app.palette.just_opened = false;
+                }
+                if field.changed() {
+                    app.palette.selected = 0;
+                }
+                ui.add_space(6.0);
+                egui::ScrollArea::vertical().max_height(ROWS as f32 * t.size.control_md).show(ui, |ui| {
+                    for (index, (_, entry)) in matches.iter().enumerate() {
+                        let enabled = menus::enabled(app, entry.id);
+                        let selected = index == app.palette.selected;
+                        let response = ui
+                            .add_enabled_ui(enabled, |ui| {
+                                ui.horizontal(|ui| {
+                                    let row = widgets::list_row(ui, None, entry.label, entry.shortcut.unwrap_or(entry.group), selected);
+                                    if selected {
+                                        row.scroll_to_me(None);
+                                    }
+                                    row
+                                })
+                                .inner
                             })
-                            .inner
-                        })
-                        .inner;
-                    let response = if let Some(why) = menus::why_disabled(app, entry.id) {
-                        response.on_disabled_hover_text(why)
-                    } else if !entry.help.is_empty() {
-                        response.on_hover_text(entry.help)
-                    } else {
-                        response
-                    };
-                    if response.clicked() {
-                        chosen = Some(entry.id);
+                            .inner;
+                        let response = if let Some(why) = menus::why_disabled(app, entry.id) {
+                            response.on_disabled_hover_text(why)
+                        } else if !entry.help.is_empty() {
+                            response.on_hover_text(entry.help)
+                        } else {
+                            response
+                        };
+                        if response.clicked() {
+                            chosen = Some(entry.id);
+                        }
                     }
-                }
-                if matches.is_empty() {
-                    ui.label(RichText::new("No command matches.").color(t.text.faint));
-                }
+                    if matches.is_empty() {
+                        ui.label(RichText::new("No command matches.").color(t.text.faint));
+                    }
+                });
             });
-        });
-    });
+        },
+    );
     if let Some(id) = chosen {
         app.palette.open = false;
         app.palette.query.clear();

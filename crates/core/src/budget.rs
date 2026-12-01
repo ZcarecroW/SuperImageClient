@@ -19,9 +19,13 @@ pub struct Spent {
 pub enum BudgetCheck {
     Allowed,
     /// Above the confirmation threshold: ask the user (or pass `confirm: true`).
-    NeedsConfirmation { reason: String },
+    NeedsConfirmation {
+        reason: String,
+    },
     /// Over a hard limit: refuse.
-    Blocked { reason: String },
+    Blocked {
+        reason: String,
+    },
 }
 
 /// Checks a planned spend of `cost` against the limits.
@@ -38,7 +42,12 @@ pub fn check(settings: &BudgetSettings, spent: Spent, cost: Cost) -> BudgetCheck
             && used + planned > limit + 1e-9
         {
             return BudgetCheck::Blocked {
-                reason: format!("This would exceed {name} ({} of {} used, {} more needed). Raise it in Settings → Costs.", amount(used), amount(limit), amount(planned)),
+                reason: format!(
+                    "This would exceed {name} ({} of {} used, {} more needed). Raise it in Settings → Costs.",
+                    amount(used),
+                    amount(limit),
+                    amount(planned)
+                ),
             };
         }
     }

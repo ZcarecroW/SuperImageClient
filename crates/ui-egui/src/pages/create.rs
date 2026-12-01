@@ -77,7 +77,13 @@ fn settings(app: &mut App, ui: &mut Ui, t: &Tokens) {
     let draft = app.session.draft().clone();
     let model = app.session.draft_model().cloned();
     ui.add_space(t.space.section);
-    widgets::section(ui, "Mode", Some("Single: one request. Batch: many prompts from {a|b} alternatives and __lists__, and repeats with new seeds. Grid: compare one setting across values, everything else (also the seed) stays the same."));
+    widgets::section(
+        ui,
+        "Mode",
+        Some(
+            "Single: one request. Batch: many prompts from {a|b} alternatives and __lists__, and repeats with new seeds. Grid: compare one setting across values, everything else (also the seed) stays the same.",
+        ),
+    );
     ui.horizontal(|ui| {
         for (mode, label) in [(ComposeMode::Single, "Single"), (ComposeMode::Batch, "Batch"), (ComposeMode::Grid, "Grid")] {
             if widgets::chip(ui, label, draft.mode == mode).clicked() {
@@ -109,7 +115,11 @@ fn settings(app: &mut App, ui: &mut Ui, t: &Tokens) {
 }
 
 fn model_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
-    widgets::section(ui, "Model", Some("Classic models cost credits (1-3 per image). Premium and video models cost gems and offer their own settings."));
+    widgets::section(
+        ui,
+        "Model",
+        Some("Classic models cost credits (1-3 per image). Premium and video models cost gems and offer their own settings."),
+    );
     let model = app.session.draft_model().cloned();
     let response = widgets::card_frame(t)
         .show(ui, |ui| {
@@ -131,7 +141,11 @@ fn model_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
                             widgets::badge(ui, model.kind().label(), color);
                             if let Some((low, high)) = model.price_range() {
                                 let unit = if model.kind().uses_gems() { "gems" } else { "cr" };
-                                let price = if (low - high).abs() < 1e-9 { format!("{} {unit}", superimage_core::cost::amount(low)) } else { format!("{}-{} {unit}", superimage_core::cost::amount(low), superimage_core::cost::amount(high)) };
+                                let price = if (low - high).abs() < 1e-9 {
+                                    format!("{} {unit}", superimage_core::cost::amount(low))
+                                } else {
+                                    format!("{}-{} {unit}", superimage_core::cost::amount(low), superimage_core::cost::amount(high))
+                                };
                                 widgets::faint(ui, price);
                             }
                         });
@@ -153,18 +167,46 @@ fn model_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
 
 fn classic_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model) {
     ui.add_space(t.space.section);
-    widgets::section(ui, "Size", Some("The sizes this model offers, with their price per image. Larger sizes cost a little more."));
+    widgets::section(
+        ui,
+        "Size",
+        Some("First the shape (aspect ratio), then the size. Larger sizes cost a little more; the price per image is on each size."),
+    );
+    // Shapes first, sizes of the chosen shape second: a model can offer 20+ sizes.
+    let current = aspect_label(draft.width, draft.height);
+    let mut shapes: Vec<String> = Vec::new();
+    for resolution in &model.config.resolutions {
+        let label = aspect_label(resolution.width, resolution.height);
+        if !shapes.contains(&label) {
+            shapes.push(label);
+        }
+    }
     ui.horizontal_wrapped(|ui| {
-        for resolution in &model.config.resolutions {
-            let selected = resolution.width == draft.width && resolution.height == draft.height;
-            let label = format!("{}×{}", resolution.width, resolution.height);
-            let response = widgets::chip(ui, &label, selected).on_hover_text(format!("{} · {} credits", resolution.name, superimage_core::cost::amount(resolution.credit_cost)));
-            if response.clicked() {
-                app.run(c::DRAFT_SET, json!({"width": resolution.width, "height": resolution.height}));
+        for shape in &shapes {
+            if widgets::chip(ui, shape, *shape == current).on_hover_text(format!("Shape {shape}")).clicked() && *shape != current {
+                // The largest size of that shape that is not dearer than needed: the middle one.
+                let sizes: Vec<_> = model.config.resolutions.iter().filter(|r| aspect_label(r.width, r.height) == *shape).collect();
+                if let Some(resolution) = sizes.get(sizes.len().saturating_sub(1) / 2) {
+                    app.run(c::DRAFT_SET, json!({"width": resolution.width, "height": resolution.height}));
+                }
             }
         }
         if widgets::icon_button(ui, Icon::Swap, "Swap width and height", t.size.control_sm, false).clicked() {
             app.run(c::DRAFT_SWAP_SIZE, json!({}));
+        }
+    });
+    ui.horizontal_wrapped(|ui| {
+        for resolution in model.config.resolutions.iter().filter(|r| aspect_label(r.width, r.height) == current) {
+            let selected = resolution.width == draft.width && resolution.height == draft.height;
+            let label = format!("{}×{}", resolution.width, resolution.height);
+            let response = widgets::chip(ui, &label, selected).on_hover_text(format!(
+                "{} · {} credits per image",
+                resolution.name,
+                superimage_core::cost::amount(resolution.credit_cost)
+            ));
+            if response.clicked() {
+                app.run(c::DRAFT_SET, json!({"width": resolution.width, "height": resolution.height}));
+            }
         }
     });
     ui.add_space(t.space.item);
@@ -184,39 +226,49 @@ fn classic_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model
         character_row(app, ui, draft, model);
     }
     ui.add_space(t.space.item);
-    let header = egui::CollapsingHeader::new(RichText::new("ADVANCED").family(theme::hud()).size(t.font.hud).color(t.text.faint)).id_salt("advanced").default_open(app.create.advanced_open);
+    let header = egui::CollapsingHeader::new(RichText::new("ADVANCED").family(theme::hud()).size(t.font.hud).color(t.text.faint))
+        .id_salt("advanced")
+        .default_open(app.create.advanced_open);
     let response = header.show(ui, |ui| advanced(app, ui, t, draft, model));
     app.create.advanced_open = response.fully_open();
 }
 
 fn seed_row(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
-    widgets::row(ui, "Seed", Some("The starting noise. The same seed with the same settings makes the same picture. Random gives every job a new one; the dice picks a fixed random seed."), |ui, label| {
-        let mut random = draft.seed.is_none();
-        if widgets::toggle(ui, &mut random, "Random").changed() {
-            if random {
-                app.run(c::DRAFT_SET, json!({"seed": null}));
-            } else {
-                app.run(c::DRAFT_NEW_SEED, json!({}));
-            }
-            app.create.seed_text = None;
-        }
-        if let Some(seed) = draft.seed {
-            let text = app.create.seed_text.get_or_insert_with(|| seed.to_string());
-            let response = ui.add(egui::TextEdit::singleline(text).desired_width(96.0).font(egui::FontId::monospace(t.font.mono))).labelled_by(label);
-            if response.changed()
-                && let Ok(value) = text.trim().parse::<u64>()
-            {
-                app.run(c::DRAFT_SET, json!({"seed": value}));
-            }
-            if response.lost_focus() {
+    widgets::row(
+        ui,
+        "Seed",
+        Some(
+            "The starting noise. The same seed with the same settings makes the same picture. Random gives every job a new one; the dice picks a fixed random seed.",
+        ),
+        |ui, label| {
+            let mut random = draft.seed.is_none();
+            if widgets::toggle(ui, &mut random, "Random").changed() {
+                if random {
+                    app.run(c::DRAFT_SET, json!({"seed": null}));
+                } else {
+                    app.run(c::DRAFT_NEW_SEED, json!({}));
+                }
                 app.create.seed_text = None;
             }
-            if widgets::icon_button(ui, Icon::Dice, "New random seed", t.size.control_sm, false).clicked() {
-                app.run(c::DRAFT_NEW_SEED, json!({}));
-                app.create.seed_text = None;
+            if let Some(seed) = draft.seed {
+                let text = app.create.seed_text.get_or_insert_with(|| seed.to_string());
+                let response =
+                    ui.add(egui::TextEdit::singleline(text).desired_width(96.0).font(egui::FontId::monospace(t.font.mono))).labelled_by(label);
+                if response.changed()
+                    && let Ok(value) = text.trim().parse::<u64>()
+                {
+                    app.run(c::DRAFT_SET, json!({"seed": value}));
+                }
+                if response.lost_focus() {
+                    app.create.seed_text = None;
+                }
+                if widgets::icon_button(ui, Icon::Dice, "New random seed", t.size.control_sm, false).clicked() {
+                    app.run(c::DRAFT_NEW_SEED, json!({}));
+                    app.create.seed_text = None;
+                }
             }
-        }
-    });
+        },
+    );
 }
 
 fn style_row(app: &mut App, ui: &mut Ui, draft: &Draft, model: &Model) {
@@ -243,23 +295,31 @@ fn style_row(app: &mut App, ui: &mut Ui, draft: &Draft, model: &Model) {
 
 fn character_row(app: &mut App, ui: &mut Ui, draft: &Draft, model: &Model) {
     let characters = app.session.catalog().characters.get(&model.id).cloned();
-    widgets::row(ui, "Character", Some("A consistent person who looks the same in every picture. Their code is put in front of the prompt."), |ui, _| match characters {
-        Some(characters) => {
-            let current = draft.character.as_ref().map(|character| character.embed_code.clone()).unwrap_or_default();
-            let mut options: Vec<(String, String)> = vec![(String::new(), "None".to_owned())];
-            options.extend(characters.iter().map(|character| (character.embed_code.clone(), character.name.clone())));
-            if let Some(code) = widgets::dropdown(ui, "character", "Character", &current, &options, 180.0) {
-                let chosen = characters.iter().find(|character| character.embed_code == code).map(|character| json!({"name": character.name, "embedCode": character.embed_code}));
-                app.run(c::DRAFT_SET, json!({"character": chosen}));
+    widgets::row(
+        ui,
+        "Character",
+        Some("A consistent person who looks the same in every picture. Their code is put in front of the prompt."),
+        |ui, _| match characters {
+            Some(characters) => {
+                let current = draft.character.as_ref().map(|character| character.embed_code.clone()).unwrap_or_default();
+                let mut options: Vec<(String, String)> = vec![(String::new(), "None".to_owned())];
+                options.extend(characters.iter().map(|character| (character.embed_code.clone(), character.name.clone())));
+                if let Some(code) = widgets::dropdown(ui, "character", "Character", &current, &options, 180.0) {
+                    let chosen = characters
+                        .iter()
+                        .find(|character| character.embed_code == code)
+                        .map(|character| json!({"name": character.name, "embedCode": character.embed_code}));
+                    app.run(c::DRAFT_SET, json!({"character": chosen}));
+                }
             }
-        }
-        None => {
-            if !app.session.busy(&TaskKind::Characters(model.id.clone())) {
-                app.run(c::MODELS_CHARACTERS, json!({"model": model.id}));
+            None => {
+                if !app.session.busy(&TaskKind::Characters(model.id.clone())) {
+                    app.run(c::MODELS_CHARACTERS, json!({"model": model.id}));
+                }
+                widgets::faint(ui, "Loading characters…");
             }
-            widgets::faint(ui, "Loading characters…");
-        }
-    });
+        },
+    );
 }
 
 fn advanced(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model) {
@@ -277,15 +337,27 @@ fn advanced(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model
     }
     let guidance = model.config.guidance;
     if guidance.is_adjustable() {
-        widgets::row(ui, "Guidance", Some("How strictly the picture follows the prompt (CFG). Higher is more literal, lower more creative. 7 is a good start."), |ui, _| {
-            let mut value = draft.guidance_for(model) as f32;
-            let response = widgets::slider(ui, &mut value, guidance.min as f32..=guidance.max as f32, guidance.step.unwrap_or(0.5) as f32, 130.0, "Guidance");
-            gesture(app, &response, "Change guidance");
-            if response.changed() {
-                app.run(c::DRAFT_SET, json!({"guidance": value}));
-            }
-            widgets::mono(ui, format!("{value:.1}"));
-        });
+        widgets::row(
+            ui,
+            "Guidance",
+            Some("How strictly the picture follows the prompt (CFG). Higher is more literal, lower more creative. 7 is a good start."),
+            |ui, _| {
+                let mut value = draft.guidance_for(model) as f32;
+                let response = widgets::slider(
+                    ui,
+                    &mut value,
+                    guidance.min as f32..=guidance.max as f32,
+                    guidance.step.unwrap_or(0.5) as f32,
+                    130.0,
+                    "Guidance",
+                );
+                gesture(app, &response, "Change guidance");
+                if response.changed() {
+                    app.run(c::DRAFT_SET, json!({"guidance": value}));
+                }
+                widgets::mono(ui, format!("{value:.1}"));
+            },
+        );
     }
     widgets::row(ui, "Sampler", Some("The method that turns noise into the picture. Restart is Supermachine's default."), |ui, _| {
         let current = draft.sampler.clone().unwrap_or_else(|| "Restart".to_owned());
@@ -295,7 +367,15 @@ fn advanced(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model
         }
     });
     if model.capabilities.img2img {
-        image_slot(app, ui, t, "img2img", "Start image", "Image to image: the picture is made from this image. Strength 0 keeps it, 1 ignores it.", draft.img2img.as_ref().map(|input| &input.image));
+        image_slot(
+            app,
+            ui,
+            t,
+            "img2img",
+            "Start image",
+            "Image to image: the picture is made from this image. Strength 0 keeps it, 1 ignores it.",
+            draft.img2img.as_ref().map(|input| &input.image),
+        );
         if let Some(input) = &draft.img2img {
             widgets::row(ui, "Strength", None, |ui, _| {
                 let mut value = input.strength as f32;
@@ -309,7 +389,15 @@ fn advanced(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model
         }
     }
     if model.capabilities.controlnet {
-        image_slot(app, ui, t, "controlnet", "Guide image", "ControlNet: keeps edges (canny), the pose (openpose), depth or the composition of this image.", draft.controlnet.as_ref().map(|input| &input.image));
+        image_slot(
+            app,
+            ui,
+            t,
+            "controlnet",
+            "Guide image",
+            "ControlNet: keeps edges (canny), the pose (openpose), depth or the composition of this image.",
+            draft.controlnet.as_ref().map(|input| &input.image),
+        );
         if let Some(input) = &draft.controlnet {
             widgets::row(ui, "Guide", None, |ui, _| {
                 let options: Vec<(String, String)> = CONTROLNET_TYPES.iter().map(|kind| ((*kind).to_owned(), (*kind).to_owned())).collect();
@@ -323,10 +411,39 @@ fn advanced(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model
     let mut options = draft.options;
     let mut changed = widgets::toggle(ui, &mut options.face_enhance, "Enhance faces").on_hover_text("Fixes small faces after generating.").changed();
     changed |= widgets::toggle(ui, &mut options.prompt_enhance, "Let Supermachine enhance the prompt").changed();
-    changed |= widgets::toggle(ui, &mut options.tiling, "Seamless tile").on_hover_text("For patterns and textures that repeat without visible edges.").changed();
+    changed |= widgets::toggle(ui, &mut options.tiling, "Seamless tile")
+        .on_hover_text("For patterns and textures that repeat without visible edges.")
+        .changed();
     if changed {
         app.run(c::DRAFT_SET, json!({"options": options}));
     }
+}
+
+/// "16:9", "3:4", "1:1" for a size; close ratios snap to the common names (1344×768 → 16:9).
+pub fn aspect_label(width: u32, height: u32) -> String {
+    /// Common shapes, as (name, width share, height share).
+    const SHAPES: [(&str, f32, f32); 11] = [
+        ("1:1", 1.0, 1.0),
+        ("4:5", 4.0, 5.0),
+        ("3:4", 3.0, 4.0),
+        ("2:3", 2.0, 3.0),
+        ("9:16", 9.0, 16.0),
+        ("9:21", 9.0, 21.0),
+        ("5:4", 5.0, 4.0),
+        ("4:3", 4.0, 3.0),
+        ("3:2", 3.0, 2.0),
+        ("16:9", 16.0, 9.0),
+        ("21:9", 21.0, 9.0),
+    ];
+    if width == 0 || height == 0 {
+        return "?".into();
+    }
+    let ratio = width as f32 / height as f32;
+    SHAPES
+        .iter()
+        .min_by(|a, b| (a.1 / a.2 - ratio).abs().total_cmp(&(b.1 / b.2 - ratio).abs()))
+        .filter(|shape| ((shape.1 / shape.2) - ratio).abs() / ratio < 0.06)
+        .map_or_else(|| format!("{width}:{height}"), |shape| shape.0.to_owned())
 }
 
 /// Wraps a slider's drag into one undo step; Escape (in `App::step`) restores.
@@ -341,36 +458,37 @@ fn gesture(app: &mut App, response: &egui::Response, label: &str) {
 
 /// An input image slot: thumbnail or a placeholder, with pick / clear.
 fn image_slot(app: &mut App, ui: &mut Ui, t: &Tokens, slot: &str, label: &str, help: &str, image: Option<&ImageRef>) {
-    widgets::row(ui, label, Some(help), |ui, _| {
-        match image {
-            Some(image) => {
-                let (rect, response) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
-                ui.painter().rect_filled(rect, CornerRadius::same(t.radius.control), t.surface.sunken);
-                if let ImageRef::Library(id) = image
-                    && let Some(texture) = app.images.thumb(*id)
-                {
-                    let [w, h] = texture.size().map(|v| v as f32);
-                    ui.painter().image(texture.id(), rect, super::cover_uv(w, h), Color32::WHITE);
-                } else {
-                    icons::paint(ui, rect, Icon::Library, 16.0, t.text.muted);
-                }
-                response.on_hover_text(image.describe());
-                if widgets::icon_button(ui, Icon::Close, &format!("Remove the {}", label.to_lowercase()), t.size.control_sm, false).clicked() {
-                    app.run(c::DRAFT_SET_IMAGE, json!({"slot": slot, "image": null}));
+    widgets::row(ui, label, Some(help), |ui, _| match image {
+        Some(image) => {
+            let (rect, response) = ui.allocate_exact_size(vec2(40.0, 40.0), Sense::hover());
+            ui.painter().rect_filled(rect, CornerRadius::same(t.radius.control), t.surface.sunken);
+            if let ImageRef::Library(id) = image
+                && let Some(texture) = app.images.thumb(*id)
+            {
+                let [w, h] = texture.size().map(|v| v as f32);
+                ui.painter().image(texture.id(), rect, super::cover_uv(w, h), Color32::WHITE);
+            } else {
+                icons::paint(ui, rect, Icon::Library, 16.0, t.text.muted);
+            }
+            response.on_hover_text(image.describe());
+            if widgets::icon_button(ui, Icon::Close, &format!("Remove the {}", label.to_lowercase()), t.size.control_sm, false).clicked() {
+                app.run(c::DRAFT_SET_IMAGE, json!({"slot": slot, "image": null}));
+            }
+        }
+        None => {
+            if widgets::icon_text_button(ui, Icon::Folder, "Choose…", Variant::Secondary)
+                .on_hover_text("Or drop an image on the window, or paste one (Ctrl+V).")
+                .clicked()
+            {
+                let picked = app.platform.pick_images.as_ref().map(|pick| pick(false)).unwrap_or_default();
+                if let Some(path) = picked.first() {
+                    app.run(c::DRAFT_SET_IMAGE, json!({"slot": slot, "image": path.to_string_lossy()}));
                 }
             }
-            None => {
-                if widgets::icon_text_button(ui, Icon::Folder, "Choose…", Variant::Secondary).on_hover_text("Or drop an image on the window, or paste one (Ctrl+V).").clicked() {
-                    let picked = app.platform.pick_images.as_ref().map(|pick| pick(false)).unwrap_or_default();
-                    if let Some(path) = picked.first() {
-                        app.run(c::DRAFT_SET_IMAGE, json!({"slot": slot, "image": path.to_string_lossy()}));
-                    }
-                }
-                if let Some(focused) = app.session.focused_image()
-                    && widgets::button(ui, "Use selected", Variant::Ghost).on_hover_text("The image shown in the inspector").clicked()
-                {
-                    app.run(c::DRAFT_SET_IMAGE, json!({"slot": slot, "image": focused.0}));
-                }
+            if let Some(focused) = app.session.focused_image()
+                && widgets::button(ui, "Use selected", Variant::Ghost).on_hover_text("The image shown in the inspector").clicked()
+            {
+                app.run(c::DRAFT_SET_IMAGE, json!({"slot": slot, "image": focused.0}));
             }
         }
     });
@@ -380,7 +498,11 @@ fn image_slot(app: &mut App, ui: &mut Ui, t: &Tokens, slot: &str, label: &str, h
 fn schema_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model) {
     let Some(schema) = model.schema() else { return };
     ui.add_space(t.space.section);
-    widgets::section(ui, if model.kind() == ModelKind::Video { "Video settings" } else { "Settings" }, Some("These settings come from the model itself. Options marked ×N multiply the gem price."));
+    widgets::section(
+        ui,
+        if model.kind() == ModelKind::Video { "Video settings" } else { "Settings" },
+        Some("These settings come from the model itself. Options marked ×N multiply the gem price."),
+    );
     for field in schema.ordered() {
         if matches!(field.name.as_str(), "positivePrompt" | "negativePrompt") {
             continue;
@@ -410,7 +532,9 @@ fn schema_field(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, field: &S
                     }
                     ui.horizontal(|ui| {
                         let multiple = field.multiple || field.max_files.is_some_and(|max| max > 1);
-                        if widgets::icon_text_button(ui, Icon::Folder, if images.is_empty() { "Choose…" } else { "Add…" }, Variant::Secondary).clicked() {
+                        if widgets::icon_text_button(ui, Icon::Folder, if images.is_empty() { "Choose…" } else { "Add…" }, Variant::Secondary)
+                            .clicked()
+                        {
                             let picked = app.platform.pick_images.as_ref().map(|pick| pick(multiple)).unwrap_or_default();
                             for path in picked {
                                 app.run(c::DRAFT_SET_IMAGE, json!({"slot": field.name, "image": path.to_string_lossy(), "append": multiple}));
@@ -421,7 +545,9 @@ fn schema_field(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, field: &S
                         {
                             app.run(c::DRAFT_SET_IMAGE, json!({"slot": field.name, "image": focused.0, "append": multiple}));
                         }
-                        if !images.is_empty() && widgets::icon_button(ui, Icon::Close, &format!("Clear {}", field.label()), t.size.control_sm, false).clicked() {
+                        if !images.is_empty()
+                            && widgets::icon_button(ui, Icon::Close, &format!("Clear {}", field.label()), t.size.control_sm, false).clicked()
+                        {
                             app.run(c::DRAFT_SET_IMAGE, json!({"slot": field.name, "image": null}));
                         }
                     });
@@ -451,7 +577,8 @@ fn schema_field(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, field: &S
                     for option in &field.options {
                         let on = chosen.iter().any(|item| superimage_core::remote::values_match(item, &option.value));
                         if widgets::chip(ui, &option.label, on).clicked() {
-                            let mut next: Vec<Value> = chosen.iter().filter(|item| !superimage_core::remote::values_match(item, &option.value)).cloned().collect();
+                            let mut next: Vec<Value> =
+                                chosen.iter().filter(|item| !superimage_core::remote::values_match(item, &option.value)).cloned().collect();
                             if !on {
                                 next.push(option.value.clone());
                             }
@@ -492,7 +619,11 @@ fn schema_field(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, field: &S
                     };
                     let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0).hint_text("empty = automatic"));
                     if response.changed() {
-                        let parsed = text.trim().parse::<f64>().ok().map(|number| if number.fract() == 0.0 { Value::from(number as i64) } else { Value::from(number) });
+                        let parsed = text
+                            .trim()
+                            .parse::<f64>()
+                            .ok()
+                            .map(|number| if number.fract() == 0.0 { Value::from(number as i64) } else { Value::from(number) });
                         set(app, parsed.unwrap_or(Value::Null));
                     }
                 }
@@ -505,9 +636,14 @@ fn schema_field(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, field: &S
                     Value::String(text) => text.clone(),
                     other => other.to_string(),
                 };
-                let response = widgets::text_field(ui, &mut text, if field.placeholder.is_empty() { field.label() } else { &field.placeholder }, 180.0);
+                let response =
+                    widgets::text_field(ui, &mut text, if field.placeholder.is_empty() { field.label() } else { &field.placeholder }, 180.0);
                 if response.changed() {
-                    let parsed = if matches!(field.kind, FieldKind::ColorPalette | FieldKind::Unknown) { serde_json::from_str(&text).unwrap_or(Value::from(text)) } else { Value::from(text) };
+                    let parsed = if matches!(field.kind, FieldKind::ColorPalette | FieldKind::Unknown) {
+                        serde_json::from_str(&text).unwrap_or(Value::from(text))
+                    } else {
+                        Value::from(text)
+                    };
                     set(app, parsed);
                 }
             });
@@ -526,13 +662,20 @@ fn batch_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
         }
         widgets::mono(ui, format!("{repeats}"));
     });
-    widgets::row(ui, "Variations", Some("Write {red|green|blue} for alternatives or __name__ for a wildcard list (Snippets). Every combination makes every pairing once; Random draws a number of prompts."), |ui, _| {
-        for (mode, label) in [(WildcardMode::Matrix, "Every combination"), (WildcardMode::Random, "Random")] {
-            if widgets::chip(ui, label, draft.batch.wildcard_mode == mode).clicked() {
-                app.run(c::DRAFT_SET, json!({"batch": {"wildcardMode": mode}}));
+    widgets::row(
+        ui,
+        "Variations",
+        Some(
+            "Write {red|green|blue} for alternatives or __name__ for a wildcard list (Snippets). Every combination makes every pairing once; Random draws a number of prompts.",
+        ),
+        |ui, _| {
+            for (mode, label) in [(WildcardMode::Matrix, "Every combination"), (WildcardMode::Random, "Random")] {
+                if widgets::chip(ui, label, draft.batch.wildcard_mode == mode).clicked() {
+                    app.run(c::DRAFT_SET, json!({"batch": {"wildcardMode": mode}}));
+                }
             }
-        }
-    });
+        },
+    );
     if draft.batch.wildcard_mode == WildcardMode::Random {
         widgets::row(ui, "Prompts", None, |ui, _| {
             let mut count = draft.batch.random_count as f32;
@@ -594,7 +737,11 @@ fn grid_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
 }
 
 fn presets(app: &mut App, ui: &mut Ui, t: &Tokens) {
-    widgets::section(ui, "Presets", Some("A preset stores the form (model, settings, prompt) to bring back with one click. Ctrl+S saves the current form."));
+    widgets::section(
+        ui,
+        "Presets",
+        Some("A preset stores the form (model, settings, prompt) to bring back with one click. Ctrl+S saves the current form."),
+    );
     let presets = app.session.workspace().presets.clone();
     if presets.is_empty() {
         widgets::faint(ui, "No presets yet.");
@@ -642,7 +789,9 @@ fn feed(app: &mut App, ui: &mut Ui, t: &Tokens, area: Rect) {
         .map(|job| (job.label.clone(), job.expected, matches!(job.state, JobState::Queued | JobState::Held { .. })))
         .collect();
     let inner = area.shrink2(vec2(t.space.pad_panel, 0.0));
-    let mut feed_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(inner.min + vec2(0.0, t.space.pad_panel), pos2(inner.max.x, inner.max.y - PROMPT_ROOM))));
+    let mut feed_ui = ui.new_child(
+        egui::UiBuilder::new().max_rect(Rect::from_min_max(inner.min + vec2(0.0, t.space.pad_panel), pos2(inner.max.x, inner.max.y - PROMPT_ROOM))),
+    );
     if images.is_empty() && running.is_empty() {
         let has_key = app.session.has_key();
         let (title, body) = if has_key {
@@ -661,7 +810,8 @@ fn feed(app: &mut App, ui: &mut Ui, t: &Tokens, area: Rect) {
         let side = (ui.available_width() - FEED_GAP * (columns as f32 - 1.0)) / columns as f32;
         let order: Vec<superimage_core::ImageId> = images.iter().map(|image| image.id).collect();
         let selection = app.session.selection().images.clone();
-        let mut tiles: Vec<Tile> = running.iter().flat_map(|(label, expected, waiting)| (0..*expected).map(|_| Tile::Pending(label.clone(), *waiting))).collect();
+        let mut tiles: Vec<Tile> =
+            running.iter().flat_map(|(label, expected, waiting)| (0..*expected).map(|_| Tile::Pending(label.clone(), *waiting))).collect();
         tiles.extend(images.iter().cloned().map(|image| Tile::Done(Box::new(image))));
         for chunk in tiles.chunks(columns) {
             ui.horizontal(|ui| {
@@ -703,7 +853,13 @@ fn pending_tile(ui: &mut Ui, t: &Tokens, side: f32, label: &str, waiting: bool) 
     let color = if waiting { t.text.faint } else { t.accent.solid.gamma_multiply(0.5 + 0.5 * pulse) };
     icons::paint(ui, rect, Icon::Create, 24.0, color);
     let text = if waiting { "Waiting" } else { "Generating" };
-    ui.painter().text(rect.center_bottom() + vec2(0.0, -14.0), egui::Align2::CENTER_CENTER, text, egui::FontId::new(t.font.hud, theme::hud()), t.text.faint);
+    ui.painter().text(
+        rect.center_bottom() + vec2(0.0, -14.0),
+        egui::Align2::CENTER_CENTER,
+        text,
+        egui::FontId::new(t.font.hud, theme::hud()),
+        t.text.faint,
+    );
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, format!("{text}: {label}")));
 }
@@ -789,16 +945,23 @@ fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
     if response.lost_focus() {
         app.session.commit_gesture();
     }
-    let classic = model.as_ref().is_none_or(|model| model.kind() == ModelKind::Classic || model.schema().is_some_and(|schema| schema.field("negativePrompt").is_some()));
+    let classic = model
+        .as_ref()
+        .is_none_or(|model| model.kind() == ModelKind::Classic || model.schema().is_some_and(|schema| schema.field("negativePrompt").is_some()));
     if app.create.negative_open && classic {
         ui.add_space(4.0);
         let mut negative = draft.negative_prompt.clone();
-        let response = widgets::text_area(ui, &mut negative, "Negative prompt: what to avoid (blurry, text, extra fingers…)", 1, egui::Id::unique("negative"));
+        let response =
+            widgets::text_area(ui, &mut negative, "Negative prompt: what to avoid (blurry, text, extra fingers…)", 1, egui::Id::unique("negative"));
         if response.gained_focus() {
             app.session.begin_gesture("Edit negative prompt");
         }
         if response.changed() {
-            let field = if model.as_ref().is_some_and(|model| model.kind() != ModelKind::Classic) { json!({"gemValues": {"negativePrompt": negative}}) } else { json!({"negativePrompt": negative}) };
+            let field = if model.as_ref().is_some_and(|model| model.kind() != ModelKind::Classic) {
+                json!({"gemValues": {"negativePrompt": negative}})
+            } else {
+                json!({"negativePrompt": negative})
+            };
             app.run(c::DRAFT_SET, field);
         }
         if response.lost_focus() {
@@ -807,15 +970,16 @@ fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
     }
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        let side = t.size.control_sm + 4.0;
-        if classic && widgets::icon_button(ui, Icon::Close, "Negative prompt", side, app.create.negative_open).clicked() {
+        if classic
+            && widgets::chip(ui, "Avoid", app.create.negative_open).on_hover_text("Negative prompt: what should not be in the picture").clicked()
+        {
             app.create.negative_open = !app.create.negative_open;
         }
-        if widgets::icon_button(ui, Icon::Tag, "Snippets and wildcard lists", side, app.create.snippets_open).clicked() {
+        if widgets::chip(ui, "Snippets", app.create.snippets_open).on_hover_text("Ready-made prompt pieces and wildcard lists").clicked() {
             app.create.snippets_open = !app.create.snippets_open;
         }
         ui.add_space(4.0);
-        claude_buttons(app, ui, t, side);
+        claude_buttons(app, ui, t);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let enabled = app.session.enabled(c::GENERATE_RUN) && !draft.prompt.trim().is_empty();
             let label = match draft.mode {
@@ -836,43 +1000,64 @@ fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
     });
 }
 
-fn claude_buttons(app: &mut App, ui: &mut Ui, t: &Tokens, side: f32) {
+fn claude_buttons(app: &mut App, ui: &mut Ui, t: &Tokens) {
     let settings = app.session.settings().claude.clone();
     if !settings.enabled {
         return;
     }
     let busy = |app: &App, task| app.session.busy(&TaskKind::Claude(task));
     if settings.is_enabled(ClaudeTask::Ideas) {
-        let label = if busy(app, ClaudeTask::Ideas) { "Claude is writing prompts…" } else { "Ideas: Claude turns a few words into prompts" };
-        if widgets::icon_button(ui, Icon::Claude, label, side, app.create.ideas_open).clicked() {
+        let help = if busy(app, ClaudeTask::Ideas) {
+            "Claude is writing prompts…"
+        } else {
+            "Claude turns a few words (in any language) into ready prompts"
+        };
+        if widgets::chip(ui, "Ideas", app.create.ideas_open).on_hover_text(help).clicked() {
             app.create.ideas_open = !app.create.ideas_open;
         }
     }
     if settings.is_enabled(ClaudeTask::Enhance) {
-        let response = ui.add_enabled_ui(!busy(app, ClaudeTask::Enhance), |ui| widgets::icon_button(ui, Icon::Tools, "Improve the prompt with Claude", side, false)).inner;
-        if response.clicked() {
-            app.run(c::CLAUDE_ENHANCE, json!({"instruction": app.create.instruction}));
-        }
-        response.context_menu(|ui| {
-            ui.label("How should Claude change it?");
-            ui.text_edit_singleline(&mut app.create.instruction);
-            for preset in ["More detail", "Shorter", "More cinematic", "As a watercolor", "Photorealistic"] {
+        let response = ui
+            .add_enabled_ui(!busy(app, ClaudeTask::Enhance), |ui| widgets::chip(ui, "Improve", false))
+            .inner
+            .on_hover_text("Claude rewrites your prompt: choose how");
+        egui::Popup::menu(&response).show(|ui| {
+            ui.set_min_width(240.0);
+            widgets::hud(ui, "How should Claude change it?");
+            for preset in ["More detail", "Shorter", "More cinematic", "As a watercolor", "Photorealistic", "For the chosen model"] {
                 if ui.button(preset).clicked() {
                     app.create.instruction = preset.to_owned();
                     app.run(c::CLAUDE_ENHANCE, json!({"instruction": preset}));
                     ui.close();
                 }
             }
+            ui.separator();
+            ui.horizontal(|ui| {
+                widgets::text_field(ui, &mut app.create.instruction, "Your own instruction", 170.0);
+                if widgets::button(ui, "Go", Variant::Secondary).clicked() {
+                    app.run(c::CLAUDE_ENHANCE, json!({"instruction": app.create.instruction}));
+                    ui.close();
+                }
+            });
         });
     }
     if settings.is_enabled(ClaudeTask::Translate) {
-        let response = ui.add_enabled_ui(!busy(app, ClaudeTask::Translate), |ui| widgets::icon_button(ui, Icon::Translate, "Translate the prompt into English", side, false)).inner;
+        let response = ui
+            .add_enabled_ui(!busy(app, ClaudeTask::Translate), |ui| widgets::chip(ui, "Translate", false))
+            .inner
+            .on_hover_text("Claude translates the prompt into English (image models understand English best)");
         if response.clicked() {
             app.run(c::CLAUDE_TRANSLATE, json!({}));
         }
     }
     // Claude's latest rewrite or translation, offered once.
-    let suggestion = app.session.claude().rewrite.as_ref().map(|rewrite| ("rewrite", rewrite.prompt.clone(), rewrite.changes.clone())).or_else(|| app.session.claude().translation.clone().map(|text| ("translation", text, "Translated".to_owned())));
+    let suggestion = app
+        .session
+        .claude()
+        .rewrite
+        .as_ref()
+        .map(|rewrite| ("rewrite", rewrite.prompt.clone(), rewrite.changes.clone()))
+        .or_else(|| app.session.claude().translation.clone().map(|text| ("translation", text, "Translated".to_owned())));
     if let Some((what, text, note)) = suggestion
         && text != app.session.draft().prompt
     {
@@ -894,10 +1079,17 @@ fn claude_buttons(app: &mut App, ui: &mut Ui, t: &Tokens, side: f32) {
 
 fn ideas_panel(app: &mut App, ui: &mut Ui, t: &Tokens) {
     ui.horizontal(|ui| {
-        let response = widgets::text_field(ui, &mut app.create.idea, "Your idea, in any language (\"Fuchs im Schnee, Aquarell\")", ui.available_width() - 110.0);
+        let response =
+            widgets::text_field(ui, &mut app.create.idea, "Your idea, in any language (\"Fuchs im Schnee, Aquarell\")", ui.available_width() - 110.0);
         let go = response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         let busy = app.session.busy(&TaskKind::Claude(ClaudeTask::Ideas));
-        if (ui.add_enabled_ui(!busy && !app.create.idea.trim().is_empty(), |ui| widgets::button(ui, "Write prompts", Variant::Accent)).inner.clicked() || go) && !busy {
+        if (ui
+            .add_enabled_ui(!busy && !app.create.idea.trim().is_empty(), |ui| widgets::button(ui, "Write prompts", Variant::Accent))
+            .inner
+            .clicked()
+            || go)
+            && !busy
+        {
             let idea = app.create.idea.clone();
             app.run(c::CLAUDE_IDEAS, json!({"idea": idea}));
         }
@@ -1016,11 +1208,17 @@ fn model_picker(app: &mut App, ctx: &egui::Context, t: &Tokens) {
             }
             let query = app.create.model_query.to_lowercase();
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                for (kind, title) in [(ModelKind::Classic, "Classic · credits"), (ModelKind::GemImage, "Premium · gems"), (ModelKind::Video, "Video · gems")] {
+                for (kind, title) in
+                    [(ModelKind::Classic, "Classic · credits"), (ModelKind::GemImage, "Premium · gems"), (ModelKind::Video, "Video · gems")]
+                {
                     let mut list: Vec<&Model> = models
                         .iter()
                         .filter(|model| model.kind() == kind)
-                        .filter(|model| query.is_empty() || model.title.to_lowercase().contains(&query) || model.categories.iter().any(|category| category.name.to_lowercase().contains(&query)))
+                        .filter(|model| {
+                            query.is_empty()
+                                || model.title.to_lowercase().contains(&query)
+                                || model.categories.iter().any(|category| category.name.to_lowercase().contains(&query))
+                        })
                         .collect();
                     if list.is_empty() {
                         continue;
@@ -1029,7 +1227,16 @@ fn model_picker(app: &mut App, ctx: &egui::Context, t: &Tokens) {
                     widgets::section(ui, title, None);
                     for model in list {
                         let star = if favorites.contains(&model.id.0) { "★ " } else { "" };
-                        let price = model.price_range().map(|(low, high)| if (low - high).abs() < 1e-9 { superimage_core::cost::amount(low) } else { format!("{}-{}", superimage_core::cost::amount(low), superimage_core::cost::amount(high)) }).unwrap_or_default();
+                        let price = model
+                            .price_range()
+                            .map(|(low, high)| {
+                                if (low - high).abs() < 1e-9 {
+                                    superimage_core::cost::amount(low)
+                                } else {
+                                    format!("{}-{}", superimage_core::cost::amount(low), superimage_core::cost::amount(high))
+                                }
+                            })
+                            .unwrap_or_default();
                         let selected = current.as_ref() == Some(&model.id);
                         let response = widgets::list_row(ui, None, &format!("{star}{}", model.title), &price, selected);
                         if response.clicked() {
@@ -1050,5 +1257,27 @@ fn model_picker(app: &mut App, ctx: &egui::Context, t: &Tokens) {
     if !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
         app.create.model_picker = false;
         app.create.model_query.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::aspect_label;
+
+    #[test]
+    fn real_supermachine_sizes_fall_into_the_common_shapes() {
+        for (width, height, shape) in [
+            (1024, 1024, "1:1"),
+            (1344, 768, "16:9"),
+            (1280, 720, "16:9"),
+            (768, 1024, "3:4"),
+            (884, 1184, "3:4"),
+            (288, 512, "9:16"),
+            (1536, 1152, "4:3"),
+        ] {
+            assert_eq!(aspect_label(width, height), shape, "{width}x{height}");
+        }
+        // An odd size keeps its own label instead of being forced into a wrong shape.
+        assert_eq!(aspect_label(1000, 300), "1000:300");
     }
 }

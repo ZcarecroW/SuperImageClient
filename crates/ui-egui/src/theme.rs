@@ -225,7 +225,8 @@ pub const CAPTION_CLOSE_HOVER: Color32 = hex(0xc42b1c);
 /// The close glyph on that fill.
 pub const CAPTION_CLOSE_TEXT: Color32 = hex(0xffffff);
 /// Categorical colours for charts (model, kind), from the suite's data palette.
-pub const DATA_SERIES: [Color32; 8] = [hex(0x52a9fe), hex(0xac8ff8), hex(0x2fc183), hex(0xdf911a), hex(0xf47b74), hex(0x00bac9), hex(0xe17cc2), hex(0xa2af29)];
+pub const DATA_SERIES: [Color32; 8] =
+    [hex(0x52a9fe), hex(0xac8ff8), hex(0x2fc183), hex(0xdf911a), hex(0xf47b74), hex(0x00bac9), hex(0xe17cc2), hex(0xa2af29)];
 
 impl Tokens {
     pub fn resolve(mode: Mode, density: Density) -> Self {
@@ -269,9 +270,21 @@ impl Tokens {
             },
             state: State { hover: ink(0x1a), pressed: ink(0x24), selected: ink(0x14), wash: ink(0x0d), text_selection: hexa(0x2d81ff, 0x5a) },
             status: Status {
-                good: Tone { fg: pick(hex(0x86efac), hex(0x166534)), bg: pick(hex(0x0f2a1b), hex(0xdcfce7)), border: pick(hex(0x1f6b3f), hex(0x86d9a5)) },
-                warn: Tone { fg: pick(hex(0xffd07e), hex(0x7a5600)), bg: pick(hex(0x2a1f08), hex(0xfdecd0)), border: pick(hex(0x6c4c00), hex(0xe6b96b)) },
-                bad: Tone { fg: pick(hex(0xf87171), hex(0xb42330)), bg: pick(hex(0x2e1215), hex(0xffe8e7)), border: pick(hex(0x8a2f33), hex(0xf3a5a5)) },
+                good: Tone {
+                    fg: pick(hex(0x86efac), hex(0x166534)),
+                    bg: pick(hex(0x0f2a1b), hex(0xdcfce7)),
+                    border: pick(hex(0x1f6b3f), hex(0x86d9a5)),
+                },
+                warn: Tone {
+                    fg: pick(hex(0xffd07e), hex(0x7a5600)),
+                    bg: pick(hex(0x2a1f08), hex(0xfdecd0)),
+                    border: pick(hex(0x6c4c00), hex(0xe6b96b)),
+                },
+                bad: Tone {
+                    fg: pick(hex(0xf87171), hex(0xb42330)),
+                    bg: pick(hex(0x2e1215), hex(0xffe8e7)),
+                    border: pick(hex(0x8a2f33), hex(0xf3a5a5)),
+                },
                 badge: pick(hex(0xffc14d), hex(0xb7791f)),
             },
             size: Sizes {

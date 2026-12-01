@@ -23,3 +23,49 @@ env_logger.workspace = true
 log.workspace = true
 # Native file pickers. They block the event loop while open.
 rfd = "0.18"
+
+# lives elsewhere; build.rs next to Cargo.toml is found automatically).
+
+[build-dependencies]
+# Icon + VERSIONINFO in superimage.exe (build.rs). Inert on other targets.
+winresource = "0.1"
+
+# cargo-deb 3.x: `cargo deb -p superimage --no-build --output dist/superimage_<v>_<arch>.deb`
+# (packaging/linux/package.sh). Paths are relative to this file, except the magic
+# `target/release/` prefix, which cargo-deb maps to the real target directory.
+[package.metadata.deb]
+name = "superimage"
+maintainer = "ZcarecroW <ZcarecroW@users.noreply.github.com>"
+copyright = "SuperImage Studio contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = """\
+Unofficial desktop studio for the supermachine.art image and video API: generate with 115+ \
+models, queue and compare results, keep a searchable local library, use Claude Code as a \
+prompt partner, and drive it from scripts or Claude Code through the superimage-cli MCP server."""
+section = "graphics"
+priority = "optional"
+# No Debian revision: the version is the tag's (1.3.0-rc.1 becomes 1.3.0~rc.1, which sorts
+# before 1.3.0 as it should).
+revision = ""
+# `$auto` (dpkg-shlibdeps) only sees libc and libgcc: winit, glutin, xkbcommon, Wayland, X11 and
+# rfd's D-Bus are all opened with dlopen() at run time, so they are listed by hand.
+depends = "$auto, libgl1, libegl1, libx11-6, libx11-xcb1, libxcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libdbus-1-3"
+# File dialogs use the XDG desktop portal, with zenity as rfd's fallback; keyring needs a Secret
+# Service provider (GNOME Keyring or KWallet).
+recommends = "xdg-desktop-portal, zenity"
+suggests = "gnome-keyring | kwalletmanager"
+assets = [
+    ["target/release/superimage", "usr/bin/", "755"],
+    ["target/release/superimage-cli", "usr/bin/", "755"],
+    ["../../packaging/linux/io.github.zcarecrow.superimage.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/io.github.zcarecrow.superimage.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../assets/app-icon/superimage.svg", "usr/share/icons/hicolor/scalable/apps/io.github.zcarecrow.superimage.svg", "644"],
+    ["../../assets/app-icon/superimage-16.png", "usr/share/icons/hicolor/16x16/apps/io.github.zcarecrow.superimage.png", "644"],
+    ["../../assets/app-icon/superimage-24.png", "usr/share/icons/hicolor/24x24/apps/io.github.zcarecrow.superimage.png", "644"],
+    ["../../assets/app-icon/superimage-32.png", "usr/share/icons/hicolor/32x32/apps/io.github.zcarecrow.superimage.png", "644"],
+    ["../../assets/app-icon/superimage-48.png", "usr/share/icons/hicolor/48x48/apps/io.github.zcarecrow.superimage.png", "644"],
+    ["../../assets/app-icon/superimage-64.png", "usr/share/icons/hicolor/64x64/apps/io.github.zcarecrow.superimage.png", "644"],
+    ["../../assets/app-icon/superimage-128.png", "usr/share/icons/hicolor/128x128/apps/io.github.zcarecrow.superimage.png", "644"],
+    ["../../assets/app-icon/superimage-256.png", "usr/share/icons/hicolor/256x256/apps/io.github.zcarecrow.superimage.png", "644"],
+    ["../../assets/app-icon/superimage-512.png", "usr/share/icons/hicolor/512x512/apps/io.github.zcarecrow.superimage.png", "644"],
+]

@@ -242,6 +242,9 @@ mod tests {
 
     #[test]
     fn empty_alternatives_leave_no_stray_punctuation() {
-        assert_eq!(expand_all("portrait, {|soft light}, 35mm", &[]).unwrap(), vec!["portrait, 35mm".to_owned(), "portrait, soft light, 35mm".to_owned()]);
+        assert_eq!(
+            expand_all("portrait, {|soft light}, 35mm", &[]).unwrap(),
+            vec!["portrait, 35mm".to_owned(), "portrait, soft light, 35mm".to_owned()]
+        );
     }
 }

@@ -30,7 +30,13 @@ pub fn show(app: &mut App, ui: &mut Ui) {
     }
     let busy = app.session.busy(&TaskKind::Claude(ClaudeTask::Chat));
     egui::Panel::bottom("chat-input").resizable(false).frame(Frame::NONE.inner_margin(Margin::same(t.space.pad_panel as i8))).show(ui, |ui| {
-        let response = widgets::text_area(ui, &mut app.chat.message, "Ask about prompts, models, settings… (Enter sends, Shift+Enter: new line)", 2, egui::Id::unique("chat-message"));
+        let response = widgets::text_area(
+            ui,
+            &mut app.chat.message,
+            "Ask about prompts, models, settings… (Enter sends, Shift+Enter: new line)",
+            2,
+            egui::Id::unique("chat-message"),
+        );
         let enter = response.has_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter) && !input.modifiers.shift);
         ui.horizontal(|ui| {
             let can_send_images = settings.is_enabled(ClaudeTask::Critique);
@@ -62,7 +68,10 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             }
             for message in &messages {
                 let mine = message.role == "user";
-                let frame = Frame::new().fill(if mine { t.state.wash } else { t.surface.raised }).corner_radius(egui::CornerRadius::same(t.radius.surface)).inner_margin(Margin::same(10));
+                let frame = Frame::new()
+                    .fill(if mine { t.state.wash } else { t.surface.raised })
+                    .corner_radius(egui::CornerRadius::same(t.radius.surface))
+                    .inner_margin(Margin::same(10));
                 frame.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     widgets::hud(ui, if mine { "You" } else { "Claude" });

@@ -83,7 +83,9 @@ pub fn plan(draft: &Draft, context: &PlanContext<'_>) -> Result<Plan, PlanError>
         ComposeMode::Batch => {
             let prompts = match draft.batch.wildcard_mode {
                 WildcardMode::Matrix => wildcards::expand_all(&draft.prompt, context.wildcards)?,
-                WildcardMode::Random => wildcards::expand_random(&draft.prompt, context.wildcards, draft.batch.random_count.max(1) as usize, context.seed)?,
+                WildcardMode::Random => {
+                    wildcards::expand_random(&draft.prompt, context.wildcards, draft.batch.random_count.max(1) as usize, context.seed)?
+                }
             };
             let repeats = draft.batch.repeats.max(1) as usize;
             let total = prompts.len() * repeats;
@@ -123,7 +125,15 @@ pub fn plan(draft: &Draft, context: &PlanContext<'_>) -> Result<Plan, PlanError>
                         *label = found.title.clone();
                     }
                 }
-                let grid = GridRef { id: group.clone(), x: cell.x as u32, y: cell.y as u32, x_label, y_label, x_axis: x_axis.clone(), y_axis: y_axis.clone() };
+                let grid = GridRef {
+                    id: group.clone(),
+                    x: cell.x as u32,
+                    y: cell.y as u32,
+                    x_label,
+                    y_label,
+                    x_axis: x_axis.clone(),
+                    y_axis: y_axis.clone(),
+                };
                 plan.jobs.push(job_for(&cell_draft, cell_model, &cell.prompt, cell_draft.seed, Some(&group), Some(grid), context)?);
             }
             if adapted > 0 {
@@ -147,14 +157,30 @@ pub fn showcase(base: &Draft, models: &[RemoteId], prompt: &str, context: &PlanC
         let mut draft = Draft { prompt: prompt.to_owned(), count: 1, seed: Some(seed), mode: ComposeMode::Single, ..base.clone() };
         draft.gem_values = Map::new();
         draft.adapt_to(model);
-        let grid = GridRef { id: group.clone(), x: index as u32, y: 0, x_label: model.title.clone(), y_label: String::new(), x_axis: "Model".into(), y_axis: String::new() };
+        let grid = GridRef {
+            id: group.clone(),
+            x: index as u32,
+            y: 0,
+            x_label: model.title.clone(),
+            y_label: String::new(),
+            x_axis: "Model".into(),
+            y_axis: String::new(),
+        };
         plan.jobs.push(job_for(&draft, model, prompt, Some(seed), Some(&group), Some(grid), context)?);
     }
     finish(plan)
 }
 
 /// A tool job on one image.
-pub fn tool_job(tool: ToolKind, image: ImageRef, second: Option<ImageRef>, settings: Map<String, Value>, parent: Option<ImageId>, prompt: &str, profile_id: &str) -> Job {
+pub fn tool_job(
+    tool: ToolKind,
+    image: ImageRef,
+    second: Option<ImageRef>,
+    settings: Map<String, Value>,
+    parent: Option<ImageId>,
+    prompt: &str,
+    profile_id: &str,
+) -> Job {
     let request = ToolRequest { tool, image: String::new(), second_image: None, settings: settings.clone(), folder_id: None };
     let estimate = cost::tool(tool);
     let title = match tool {
@@ -191,7 +217,15 @@ fn finish(mut plan: Plan) -> Result<Plan, PlanError> {
 }
 
 /// The job for one prompt with `model`.
-fn job_for(draft: &Draft, model: &Model, prompt: &str, seed: Option<u64>, group: Option<&String>, grid: Option<GridRef>, context: &PlanContext<'_>) -> Result<Job, PlanError> {
+fn job_for(
+    draft: &Draft,
+    model: &Model,
+    prompt: &str,
+    seed: Option<u64>,
+    group: Option<&String>,
+    grid: Option<GridRef>,
+    context: &PlanContext<'_>,
+) -> Result<Job, PlanError> {
     let (request, estimate, expected) = match model.kind() {
         ModelKind::Classic => {
             let mut request = draft.classic_request(model, prompt, seed, None, None)?;
@@ -208,7 +242,11 @@ fn job_for(draft: &Draft, model: &Model, prompt: &str, seed: Option<u64>, group:
             let estimate = cost::classic(model, request.width, request.height, request.count);
             let expected = request.count;
             (
-                JobRequest::Classic { request, img2img: img2img.map(|input| input.image.clone()), controlnet: controlnet.map(|input| input.image.clone()) },
+                JobRequest::Classic {
+                    request,
+                    img2img: img2img.map(|input| input.image.clone()),
+                    controlnet: controlnet.map(|input| input.image.clone()),
+                },
                 estimate,
                 expected,
             )
@@ -236,7 +274,20 @@ fn job_for(draft: &Draft, model: &Model, prompt: &str, seed: Option<u64>, group:
             let estimate = cost::gem(model, &values);
             let expected = draft.images_per_job(Some(model));
             let video = model.kind() == ModelKind::Video;
-            (JobRequest::Gem { request: GemRequest { model_id: model.id.clone(), form_values: values, folder_id: draft.folder_id.clone(), previous_task_id: None, dry_run: false }, video }, estimate, expected)
+            (
+                JobRequest::Gem {
+                    request: GemRequest {
+                        model_id: model.id.clone(),
+                        form_values: values,
+                        folder_id: draft.folder_id.clone(),
+                        previous_task_id: None,
+                        dry_run: false,
+                    },
+                    video,
+                },
+                estimate,
+                expected,
+            )
         }
     };
     let shown_prompt = draft.effective_prompt(prompt);
@@ -340,10 +391,14 @@ mod tests {
         assert_eq!(plan.jobs[1].grid.as_ref().unwrap().x_label, "Beta");
         assert!(!plan.warnings.is_empty());
         // Every cell shares one seed, so only the model differs.
-        let seeds: Vec<Option<u64>> = plan.jobs.iter().map(|job| match &job.request {
-            JobRequest::Classic { request, .. } => request.seed,
-            _ => None,
-        }).collect();
+        let seeds: Vec<Option<u64>> = plan
+            .jobs
+            .iter()
+            .map(|job| match &job.request {
+                JobRequest::Classic { request, .. } => request.seed,
+                _ => None,
+            })
+            .collect();
         assert!(seeds[0].is_some() && seeds[0] == seeds[1]);
     }
 

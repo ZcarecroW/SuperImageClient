@@ -20,24 +20,53 @@ pub struct TaskId(pub u64);
 
 /// What a finished task hands back.
 pub(crate) enum TaskOutput {
-    Account { profile_id: String, account: Account },
-    Catalog { images: Vec<Model>, videos: Vec<Model>, categories: Vec<Category> },
-    Loras { model: RemoteId, loras: Vec<Lora> },
-    Characters { model: RemoteId, characters: Vec<Character> },
+    Account {
+        profile_id: String,
+        account: Account,
+    },
+    Catalog {
+        images: Vec<Model>,
+        videos: Vec<Model>,
+        categories: Vec<Category>,
+    },
+    Loras {
+        model: RemoteId,
+        loras: Vec<Lora>,
+    },
+    Characters {
+        model: RemoteId,
+        characters: Vec<Character>,
+    },
     Folders(Vec<Folder>),
-    CloudImages { folder: Option<RemoteId>, page: Page<RemoteImage> },
+    CloudImages {
+        folder: Option<RemoteId>,
+        page: Page<RemoteImage>,
+    },
     /// Image to prompt.
-    Described { text: String },
+    Described {
+        text: String,
+    },
     Ideas(Vec<PromptIdea>),
     Rewrite(Rewrite),
     Translation(String),
-    Critique { image: ImageId, critique: Critique },
-    Tagged { done: Vec<(ImageId, Tagging)>, failed: usize },
+    Critique {
+        image: ImageId,
+        critique: Critique,
+    },
+    Tagged {
+        done: Vec<(ImageId, Tagging)>,
+        failed: usize,
+    },
     Advice(Advice),
     Storyboard(Storyboard),
     ChatReply(String),
-    DirectorDone { report: String },
-    ClaudeChecked { path: String, version: String },
+    DirectorDone {
+        report: String,
+    },
+    ClaudeChecked {
+        path: String,
+        version: String,
+    },
     /// Anything else: a JSON answer for scripts (folder created, images imported …).
     Done(Value),
 }

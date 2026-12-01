@@ -23,7 +23,9 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             "--help" | "-h" => {
-                println!("{USAGE}\n\n--no-control  do not open the local control channel that superimage-cli and Claude Code use to drive the window");
+                println!(
+                    "{USAGE}\n\n--no-control  do not open the local control channel that superimage-cli and Claude Code use to drive the window"
+                );
                 return ExitCode::SUCCESS;
             }
             "--no-control" => control = false,
@@ -53,7 +55,8 @@ fn main() -> ExitCode {
     let session = Session::open(services);
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/app-icon/superimage-256.png")).ok();
-    let mut viewport = egui::ViewportBuilder::default().with_title(APP_NAME).with_app_id(APP_ID).with_inner_size(DEFAULT_SIZE).with_min_inner_size(MIN_SIZE);
+    let mut viewport =
+        egui::ViewportBuilder::default().with_title(APP_NAME).with_app_id(APP_ID).with_inner_size(DEFAULT_SIZE).with_min_inner_size(MIN_SIZE);
     if let Some(icon) = icon {
         viewport = viewport.with_icon(icon);
     }
@@ -115,9 +118,13 @@ impl eframe::App for Hosted {
 fn platform() -> Platform {
     let images = || rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "webp"]);
     Platform {
-        pick_images: Some(Box::new(move |many| if many { images().pick_files().unwrap_or_default() } else { images().pick_file().into_iter().collect() })),
+        pick_images: Some(Box::new(
+            move |many| if many { images().pick_files().unwrap_or_default() } else { images().pick_file().into_iter().collect() },
+        )),
         pick_folder: Some(Box::new(|| rfd::FileDialog::new().pick_folder())),
-        pick_save: Some(Box::new(|name, extension| rfd::FileDialog::new().add_filter(extension.to_uppercase(), &[extension]).set_file_name(name).save_file())),
+        pick_save: Some(Box::new(|name, extension| {
+            rfd::FileDialog::new().add_filter(extension.to_uppercase(), &[extension]).set_file_name(name).save_file()
+        })),
         desktop: true,
     }
 }

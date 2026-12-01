@@ -71,7 +71,9 @@ impl JobRequest {
             JobRequest::Classic { .. } => "generate".into(),
             JobRequest::Gem { video: true, .. } => "video".into(),
             JobRequest::Gem { .. } => "gem".into(),
-            JobRequest::Tool { request, .. } => serde_json::to_value(request.tool).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default(),
+            JobRequest::Tool { request, .. } => {
+                serde_json::to_value(request.tool).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default()
+            }
         }
     }
 }
@@ -84,7 +86,9 @@ pub enum JobState {
     #[default]
     Queued,
     /// Held back: the queue is paused or a budget is reached.
-    Held { reason: String },
+    Held {
+        reason: String,
+    },
     /// The request is being sent.
     Submitting,
     /// Accepted; polling the batch.
@@ -94,14 +98,18 @@ pub enum JobState {
         since: i64,
     },
     /// Results are being downloaded into the library.
-    Downloading { batch_id: RemoteId },
+    Downloading {
+        batch_id: RemoteId,
+    },
     Done {
         images: Vec<ImageId>,
         /// Text answers (image to prompt).
         #[serde(default)]
         text: Option<String>,
     },
-    Failed { error: String },
+    Failed {
+        error: String,
+    },
     Cancelled,
 }
 
@@ -181,7 +189,13 @@ mod tests {
             id: JobId(7),
             label: "x".into(),
             request: JobRequest::Tool {
-                request: ToolRequest { tool: ToolKind::Upscale, image: String::new(), second_image: None, settings: Default::default(), folder_id: None },
+                request: ToolRequest {
+                    tool: ToolKind::Upscale,
+                    image: String::new(),
+                    second_image: None,
+                    settings: Default::default(),
+                    folder_id: None,
+                },
                 image: ImageRef::Library(ImageId(3)),
                 second_image: None,
             },

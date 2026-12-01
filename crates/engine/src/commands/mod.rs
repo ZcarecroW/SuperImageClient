@@ -164,7 +164,9 @@ impl<'a> Params<'a> {
         match self.get(name) {
             None => Ok(Vec::new()),
             Some(Value::String(text)) => Ok(text.split(',').map(str::trim).filter(|part| !part.is_empty()).map(str::to_owned).collect()),
-            Some(Value::Array(items)) => items.iter().map(|item| item.as_str().map(str::to_owned).ok_or_else(|| self.bad(name, "a list of texts"))).collect(),
+            Some(Value::Array(items)) => {
+                items.iter().map(|item| item.as_str().map(str::to_owned).ok_or_else(|| self.bad(name, "a list of texts"))).collect()
+            }
             Some(_) => Err(self.bad(name, "a list of texts")),
         }
     }
@@ -202,7 +204,11 @@ impl<'a> Params<'a> {
     }
 
     fn image_id_of(&self, value: &Value, name: &'static str) -> Result<ImageId, CommandError> {
-        value.as_i64().or_else(|| value.as_str().and_then(|text| text.trim().trim_start_matches('#').parse().ok())).map(ImageId).ok_or_else(|| self.bad(name, "a library image id"))
+        value
+            .as_i64()
+            .or_else(|| value.as_str().and_then(|text| text.trim().trim_start_matches('#').parse().ok()))
+            .map(ImageId)
+            .ok_or_else(|| self.bad(name, "a library image id"))
     }
 
     /// An input image: `{"from":"library","value":3}`, a library id number, `"#3"`, a URL or a file path.

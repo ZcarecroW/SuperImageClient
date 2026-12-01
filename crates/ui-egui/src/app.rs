@@ -132,14 +132,40 @@ pub struct Platform {
 /// A modal question or form.
 pub enum Dialog {
     /// Spending above the threshold: run `command` again with `confirm: true` on yes.
-    ConfirmSpend { command: String, params: Value, reason: String },
-    AddProfile { name: String, key: String },
-    ChangeKey { profile: String, key: String },
-    SavePreset { name: String, scope: superimage_core::workspace::PresetScope, description: String },
-    ConfirmDelete { ids: Vec<ImageId>, cloud: bool },
+    ConfirmSpend {
+        command: String,
+        params: Value,
+        reason: String,
+    },
+    AddProfile {
+        name: String,
+        key: String,
+    },
+    ChangeKey {
+        profile: String,
+        key: String,
+    },
+    SavePreset {
+        name: String,
+        scope: superimage_core::workspace::PresetScope,
+        description: String,
+    },
+    ConfirmDelete {
+        ids: Vec<ImageId>,
+        cloud: bool,
+    },
     /// One line of text for a command: `param` gets the text.
-    Text { title: String, label: String, value: String, command: String, param: String, extra: Value },
-    Welcome { key: String },
+    Text {
+        title: String,
+        label: String,
+        value: String,
+        command: String,
+        param: String,
+        extra: Value,
+    },
+    Welcome {
+        key: String,
+    },
 }
 
 struct Toast {
@@ -165,6 +191,7 @@ pub struct App {
     pub stats: pages::stats::StatsPage,
     pub settings: pages::settings::SettingsPage,
     pub chat: pages::chat::ChatPanel,
+    pub updater: crate::updater::Updater,
     toasts: Vec<Toast>,
     applied: Option<(Mode, Density)>,
     control: Option<Receiver<ControlRequest>>,
@@ -202,6 +229,7 @@ impl App {
             stats: Default::default(),
             settings: Default::default(),
             chat: Default::default(),
+            updater: Default::default(),
             toasts: Vec::new(),
             applied: None,
             control: None,
@@ -276,6 +304,7 @@ impl App {
         for notice in self.session.take_notices() {
             self.show_notice(notice);
         }
+        crate::updater::tick(self, ctx);
         self.serve_control(ctx);
         self.take_drops_and_pastes(ctx);
         if self.session.in_gesture() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -343,7 +372,8 @@ impl App {
             "command.list" => Ok(superimage_engine::list(&self.session)),
             "session.inspect" => Ok(self.session.inspect()),
             "jobs.get" => {
-                let ids: Vec<u64> = params.get("ids").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+                let ids: Vec<u64> =
+                    params.get("ids").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
                 let jobs: Vec<_> = ids.iter().filter_map(|id| self.session.job(superimage_core::JobId(*id))).collect();
                 Ok(serde_json::to_value(jobs).unwrap_or_default())
             }
@@ -377,7 +407,9 @@ impl App {
         });
         let images: Vec<PathBuf> = dropped
             .into_iter()
-            .filter(|path| path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ["png", "jpg", "jpeg", "webp"].contains(&ext.to_lowercase().as_str())))
+            .filter(|path| {
+                path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ["png", "jpg", "jpeg", "webp"].contains(&ext.to_lowercase().as_str()))
+            })
             .collect();
         if !images.is_empty() {
             pages::dropped_files(self, images);
@@ -398,9 +430,21 @@ impl App {
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let t = Tokens::get(&ctx);
-        egui::Panel::top("title-bar").exact_size(t.size.bar_title).resizable(false).frame(Frame::NONE.fill(t.surface.chrome)).show(ui, |ui| self.title_bar(ui, &t));
-        egui::Panel::bottom("status-bar").exact_size(t.size.bar_status).resizable(false).frame(Frame::NONE.fill(t.surface.chrome)).show(ui, |ui| self.status_bar(ui, &t));
-        egui::Panel::left("rail").exact_size(t.size.rail_width).resizable(false).frame(Frame::NONE.fill(t.surface.chrome)).show(ui, |ui| self.rail(ui, &t));
+        egui::Panel::top("title-bar")
+            .exact_size(t.size.bar_title)
+            .resizable(false)
+            .frame(Frame::NONE.fill(t.surface.chrome))
+            .show(ui, |ui| self.title_bar(ui, &t));
+        egui::Panel::bottom("status-bar")
+            .exact_size(t.size.bar_status)
+            .resizable(false)
+            .frame(Frame::NONE.fill(t.surface.chrome))
+            .show(ui, |ui| self.status_bar(ui, &t));
+        egui::Panel::left("rail")
+            .exact_size(t.size.rail_width)
+            .resizable(false)
+            .frame(Frame::NONE.fill(t.surface.chrome))
+            .show(ui, |ui| self.rail(ui, &t));
         if self.ui.show_chat {
             egui::Panel::right("chat")
                 .default_size(t.size.inspector)
@@ -466,7 +510,13 @@ impl App {
 
     /// Credits, gems and the account, in the title bar.
     fn balance(&mut self, ui: &mut Ui, t: &Tokens) {
-        let profile = self.session.settings().active().map(|profile| profile.name.clone());
+        // A key from SUPERIMAGE_API_KEY works without a profile: name the account after it.
+        let profile = self
+            .session
+            .settings()
+            .active()
+            .map(|profile| profile.name.clone())
+            .or_else(|| self.session.has_key().then(|| "Key from the environment".to_owned()));
         match (self.session.account().cloned(), profile) {
             (Some(account), Some(name)) => {
                 let response = ui
@@ -480,7 +530,10 @@ impl App {
                         widgets::faint(ui, name);
                     })
                     .response;
-                response.on_hover_text(format!("{} · {} plan\nCredits pay for classic models and tools; gems for premium and video models.", account.email, account.plan));
+                response.on_hover_text(format!(
+                    "{} · {} plan\nCredits pay for classic models and tools; gems for premium and video models.",
+                    account.email, account.plan
+                ));
             }
             (None, Some(_)) => {
                 if let Some(error) = self.session.account_error() {
@@ -517,7 +570,13 @@ impl App {
                     if pending > 0 {
                         let center = response.rect.right_top() + vec2(-8.0, 8.0);
                         ui.painter().circle_filled(center, 7.0, t.accent.strong);
-                        ui.painter().text(center, Align2::CENTER_CENTER, pending.min(99).to_string(), egui::FontId::proportional(9.0), t.text.on_accent);
+                        ui.painter().text(
+                            center,
+                            Align2::CENTER_CENTER,
+                            pending.min(99).to_string(),
+                            egui::FontId::proportional(9.0),
+                            t.text.on_accent,
+                        );
                     }
                 }
                 if response.clicked() {
@@ -614,7 +673,10 @@ impl App {
             }
             Dialog::AddProfile { name, key } => {
                 title(ui, "Add a Supermachine account");
-                widgets::muted(ui, "Find your API key on supermachine.art under Profile → API. It is stored in the system keychain, never in a file.");
+                widgets::muted(
+                    ui,
+                    "Find your API key on supermachine.art under Profile → API. It is stored in the system keychain, never in a file.",
+                );
                 ui.add_space(t.space.item);
                 widgets::text_field(ui, name, "Account name", f32::INFINITY);
                 key_field(ui, key);
@@ -660,7 +722,10 @@ impl App {
             Dialog::Welcome { key } => {
                 ui.label(RichText::new("Welcome to SuperImage Studio").family(theme::display()).size(t.font.display));
                 ui.add_space(t.space.item);
-                widgets::muted(ui, "Generate images and videos with your Supermachine account, keep everything in a searchable library, and let Claude help with prompts.");
+                widgets::muted(
+                    ui,
+                    "Generate images and videos with your Supermachine account, keep everything in a searchable library, and let Claude help with prompts.",
+                );
                 ui.add_space(t.space.section);
                 widgets::hud(ui, "Your Supermachine API key");
                 key_field(ui, key);
@@ -752,40 +817,43 @@ impl App {
         }
         ctx.request_repaint_after(Duration::from_millis(250));
         let mut dismissed = None;
-        egui::Area::new(egui::Id::unique("toasts")).order(egui::Order::Foreground).anchor(Align2::RIGHT_TOP, vec2(-16.0, t.size.bar_title + 12.0)).show(ctx, |ui| {
-            ui.set_max_width(360.0);
-            for (index, toast) in self.toasts.iter().enumerate() {
-                let (tone, icon) = match toast.kind {
-                    NoticeKind::Error => (&t.status.bad, Icon::Warning),
-                    NoticeKind::Success => (&t.status.good, Icon::Check),
-                    NoticeKind::Info => (&t.status.warn, Icon::Info),
-                };
-                let frame = Frame::new()
-                    .fill(t.surface.raised)
-                    .stroke(Stroke::new(1.0, tone.border))
-                    .corner_radius(CornerRadius::same(t.radius.surface))
-                    .shadow(ctx.global_style().visuals.popup_shadow)
-                    .inner_margin(Margin::symmetric(12, 10));
-                let response = frame
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            icons::show(ui, icon, 16.0, tone.fg);
-                            ui.vertical(|ui| {
-                                ui.label(RichText::new(&toast.title).family(theme::semibold()).color(t.text.normal));
-                                if !toast.body.is_empty() {
-                                    ui.label(RichText::new(&toast.body).size(t.font.label).color(t.text.muted));
-                                }
+        egui::Area::new(egui::Id::unique("toasts"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::RIGHT_TOP, vec2(-16.0, t.size.bar_title + 12.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(360.0);
+                for (index, toast) in self.toasts.iter().enumerate() {
+                    let (tone, icon) = match toast.kind {
+                        NoticeKind::Error => (&t.status.bad, Icon::Warning),
+                        NoticeKind::Success => (&t.status.good, Icon::Check),
+                        NoticeKind::Info => (&t.status.warn, Icon::Info),
+                    };
+                    let frame = Frame::new()
+                        .fill(t.surface.raised)
+                        .stroke(Stroke::new(1.0, tone.border))
+                        .corner_radius(CornerRadius::same(t.radius.surface))
+                        .shadow(ctx.global_style().visuals.popup_shadow)
+                        .inner_margin(Margin::symmetric(12, 10));
+                    let response = frame
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                icons::show(ui, icon, 16.0, tone.fg);
+                                ui.vertical(|ui| {
+                                    ui.label(RichText::new(&toast.title).family(theme::semibold()).color(t.text.normal));
+                                    if !toast.body.is_empty() {
+                                        ui.label(RichText::new(&toast.body).size(t.font.label).color(t.text.muted));
+                                    }
+                                });
                             });
-                        });
-                    })
-                    .response
-                    .interact(egui::Sense::click());
-                if response.on_hover_text("Click to dismiss").clicked() {
-                    dismissed = Some(index);
+                        })
+                        .response
+                        .interact(egui::Sense::click());
+                    if response.on_hover_text("Click to dismiss").clicked() {
+                        dismissed = Some(index);
+                    }
+                    ui.add_space(6.0);
                 }
-                ui.add_space(6.0);
-            }
-        });
+            });
         if let Some(index) = dismissed {
             self.toasts.remove(index);
         }

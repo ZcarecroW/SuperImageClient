@@ -1,50 +1,58 @@
 # Architecture
 
+SuperImage Studio follows the ArtCraft app architecture: one native Rust binary on egui, a
+layered workspace where nothing below the UI crate knows about egui, and one registry of
+commands that every front end uses.
+
+## Data flow
+
+```text
+  window (ui-egui) ─┐                         ┌─ queue runner thread ── Supermachine API
+  CLI ──────────────┼─ Session::execute(id) ──┤                          (rate limits, retries)
+  MCP / control ────┘        │                └─ task threads ──────── Claude Code CLI, cloud,
+                              │                                         catalog, imports, exports
+                              ▼                        │
+            workspace (undo)  settings  selection      ▼  events (mpsc)
+            queue (shared)    catalog   Claude state   Session::pump  →  notices, library revision
+                              │
+                              └── library (SQLite + files, shared by app and CLI, WAL)
+```
+
+- **Session** (`crates/engine`) owns the undoable workspace (the Create form, presets, snippets,
+  wildcard lists), the selection, settings, the model catalog, the account, Claude's latest
+  answers and the cloud listing. Commands change it; `pump()` applies what threads report.
+- **Queue runner**: one thread sends queued jobs within the write budget (10/min) and the
+  parallel-jobs setting, polls running batches within the read budget (60/min), downloads the
+  results into the library, records spending, and scans watch folders. Jobs persist in the
+  library's cache table; after a restart, waiting jobs are held until the user resumes.
+- **Tasks**: one-off work (catalog refresh, account, cloud gallery, Claude calls, imports,
+  exports) on its own thread, answered with a task id; the result lands in the session.
+- **Planning** turns the form into jobs: single, batch (wildcards × repeats), X/Y grid (shared
+  seed, cells adapted to each model's sizes), showcase, variations, storyboard shots.
+- **Costs** are computed locally from the catalog (`core::cost`); `generate::guard` checks the
+  balance, the budgets and the confirmation threshold before anything is queued.
+
+## Undo
+
+Whole-workspace snapshots (200 steps). A typing run or a slider drag is one gesture = one step;
+Escape cancels a gesture. Library edits, settings and the queue are not undoable (they are
+facts about files, preferences and money); deletions ask first.
+
+## Claude
+
+`crates/claude` spawns `claude -p` with a lean flag set (no tools, no MCP, no skills, a replaced
+system prompt, JSON schema output): about 1.2k input tokens per call. Images go through
+stream-json input, downscaled to 768 px JPEG. The creative director is the exception: it gets the
+`superimage` MCP server (`superimage-cli mcp --bridge --max-credits … --max-images …`) and
+nothing else, so it acts through the same commands and limits as everything else.
+
+## Automation
+
+See `docs/automation.md`: the MCP server (stdio, MCP 2026-07-28 with the 2025-11-25 fallback)
+and the control channel (JSON lines on 127.0.0.1 with a per-run token) that lets the MCP server
+drive the open window.
+
 ## Layers
 
-```text
-apps/superimage        apps/superimage-cli        (binaries: arguments, window, platform services)
-      |                  |
-crates/ui-egui           |              L2  egui shell: tokens, widgets, chrome, menus, panels
-      |                  |
-crates/engine  <---------+              L1  Session, undo history, command registry
-      |
-crates/core                             L0  document model, file format
-```
-
-A crate depends only on lower layers. `cargo xtask layers` checks it, and checks that nothing below L2 pulls in a UI crate. This is what keeps the engine usable from the CLI, tests and a later web build.
-
-## One way to change the document
-
-```text
-panel / menu / shortcut ──app.run(id, params)──┐
-superimage-cli run <file> <id> --params {...} ──────┼──> Session::execute ──> CommandSpec.run ──> Session::edit ──> Document
-automation client ─────────────────────────────┘                                              (one undo step)
-```
-
-- The catalog in `crates/engine/src/commands.rs` is the list of everything the app can do. Each entry has an id, an English label, a menu path, a default shortcut, a parameter description, an `enabled` predicate and a `run` function.
-- `Session::edit` snapshots the document, runs the change and records one undo step. An error restores the snapshot. A change that changes nothing leaves no step.
-- A gesture (drag, typing run) is `begin_gesture` … `commit_gesture`: one step however many updates it sent. `cancel_gesture` restores the start.
-- The selection is the session's (`Session::selected`, the `item.select` command). Commands default to it, so `item.remove` with no parameters removes the selected item. Selecting is not an edit: no undo step, not dirty.
-- A disabled command says why: `enabled` returns the reason, and the CLI reports it.
-- UI-only actions (file pickers, appearance, language, quit) are `ui.*` ids in `crates/ui-egui/src/menus.rs`. Only these may open a dialog. That file also lists which engine commands appear in which menu.
-
-## The frame
-
-`App` implements `eframe::App`:
-
-- `logic` → `App::step`: restyle on an appearance change, set the language, cancel a gesture on Escape, run shortcuts, guard the close request.
-- `ui` → `App::draw`: title bar, options bar, status bar, tool rail, dock, canvas, then dialogs, toasts and the window's resize edges.
-- `save`: writes `UiState` (preferences only, never document data).
-
-Tests drive the same two functions through `egui_kittest` and read the accessibility tree.
-
-## Platform services
-
-`Services` holds what only the platform can do (file pickers today). The desktop binary fills it in; tests pass none; a web build would pass browser versions. Panels therefore need no `cfg`.
-
-## Files
-
-- Documents: JSON in an envelope `{ "format", "version", "saved_by", "document" }`. Reading checks size, format, version and item limits before trusting anything, and repairs out-of-range values.
-- Saves go through a temporary file beside the destination and a rename, so a crash never leaves half a file.
-- Preferences: eframe's storage, key `ui`.
+`cargo xtask layers` enforces: core (0) → api, library, claude, platform (1) → engine (2) →
+automation (3) → ui-egui (4) → apps. egui, eframe, winit and rfd only from layer 4 up.

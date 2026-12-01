@@ -63,7 +63,9 @@ impl Preset {
         match self.scope {
             PresetScope::Everything => self.draft.clone(),
             PresetScope::Settings => Draft { prompt: current.prompt.clone(), negative_prompt: current.negative_prompt.clone(), ..self.draft.clone() },
-            PresetScope::Prompt => Draft { prompt: self.draft.prompt.clone(), negative_prompt: self.draft.negative_prompt.clone(), ..current.clone() },
+            PresetScope::Prompt => {
+                Draft { prompt: self.draft.prompt.clone(), negative_prompt: self.draft.negative_prompt.clone(), ..current.clone() }
+            }
         }
     }
 }
@@ -98,14 +100,21 @@ impl Default for Workspace {
             workspace.snippets.push(Snippet { id, category: (*category).into(), name: (*name).into(), text: (*text).into(), negative: *negative });
         }
         workspace.wildcards = vec![
-            WildcardList { name: "color".into(), values: ["red", "teal", "golden", "violet", "emerald", "crimson", "ivory"].map(String::from).to_vec() },
+            WildcardList {
+                name: "color".into(),
+                values: ["red", "teal", "golden", "violet", "emerald", "crimson", "ivory"].map(String::from).to_vec(),
+            },
             WildcardList {
                 name: "lighting".into(),
-                values: ["golden hour", "soft window light", "neon glow", "overcast daylight", "dramatic rim light", "candlelight"].map(String::from).to_vec(),
+                values: ["golden hour", "soft window light", "neon glow", "overcast daylight", "dramatic rim light", "candlelight"]
+                    .map(String::from)
+                    .to_vec(),
             },
             WildcardList {
                 name: "medium".into(),
-                values: ["oil painting", "watercolor", "35mm photograph", "3d render", "ink drawing", "gouache illustration"].map(String::from).to_vec(),
+                values: ["oil painting", "watercolor", "35mm photograph", "3d render", "ink drawing", "gouache illustration"]
+                    .map(String::from)
+                    .to_vec(),
             },
         ];
         workspace
@@ -237,7 +246,9 @@ mod tests {
         }
         let newer = format!("{{\"format\":\"{FORMAT}\",\"version\":{},\"workspace\":{{}}}}", FORMAT_VERSION + 1);
         assert!(matches!(Workspace::read(newer.as_bytes()), Err(FormatError::Newer(_))));
-        let stale = format!("{{\"format\":\"{FORMAT}\",\"version\":1,\"workspace\":{{\"presets\":[{{\"id\":9}}],\"next_id\":1,\"draft\":{{\"count\":99}}}}}}");
+        let stale = format!(
+            "{{\"format\":\"{FORMAT}\",\"version\":1,\"workspace\":{{\"presets\":[{{\"id\":9}}],\"next_id\":1,\"draft\":{{\"count\":99}}}}}}"
+        );
         let mut workspace = Workspace::read(stale.as_bytes()).unwrap();
         assert_ne!(workspace.next_id(), 9);
         assert_eq!(workspace.draft.count, 4);

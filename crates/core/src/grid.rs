@@ -30,8 +30,17 @@ pub enum AxisKind {
 }
 
 impl AxisKind {
-    pub const ALL: [AxisKind; 9] =
-        [AxisKind::Model, AxisKind::Seed, AxisKind::Guidance, AxisKind::Steps, AxisKind::Size, AxisKind::Sampler, AxisKind::Style, AxisKind::PromptReplace, AxisKind::Prompt];
+    pub const ALL: [AxisKind; 9] = [
+        AxisKind::Model,
+        AxisKind::Seed,
+        AxisKind::Guidance,
+        AxisKind::Steps,
+        AxisKind::Size,
+        AxisKind::Sampler,
+        AxisKind::Style,
+        AxisKind::PromptReplace,
+        AxisKind::Prompt,
+    ];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -114,7 +123,8 @@ impl GridPlan {
         if count > MAX_CELLS {
             return Err(GridError::TooLarge(count));
         }
-        let values = |axis: &Axis| -> Vec<String> { axis.values.iter().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()).collect() };
+        let values =
+            |axis: &Axis| -> Vec<String> { axis.values.iter().map(|value| value.trim().to_owned()).filter(|value| !value.is_empty()).collect() };
         let x_values = values(x);
         let y_values = self.y.as_ref().map(values).filter(|values| !values.is_empty());
         let mut base = base.clone();
@@ -140,7 +150,9 @@ fn apply(axis: &Axis, index: usize, value: &str, all: &[String], draft: &mut Dra
     match axis.kind {
         AxisKind::Model => draft.model_id = Some(RemoteId::from(value)),
         AxisKind::Seed => draft.seed = Some(value.parse().map_err(|_| bad())?),
-        AxisKind::Guidance => draft.guidance = Some(value.parse().ok().filter(|guidance: &f64| guidance.is_finite() && *guidance > 0.0).ok_or_else(bad)?),
+        AxisKind::Guidance => {
+            draft.guidance = Some(value.parse().ok().filter(|guidance: &f64| guidance.is_finite() && *guidance > 0.0).ok_or_else(bad)?)
+        }
         AxisKind::Steps => draft.steps = Some(value.parse().ok().filter(|steps| *steps > 0).ok_or_else(bad)?),
         AxisKind::Size => {
             let (width, height) = parse_size(value).ok_or_else(bad)?;

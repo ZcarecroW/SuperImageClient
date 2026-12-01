@@ -31,7 +31,14 @@ pub const CLAUDE_DIRECTOR: &str = "claude.director";
 pub const CLAUDE_STOP: &str = "claude.stop";
 pub const CLAUDE_APPLY: &str = "claude.apply";
 
-const fn spec(id: &'static str, label: &'static str, help: &'static str, params: &'static str, enabled: super::Enabled, run: super::Run) -> CommandSpec {
+const fn spec(
+    id: &'static str,
+    label: &'static str,
+    help: &'static str,
+    params: &'static str,
+    enabled: super::Enabled,
+    run: super::Run,
+) -> CommandSpec {
     CommandSpec { id, label, group: "Claude", help, shortcut: None, params, query: false, spends: false, enabled, run }
 }
 
@@ -55,18 +62,67 @@ enabled_for!(director_on, ClaudeTask::Director);
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     spec(CLAUDE_CHECK, "Check Claude Code", "Finds the Claude Code CLI and reports its version.", "{}", always, check),
-    spec(CLAUDE_IDEAS, "Idea to prompts", "Claude turns a short idea (any language) into ready prompts for the chosen model.", "{idea, count?}", ideas_on, ideas),
-    spec(CLAUDE_ENHANCE, "Improve prompt", "Claude rewrites the form's prompt (instruction: \"more detail\", \"shorter\", \"as a watercolor\" …).", "{instruction?}", enhance_on, enhance),
-    spec(CLAUDE_TRANSLATE, "Translate prompt to English", "Claude translates the form's prompt into English, keeping wildcard syntax.", "{}", translate_on, translate),
-    spec(CLAUDE_CRITIQUE, "Critique image", "Claude looks at an image and your intent, scores it and proposes a better prompt (sends the image).", "{id?, intent?}", critique_on, critique),
+    spec(
+        CLAUDE_IDEAS,
+        "Idea to prompts",
+        "Claude turns a short idea (any language) into ready prompts for the chosen model.",
+        "{idea, count?}",
+        ideas_on,
+        ideas,
+    ),
+    spec(
+        CLAUDE_ENHANCE,
+        "Improve prompt",
+        "Claude rewrites the form's prompt (instruction: \"more detail\", \"shorter\", \"as a watercolor\" …).",
+        "{instruction?}",
+        enhance_on,
+        enhance,
+    ),
+    spec(
+        CLAUDE_TRANSLATE,
+        "Translate prompt to English",
+        "Claude translates the form's prompt into English, keeping wildcard syntax.",
+        "{}",
+        translate_on,
+        translate,
+    ),
+    spec(
+        CLAUDE_CRITIQUE,
+        "Critique image",
+        "Claude looks at an image and your intent, scores it and proposes a better prompt (sends the image).",
+        "{id?, intent?}",
+        critique_on,
+        critique,
+    ),
     spec(CLAUDE_TAG, "Auto-tag images", "Claude gives images a title and tags (sends each image).", "{ids?}", tagging_on, tag),
     spec(CLAUDE_ADVISE, "Ask which model", "Claude recommends models for a goal, from the catalog and your notes.", "{goal}", advisor_on, advise),
-    spec(CLAUDE_STORYBOARD, "Plan a series", "Claude plans a consistent series of images as prompts.", "{story, shots?, style?}", storyboard_on, storyboard),
+    spec(
+        CLAUDE_STORYBOARD,
+        "Plan a series",
+        "Claude plans a consistent series of images as prompts.",
+        "{story, shots?, style?}",
+        storyboard_on,
+        storyboard,
+    ),
     CommandSpec {
         spends: true,
-        ..spec(CLAUDE_STORYBOARD_QUEUE, "Generate the series", "Queues one job per planned shot with the form's model and settings.", "{shots?: [index], confirm?}", storyboard_on, storyboard_queue)
+        ..spec(
+            CLAUDE_STORYBOARD_QUEUE,
+            "Generate the series",
+            "Queues one job per planned shot with the form's model and settings.",
+            "{shots?: [index], confirm?}",
+            storyboard_on,
+            storyboard_queue,
+        )
     },
-    spec(CLAUDE_CHAT, "Chat with Claude", "Sends a chat message; Claude knows the form and, if allowed, sees the selected image.", "{message, includeImage?}", chat_on, chat),
+    spec(
+        CLAUDE_CHAT,
+        "Chat with Claude",
+        "Sends a chat message; Claude knows the form and, if allowed, sees the selected image.",
+        "{message, includeImage?}",
+        chat_on,
+        chat,
+    ),
     spec(CLAUDE_CHAT_CLEAR, "Clear chat", "Starts the chat over.", "{}", always, chat_clear),
     CommandSpec {
         spends: true,
@@ -80,7 +136,14 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         )
     },
     spec(CLAUDE_STOP, "Stop Claude", "Stops the running Claude task(s) (the director too).", "{task?}", always, stop),
-    spec(CLAUDE_APPLY, "Use Claude's suggestion", "Puts a suggestion into the form: what = idea (with index), rewrite, translation, critique or description.", "{what, index?}", always, apply_suggestion),
+    spec(
+        CLAUDE_APPLY,
+        "Use Claude's suggestion",
+        "Puts a suggestion into the form: what = idea (with index), rewrite, translation, critique or description.",
+        "{what, index?}",
+        always,
+        apply_suggestion,
+    ),
 ];
 
 fn claude_on(session: &Session, task: ClaudeTask) -> Result<(), &'static str> {
@@ -104,7 +167,10 @@ fn claude_on(session: &Session, task: ClaudeTask) -> Result<(), &'static str> {
 fn check(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
     let runner = session.services.claude.clone();
     let id = session.start_task(TaskKind::ClaudeCheck, "Checking Claude Code", move |_| {
-        runner.check().map(|(path, version)| TaskOutput::ClaudeChecked { path: path.to_string_lossy().into_owned(), version }).map_err(|error| error.to_string())
+        runner
+            .check()
+            .map(|(path, version)| TaskOutput::ClaudeChecked { path: path.to_string_lossy().into_owned(), version })
+            .map_err(|error| error.to_string())
     });
     Ok(json!({ "task": id }))
 }
@@ -198,7 +264,8 @@ fn translate(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
 /// A library image downscaled for Claude (fewer tokens), as an attachment.
 fn attachment(session: &Session, id: ImageId) -> Result<Attachment, CommandError> {
     let bytes = session.library().read_file(id).map_err(|error| CommandError::Failed(error.to_string()))?;
-    let jpeg = superimage_library::downscale_jpeg(&bytes, session.settings.claude.image_max_side, 85).map_err(|error| CommandError::Failed(error.to_string()))?;
+    let jpeg = superimage_library::downscale_jpeg(&bytes, session.settings.claude.image_max_side, 85)
+        .map_err(|error| CommandError::Failed(error.to_string()))?;
     Ok(Attachment { media_type: "image/jpeg".into(), base64: base64::engine::general_purpose::STANDARD.encode(jpeg) })
 }
 
@@ -206,16 +273,34 @@ fn critique(session: &mut Session, params: &Value) -> Result<Value, CommandError
     let p = Params::new(CLAUDE_CRITIQUE, params);
     let id = p.image("id", session)?;
     let intent = p.opt_str("intent")?.unwrap_or_default();
-    let image = session.library().get(id).map_err(|error| CommandError::Failed(error.to_string()))?.ok_or_else(|| CommandError::NotFound(format!("There is no library image #{id}.")))?;
+    let image = session
+        .library()
+        .get(id)
+        .map_err(|error| CommandError::Failed(error.to_string()))?
+        .ok_or_else(|| CommandError::NotFound(format!("There is no library image #{id}.")))?;
     if image.is_video() {
         return Err(CommandError::Failed("Claude can critique images, not videos.".into()));
     }
-    let brief = image.model_id.as_ref().and_then(|model| session.catalog.model(model)).map(|model| tasks::brief(model, None)).unwrap_or_else(|| model_brief(session));
-    let settings = format!("{} × {}, model {}, seed {:?}, {}", image.width, image.height, image.model_title, image.seed, image.params.get("steps").map(Value::to_string).unwrap_or_default());
+    let brief = image
+        .model_id
+        .as_ref()
+        .and_then(|model| session.catalog.model(model))
+        .map(|model| tasks::brief(model, None))
+        .unwrap_or_else(|| model_brief(session));
+    let settings = format!(
+        "{} × {}, model {}, seed {:?}, {}",
+        image.width,
+        image.height,
+        image.model_title,
+        image.seed,
+        image.params.get("steps").map(Value::to_string).unwrap_or_default()
+    );
     let prepared = tasks::critique(&intent, &image.prompt, &image.negative_prompt, &brief, &settings);
     let attachment = attachment(session, id)?;
     start(session, ClaudeTask::Critique, "Reviewing the image", prepared, vec![attachment], move |response| {
-        tasks::parse_critique(structured(&response)?).map(|critique| TaskOutput::Critique { image: id, critique }).ok_or_else(|| "Claude returned no review.".into())
+        tasks::parse_critique(structured(&response)?)
+            .map(|critique| TaskOutput::Critique { image: id, critique })
+            .ok_or_else(|| "Claude returned no review.".into())
     })
 }
 
@@ -266,12 +351,8 @@ fn advise(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
         return Err(CommandError::Failed("Load the models first.".into()));
     }
     let notes = session.library().model_notes().unwrap_or_default();
-    let briefs: Vec<ModelBrief> = session
-        .catalog
-        .models
-        .iter()
-        .map(|model| tasks::brief(model, notes.iter().find(|note| note.model_id == model.id)))
-        .collect();
+    let briefs: Vec<ModelBrief> =
+        session.catalog.models.iter().map(|model| tasks::brief(model, notes.iter().find(|note| note.model_id == model.id))).collect();
     session.claude.advice_goal = goal.clone();
     start(session, ClaudeTask::Advisor, "Choosing models", tasks::advisor(&goal, &briefs), Vec::new(), |response| {
         tasks::parse_advice(structured(&response)?).map(TaskOutput::Advice).ok_or_else(|| "Claude recommended nothing.".into())
@@ -309,7 +390,12 @@ fn storyboard_queue(session: &mut Session, params: &Value) -> Result<Value, Comm
     for (position, index) in chosen.iter().enumerate() {
         let Some(shot) = board.shots.get(*index) else { continue };
         let draft = superimage_core::Draft { prompt: shot.prompt.clone(), ..base.clone() };
-        let context = crate::planning::PlanContext { catalog: &session.catalog, wildcards: &[], profile_id: &profile, seed: seed.wrapping_add(position as u64) };
+        let context = crate::planning::PlanContext {
+            catalog: &session.catalog,
+            wildcards: &[],
+            profile_id: &profile,
+            seed: seed.wrapping_add(position as u64),
+        };
         let mut plan = crate::planning::plan(&draft, &context).map_err(|error| CommandError::Failed(error.to_string()))?;
         for job in &mut plan.jobs {
             job.group = Some(group.clone());
@@ -369,14 +455,24 @@ fn director(session: &mut Session, params: &Value) -> Result<Value, CommandError
     let max_images = p.opt_u64("maxImages")?.unwrap_or(12).clamp(1, 200) as u32;
     let review = p.bool_or("review", true)?;
     let Some(cli) = session.cli_exe().filter(|path| path.exists()) else {
-        return Err(CommandError::Failed("The creative director needs superimage-cli next to the app (it is the agent's MCP server). Reinstall the app.".into()));
+        return Err(CommandError::Failed(
+            "The creative director needs superimage-cli next to the app (it is the agent's MCP server). Reinstall the app.".into(),
+        ));
     };
     super::generate::guard(session, CLAUDE_DIRECTOR, superimage_core::Cost::credits(budget), true)?;
-    let briefs: Vec<ModelBrief> = session.catalog.models.iter().filter(|model| model.kind() != ModelKind::Video).map(|model| tasks::brief(model, None)).collect();
+    let briefs: Vec<ModelBrief> =
+        session.catalog.models.iter().filter(|model| model.kind() != ModelKind::Video).map(|model| tasks::brief(model, None)).collect();
     let prepared = tasks::director(&goal, budget, max_images, &briefs, review);
     let mut request = request_for(session, ClaudeTask::Director, prepared, Vec::new());
     request.timeout = Duration::from_secs(60 * 60);
-    let mut args = vec!["mcp".to_owned(), "--max-credits".to_owned(), budget.to_string(), "--max-images".to_owned(), max_images.to_string(), "--bridge".to_owned()];
+    let mut args = vec![
+        "mcp".to_owned(),
+        "--max-credits".to_owned(),
+        budget.to_string(),
+        "--max-images".to_owned(),
+        max_images.to_string(),
+        "--bridge".to_owned(),
+    ];
     if !review {
         args.push("--no-images".to_owned());
     }
@@ -430,8 +526,22 @@ fn apply_suggestion(session: &mut Session, params: &Value) -> Result<Value, Comm
             let (_, critique) = session.claude.critique.clone().ok_or_else(|| CommandError::NotFound("There is no review.".into()))?;
             (critique.prompt, Some(critique.negative_prompt).filter(|negative| !negative.is_empty()))
         }
-        "description" => (session.claude.descriptions.last().map(|(_, text)| text.clone()).ok_or_else(|| CommandError::NotFound("There is no description.".into()))?, None),
-        _ => return Err(CommandError::BadParam { command: CLAUDE_APPLY, name: "what", expected: "idea, rewrite, translation, critique or description" }),
+        "description" => (
+            session
+                .claude
+                .descriptions
+                .last()
+                .map(|(_, text)| text.clone())
+                .ok_or_else(|| CommandError::NotFound("There is no description.".into()))?,
+            None,
+        ),
+        _ => {
+            return Err(CommandError::BadParam {
+                command: CLAUDE_APPLY,
+                name: "what",
+                expected: "idea, rewrite, translation, critique or description",
+            });
+        }
     };
     session.edit("Use Claude's prompt", |workspace| {
         workspace.draft.prompt = prompt;
@@ -492,7 +602,12 @@ pub(crate) fn apply(session: &mut Session, _id: TaskId, output: TaskOutput) -> V
             state.director.running = false;
             state.director.report = Some(report.clone());
             session.library_changed();
-            session.notice(Notice { kind: crate::NoticeKind::Success, title: "The creative director finished".into(), body: report.chars().take(200).collect(), desktop: true });
+            session.notice(Notice {
+                kind: crate::NoticeKind::Success,
+                title: "The creative director finished".into(),
+                body: report.chars().take(200).collect(),
+                desktop: true,
+            });
             json!({ "report": report })
         }
         TaskOutput::ClaudeChecked { path, version } => {

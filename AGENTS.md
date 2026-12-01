@@ -1,36 +1,57 @@
-# Rules for changes in this repository
+# Working on SuperImage Studio
 
-SuperImage Studio is a native desktop app in pure Rust (egui/eframe), a headless CLI over the same engine, and nothing else: no handwritten JavaScript or TypeScript, no Tauri, Electron or web view.
+Read `docs/SPEC.md` (what the app does) and `docs/architecture.md` (how) first. Project skills
+in `.claude/skills/` hold verified, current knowledge of the Supermachine API and of the crate
+versions used here (ureq 3, rusqlite 0.43, image 0.25, zip 9, keyring 4, resvg 0.50, the MCP
+2026-07-28 protocol, Claude Code headless, release packaging): read the one you need before
+changing that area — the versions are newer than most training data.
 
 ## Layout
 
 ```text
-crates/ core (L0) | engine (L1) | ui-egui (L2)
-apps/   superimage (desktop) | superimage-cli (headless)
-xtask/  ci | layers
+crates/core        L0  model: API types, the form (draft), wildcards, grids, costs, budgets,
+                       jobs, library records, settings, PNG text chunks. No I/O.
+crates/api         L1  Supermachine HTTP client (rate limits, retries), GitHub updates, MockApi
+crates/library     L1  files + thumbnails + SQLite/FTS5 index, spending, model notes, export
+crates/claude      L1  Claude Code CLI runner (headless), prompts and parsers per feature
+crates/platform    L1  keychain, app folders, notifications, image clipboard, open/reveal
+crates/engine      L2  Session (workspace + undo, selection, settings), command registry,
+                       queue runner thread, background tasks, planning (batch, grid, showcase)
+crates/automation  L3  MCP server (stdio, dual-era), control channel into the running app
+crates/ui-egui     L4  the egui shell: theme tokens, widgets, Nucleo icons, pages
+apps/superimage        desktop binary (window, control server, file pickers)
+apps/superimage-cli    CLI and `mcp` entry point
+xtask                  `cargo xtask ci | layers | icons`
 ```
 
-A crate depends only on strictly lower layers, and nothing below `ui-egui` uses egui, eframe, winit or rfd. Register a new crate in `xtask/src/main.rs` (`LAYERS`).
+## Rules
 
-## Conventions
-
-1. **Every change to the document is an engine command.** Add a `CommandSpec` with its `run` function in `crates/engine/src/commands.rs`, and one line in `crates/ui-egui/src/menus.rs` if it belongs in a menu. Panels call `app.run(id, params)`; they never touch the document. A command run with no parameters uses defaults and never opens a dialog: it acts on the session's selection.
-2. **Command ids are stable API.** Rename labels freely, never ids. UI-only commands (file pickers, appearance, language, quitting) start with `ui.` and live in `crates/ui-egui/src/menus.rs`.
-3. **One gesture, one undo step.** A drag or a typing run is `begin_gesture` … `commit_gesture`; Escape is `cancel_gesture`.
-4. **Colours and sizes come from `theme::Tokens`.** No colour literal and no bare size outside `theme.rs`. A dimension of one widget's own drawing is a named, doc-commented `const` in its file.
-5. **Text goes through `tr("English text")`.** The English text is the key. Feature changes add English only. The language is one setting per process: UI tests run in English and none switches it.
-6. **Every control has a role and a name** in the accessibility tree, works by keyboard, and shows focus. The UI tests keep kittest's accessibility check on.
-7. **Non-test code does not panic** and has no `unsafe`. Files and command parameters are untrusted: check sizes and ranges before trusting them; a parser never panics or hangs.
-8. **Do not present partial or placeholder behaviour as success.** Say what is missing, in the UI and in CLI results.
-9. **Tests earn their place.** Test logic with room for mistakes (state machines, formats, gestures) and bugs that were hard to find. Do not test wiring, defaults or library behaviour. Assert relations, not exact values, with inputs that differ from the defaults so the test can fail. A crash fix adds its input to the hostile-input sweep. One integration binary per crate: `tests/it/main.rs`.
-10. **Every asset is our own or under a listed licence**, recorded in `ATTRIBUTION.md` in the same change. No other product's code, icons, wording or trademarked feature names.
+- **Every change is a command.** Panels call `app.run(id, params)`; the CLI and MCP reach the
+  same commands. Write the command first (`crates/engine/src/commands/*`: stable id, label,
+  group, help, params text, `enabled` with a reason, `run`), then the panel. Ids never change.
+- **The UI thread never blocks**: network, disk-heavy and process work runs in the queue runner
+  or a background task and reports through `Session::pump`.
+- **Money is explicit**: anything that spends goes through `generate::guard` (balance, budgets,
+  confirmation threshold). Never retry a POST after a 5xx (it may have been charged).
+- **No secrets** in files, logs, fixtures or commits. The test key for live tests is read from a
+  file named by an environment variable and never printed.
+- **Studio look via tokens**: no colour or size literals outside `theme.rs`; house widgets from
+  `widgets.rs`; only the bundled Nucleo icons (`icons.rs`; at most 100 Nucleo files may be in
+  this public repository — there are 96 now: adding an icon means removing one).
+- **Self-explanatory UI**: every non-obvious control gets an "i" hint; advanced settings are
+  collapsed; empty states say what to do.
+- **Accessibility**: every control has a distinct accessible name (kittest fails otherwise),
+  works from the keyboard and shows focus.
+- **Never crash**: no `unwrap`/`expect`/`panic` outside tests, no `unsafe`. Commands run under a
+  panic guard.
+- Tests guard real regressions and must be able to fail; assert relations, not chosen values.
 
 ## Checks
 
 ```sh
-cargo xtask ci                                   # before calling work done
-cargo test -p <crate>                            # while working
-cargo clippy -p <crate> --all-targets -- -D warnings
+cargo xtask ci        # fmt --check, layers, clippy --all-targets -D warnings, tests
+SUPERIMAGE_SNAPSHOT_DIR=shots cargo test -p superimage-ui-egui --test snapshot -- --ignored   # look at every page
+SUPERIMAGE_LIVE_KEY_FILE=<file> cargo test -p superimage-api --test it -- --ignored         # free live API calls
 ```
 
-Report what ran and what did not; a check that did not run is not a pass. Fix what a lint reports instead of silencing it.
+Report what ran and what did not; a check that did not run is not a pass.

@@ -131,7 +131,9 @@ impl ToolKind {
             ToolKind::ImageToPrompt => "Describes an image as a text prompt you can reuse. Returns at once.",
             ToolKind::RemoveBackground => "Cuts out the subject and makes the background transparent (PNG).",
             ToolKind::FaceSwap => "Puts the face from one image onto the person in another. Works best with clear, front-facing faces.",
-            ToolKind::Upscale => "Enlarges an image up to 4× with AI detail. Face enhance improves portraits; use the Anime upscaler for illustrations.",
+            ToolKind::Upscale => {
+                "Enlarges an image up to 4× with AI detail. Face enhance improves portraits; use the Anime upscaler for illustrations."
+            }
             ToolKind::Instruct => "Changes an image the way you describe (\"make it sunset\", \"add a hat\") while keeping its composition.",
             ToolKind::FluxImg2Img => "Redraws an image with the Flux model. Low denoise keeps the original, high denoise reimagines it.",
         }
@@ -224,13 +226,7 @@ mod tests {
     fn face_swap_names_its_two_images_as_the_api_does_and_drops_foreign_settings() {
         let mut settings = Map::new();
         settings.insert("factor".into(), Value::from(2.0));
-        let request = ToolRequest {
-            tool: ToolKind::FaceSwap,
-            image: "TARGET".into(),
-            second_image: Some("FACE".into()),
-            settings,
-            folder_id: None,
-        };
+        let request = ToolRequest { tool: ToolKind::FaceSwap, image: "TARGET".into(), second_image: Some("FACE".into()), settings, folder_id: None };
         let body = request.body();
         assert_eq!(body["targetImage"], "TARGET");
         assert_eq!(body["faceImage"], "FACE");
@@ -239,7 +235,16 @@ mod tests {
 
     #[test]
     fn a_classic_request_leaves_out_what_was_not_set() {
-        let request = ClassicRequest { model: "M".into(), prompt: "p".into(), width: 512, height: 512, steps: 20, guidance: 7.0, count: 1, ..Default::default() };
+        let request = ClassicRequest {
+            model: "M".into(),
+            prompt: "p".into(),
+            width: 512,
+            height: 512,
+            steps: 20,
+            guidance: 7.0,
+            count: 1,
+            ..Default::default()
+        };
         let body = serde_json::to_value(&request).unwrap();
         for absent in ["seed", "img2img", "style", "dryRun", "negativePrompt"] {
             assert!(body.get(absent).is_none(), "{absent} should be absent");

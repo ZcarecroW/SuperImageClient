@@ -37,7 +37,17 @@ const MAX_PREVIEWS: usize = 4;
 
 /// Commands the generic `run_command` tool refuses: spending goes through the typed tools
 /// (which apply the limits), and agents must not touch files, accounts, settings or Claude.
-const BLOCKED_PREFIXES: &[&str] = &["profile.", "settings.", "claude.", "watch.", "library.import", "library.export", "library.contactSheet", "library.delete", "cloud.deleteFolder"];
+const BLOCKED_PREFIXES: &[&str] = &[
+    "profile.",
+    "settings.",
+    "claude.",
+    "watch.",
+    "library.import",
+    "library.export",
+    "library.contactSheet",
+    "library.delete",
+    "cloud.deleteFolder",
+];
 
 /// Limits for one agent run, from the command line.
 #[derive(Clone, Debug, Default)]
@@ -131,7 +141,9 @@ impl<B: Backend> McpServer<B> {
                 })
             }
             (None, Some(_)) if object.contains_key("result") || object.contains_key("error") => None,
-            (_, id) => Some(error_response(if id_ok { id.unwrap_or(Value::Null) } else { Value::Null }, RpcError::new(INVALID_REQUEST, "Invalid Request"))),
+            (_, id) => {
+                Some(error_response(if id_ok { id.unwrap_or(Value::Null) } else { Value::Null }, RpcError::new(INVALID_REQUEST, "Invalid Request")))
+            }
         }
     }
 
@@ -140,7 +152,10 @@ impl<B: Backend> McpServer<B> {
             return Err(RpcError::new(INVALID_PARAMS, "params must be an object"));
         }
         if method == "initialize" {
-            let requested = params.get("protocolVersion").and_then(Value::as_str).ok_or_else(|| RpcError::new(INVALID_PARAMS, "protocolVersion must be a string"))?;
+            let requested = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .ok_or_else(|| RpcError::new(INVALID_PARAMS, "protocolVersion must be a string"))?;
             let chosen = if LEGACY_VERSIONS.contains(&requested) { requested } else { LEGACY_VERSIONS[0] };
             self.legacy_version = Some(chosen.to_owned());
             return Ok(json!({
@@ -188,7 +203,10 @@ impl<B: Backend> McpServer<B> {
                 data: Some(json!({"supported": MODERN_VERSIONS.iter().chain(LEGACY_VERSIONS).collect::<Vec<_>>(), "requested": version})),
             }),
             None if self.legacy_version.is_some() || method == "ping" => Ok(false),
-            None => Err(RpcError::new(INVALID_PARAMS, format!("Missing _meta[\"{META_PROTOCOL_VERSION}\"]: send it on every request or call initialize first"))),
+            None => Err(RpcError::new(
+                INVALID_PARAMS,
+                format!("Missing _meta[\"{META_PROTOCOL_VERSION}\"]: send it on every request or call initialize first"),
+            )),
         }
     }
 
@@ -209,7 +227,8 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
     }
 
     fn tool_definitions(&self) -> Value {
-        let image_arg = json!({"description": "A library image id (number, or \"#12\"), or an https URL of an image.", "type": ["integer", "string"]});
+        let image_arg =
+            json!({"description": "A library image id (number, or \"#12\"), or an https URL of an image.", "type": ["integer", "string"]});
         let generation = json!({
             "model": {"type": "string", "description": "Model id, slug or title (see list_models)."},
             "prompt": {"type": "string", "description": "What to make, in English."},
@@ -228,7 +247,13 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
             object.insert("wait".into(), json!({"type": "boolean", "default": true, "description": "Wait for the images (up to 5 minutes)."}));
         }
         let mut tools = vec![
-            tool("get_account", "Account", "The account's plan, credit and gem balance, what was spent today, and the limits of this run.", json!({}), true),
+            tool(
+                "get_account",
+                "Account",
+                "The account's plan, credit and gem balance, what was spent today, and the limits of this run.",
+                json!({}),
+                true,
+            ),
             tool(
                 "list_models",
                 "List models",
@@ -237,10 +262,27 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
                        "capability": {"type": "string", "enum": ["img2img", "lora", "character", "controlnet"]}}),
                 true,
             ),
-            tool("get_model", "Model details", "One model: sizes with credit cost, step and guidance ranges, its LoRA styles and characters, or the input fields of premium/video models.", json!({"model": {"type": "string"}}), true),
+            tool(
+                "get_model",
+                "Model details",
+                "One model: sizes with credit cost, step and guidance ranges, its LoRA styles and characters, or the input fields of premium/video models.",
+                json!({"model": {"type": "string"}}),
+                true,
+            ),
             tool("estimate_cost", "Estimate cost", "The exact price of a generation without spending anything.", generation, true),
-            tool_spending("generate_image", "Generate images", "Generates images (or a video with a video model) and, by default, waits and returns the library ids, file paths and small previews.", generate),
-            tool("wait_for_jobs", "Wait for jobs", "Waits for queued jobs and returns their results.", json!({"job_ids": {"type": "array", "items": {"type": "integer"}}, "timeout_secs": {"type": "integer", "maximum": 900}}), true),
+            tool_spending(
+                "generate_image",
+                "Generate images",
+                "Generates images (or a video with a video model) and, by default, waits and returns the library ids, file paths and small previews.",
+                generate,
+            ),
+            tool(
+                "wait_for_jobs",
+                "Wait for jobs",
+                "Waits for queued jobs and returns their results.",
+                json!({"job_ids": {"type": "array", "items": {"type": "integer"}}, "timeout_secs": {"type": "integer", "maximum": 900}}),
+                true,
+            ),
             tool_spending(
                 "run_tool",
                 "Image tool",
@@ -258,17 +300,59 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
                 true,
             ),
             tool("queue_status", "Queue", "Jobs that are queued or running, with their state and cost.", json!({}), true),
-            tool("cancel_jobs", "Cancel jobs", "Cancels queued jobs. A job Supermachine already accepted still costs its credits.", json!({"job_ids": {"type": "array", "items": {"type": "integer"}}}), false),
-            tool("rate_images", "Rate images", "Sets a 0-5 star rating on library images.", json!({"ids": {"type": "array", "items": {"type": "integer"}}, "rating": {"type": "integer", "minimum": 0, "maximum": 5}}), false),
-            tool("tag_images", "Tag images", "Adds tags to library images.", json!({"ids": {"type": "array", "items": {"type": "integer"}}, "tags": {"type": "array", "items": {"type": "string"}}}), false),
-            tool("set_image_title", "Title an image", "Gives a library image a title.", json!({"id": {"type": "integer"}, "title": {"type": "string"}}), false),
+            tool(
+                "cancel_jobs",
+                "Cancel jobs",
+                "Cancels queued jobs. A job Supermachine already accepted still costs its credits.",
+                json!({"job_ids": {"type": "array", "items": {"type": "integer"}}}),
+                false,
+            ),
+            tool(
+                "rate_images",
+                "Rate images",
+                "Sets a 0-5 star rating on library images.",
+                json!({"ids": {"type": "array", "items": {"type": "integer"}}, "rating": {"type": "integer", "minimum": 0, "maximum": 5}}),
+                false,
+            ),
+            tool(
+                "tag_images",
+                "Tag images",
+                "Adds tags to library images.",
+                json!({"ids": {"type": "array", "items": {"type": "integer"}}, "tags": {"type": "array", "items": {"type": "string"}}}),
+                false,
+            ),
+            tool(
+                "set_image_title",
+                "Title an image",
+                "Gives a library image a title.",
+                json!({"id": {"type": "integer"}, "title": {"type": "string"}}),
+                false,
+            ),
             tool("list_presets", "Presets and snippets", "The user's saved presets, prompt snippets and wildcard lists.", json!({}), true),
-            tool("show_in_app", "Show in the app", "Shows a library image (or a page: create, library, models, queue) in the running app's window.", json!({"image_id": {"type": "integer"}, "page": {"type": "string"}}), false),
+            tool(
+                "show_in_app",
+                "Show in the app",
+                "Shows a library image (or a page: create, library, models, queue) in the running app's window.",
+                json!({"image_id": {"type": "integer"}, "page": {"type": "string"}}),
+                false,
+            ),
             tool("list_commands", "List app commands", "Every app command with its parameters (for run_command).", json!({}), true),
-            tool("run_command", "Run an app command", "Runs an app command by id. Commands that spend, touch files, accounts, settings or Claude are refused here; use the typed tools.", json!({"id": {"type": "string"}, "params": {"type": "object"}}), false),
+            tool(
+                "run_command",
+                "Run an app command",
+                "Runs an app command by id. Commands that spend, touch files, accounts, settings or Claude are refused here; use the typed tools.",
+                json!({"id": {"type": "string"}, "params": {"type": "object"}}),
+                false,
+            ),
         ];
         if self.limits.images {
-            tools.push(tool("view_image", "View image", "Returns a library image (scaled down) so you can look at it.", json!({"id": {"type": "integer"}, "max_side": {"type": "integer", "minimum": 128, "maximum": 1536}}), true));
+            tools.push(tool(
+                "view_image",
+                "View image",
+                "Returns a library image (scaled down) so you can look at it.",
+                json!({"id": {"type": "integer"}, "max_side": {"type": "integer", "minimum": 128, "maximum": 1536}}),
+                true,
+            ));
         }
         Value::Array(tools)
     }
@@ -303,7 +387,8 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
             "view_image" if self.limits.images => self.view_image(&args),
             _ => return Err(RpcError::new(INVALID_PARAMS, format!("Unknown tool: {name}"))),
         };
-        Ok(outcome.unwrap_or_else(|error| json!({"content": [{"type": "text", "text": format!("{} ({})", error.message, error.code)}], "isError": true})))
+        Ok(outcome
+            .unwrap_or_else(|error| json!({"content": [{"type": "text", "text": format!("{} ({})", error.message, error.code)}], "isError": true})))
     }
 
     fn get_account(&mut self) -> Result<Value, BackendError> {
@@ -368,19 +453,28 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
         if let Some(limit) = self.limits.max_credits
             && self.spent.credits + credits > limit + 1e-9
         {
-            return Err(BackendError::new("LIMIT", format!("This costs {price}; this run has {} of {limit} credits left.", limit - self.spent.credits)));
+            return Err(BackendError::new(
+                "LIMIT",
+                format!("This costs {price}; this run has {} of {limit} credits left.", limit - self.spent.credits),
+            ));
         }
         let gem_limit = self.limits.max_gems.or(if self.limits.max_credits.is_some() { Some(0.0) } else { None });
         if let Some(limit) = gem_limit
             && gems > 0.0
             && self.spent.gems + gems > limit + 1e-9
         {
-            return Err(BackendError::new("LIMIT", format!("This costs {gems} gems; this run may spend {limit} gems. Use a classic (credit) model.")));
+            return Err(BackendError::new(
+                "LIMIT",
+                format!("This costs {gems} gems; this run may spend {limit} gems. Use a classic (credit) model."),
+            ));
         }
         if let Some(limit) = self.limits.max_images
             && self.spent.images + images > limit
         {
-            return Err(BackendError::new("LIMIT", format!("This makes {images} image(s); this run may make {} more.", limit.saturating_sub(self.spent.images))));
+            return Err(BackendError::new(
+                "LIMIT",
+                format!("This makes {images} image(s); this run may make {} more.", limit.saturating_sub(self.spent.images)),
+            ));
         }
         if let Some(max) = max_cost
             && credits.max(gems) > max + 1e-9
@@ -395,7 +489,9 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
             if (ask_credits > 0.0 && credits > ask_credits) || (ask_gems > 0.0 && gems > ask_gems) {
                 return Err(BackendError::new(
                     "NEEDS_CONFIRMATION",
-                    format!("This costs {price}, above the user's confirmation threshold. Tell the user the price and, if they agree, call again with max_cost set."),
+                    format!(
+                        "This costs {price}, above the user's confirmation threshold. Tell the user the price and, if they agree, call again with max_cost set."
+                    ),
                 ));
             }
         }
@@ -413,7 +509,8 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
         self.spent.credits += credits;
         self.spent.gems += gems;
         self.spent.images += images;
-        let ids: Vec<u64> = queued.get("jobs").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+        let ids: Vec<u64> =
+            queued.get("jobs").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
         if args.get("wait").and_then(Value::as_bool) == Some(false) {
             return Ok(text_result(json!({"queued": ids, "cost": quote.get("estimate"), "next": "Call wait_for_jobs with these job ids."})));
         }
@@ -421,7 +518,8 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
     }
 
     fn wait_for_jobs(&mut self, args: &Map<String, Value>, progress: Option<&Value>, output: &mut dyn Write) -> Result<Value, BackendError> {
-        let ids: Vec<u64> = args.get("job_ids").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+        let ids: Vec<u64> =
+            args.get("job_ids").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
         if ids.is_empty() {
             return Err(BackendError::new("BAD_PARAM", "Give job_ids."));
         }
@@ -444,9 +542,12 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
         let mut image_ids = Vec::new();
         for job in jobs.as_array().into_iter().flatten() {
             let state = job.pointer("/state/state").and_then(Value::as_str).unwrap_or("unknown");
-            let images: Vec<i64> = job.pointer("/state/images").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
+            let images: Vec<i64> =
+                job.pointer("/state/images").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
             image_ids.extend(images.iter().copied());
-            summary.push(json!({"job": job.get("id"), "label": job.get("label"), "state": state, "images": images, "error": job.pointer("/state/error")}));
+            summary.push(
+                json!({"job": job.get("id"), "label": job.get("label"), "state": state, "images": images, "error": job.pointer("/state/error")}),
+            );
         }
         let mut paths = Vec::new();
         for (index, id) in image_ids.iter().enumerate() {
@@ -493,7 +594,8 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
         )?;
         self.spent.credits += 2.0;
         self.spent.images += 1;
-        let ids: Vec<u64> = queued.get("jobs").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
+        let ids: Vec<u64> =
+            queued.get("jobs").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
         if args.get("wait").and_then(Value::as_bool) == Some(false) {
             return Ok(text_result(json!({"queued": ids})));
         }
@@ -546,7 +648,8 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
 
     fn run_command(&mut self, args: &Map<String, Value>) -> Result<Value, BackendError> {
         let id = args.get("id").and_then(Value::as_str).ok_or_else(|| BackendError::new("BAD_PARAM", "Give the command id."))?;
-        let spec = superimage_engine::find(id).ok_or_else(|| BackendError::new("UNKNOWN_COMMAND", format!("Unknown command {id}; see list_commands.")))?;
+        let spec =
+            superimage_engine::find(id).ok_or_else(|| BackendError::new("UNKNOWN_COMMAND", format!("Unknown command {id}; see list_commands.")))?;
         if spec.spends || BLOCKED_PREFIXES.iter().any(|prefix| id.starts_with(prefix)) {
             return Err(BackendError::new("NOT_ALLOWED", format!("{id} is not available through run_command; use the typed tools.")));
         }
@@ -679,7 +782,8 @@ mod tests {
         }
     }
 
-    const META: &str = r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"progressToken":"p"}"#;
+    const META: &str =
+        r#""_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"progressToken":"p"}"#;
 
     fn call(server: &mut McpServer<Fake>, name: &str, arguments: Value) -> (Value, Vec<Value>) {
         let line = format!(r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"{name}","arguments":{arguments},{META}}}}}"#);
@@ -693,10 +797,13 @@ mod tests {
     fn both_protocol_eras_are_answered() {
         let mut server = McpServer::new(Fake::default(), Limits { images: true, ..Limits::default() });
         let mut out = Vec::new();
-        let discover = server.handle_line(format!(r#"{{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{{{META}}}}}"#).as_bytes(), &mut out).unwrap();
+        let discover = server
+            .handle_line(format!(r#"{{"jsonrpc":"2.0","id":"d","method":"server/discover","params":{{{META}}}}}"#).as_bytes(), &mut out)
+            .unwrap();
         assert_eq!(discover["result"]["resultType"], "complete");
         let mut legacy = McpServer::new(Fake::default(), Limits::default());
-        let init = legacy.handle_line(br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#, &mut out).unwrap();
+        let init =
+            legacy.handle_line(br#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}"#, &mut out).unwrap();
         assert_eq!(init["result"]["protocolVersion"], "2025-11-25");
         let list = legacy.handle_line(br#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, &mut out).unwrap();
         let names: Vec<&str> = list["result"]["tools"].as_array().unwrap().iter().filter_map(|tool| tool["name"].as_str()).collect();

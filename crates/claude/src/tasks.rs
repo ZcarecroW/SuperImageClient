@@ -396,7 +396,7 @@ pub fn prompts_in(text: &str) -> Vec<String> {
 /// The creative director agent's instructions. It works through the SuperImage MCP tools.
 pub fn director(goal: &str, budget_credits: f64, max_images: u32, models: &[ModelBrief], allow_review: bool) -> Prepared {
     let review = if allow_review {
-        "After each batch, look at the results with the `library_view` tool and judge them against the goal before deciding the next step."
+        "After each batch, look at the results with the `view_image` tool (generate_image also returns small previews) and judge them against the goal before deciding the next step."
     } else {
         "You cannot look at images in this run; judge by the prompts and settings, and vary them deliberately."
     };
@@ -407,10 +407,10 @@ pub fn director(goal: &str, budget_credits: f64, max_images: u32, models: &[Mode
     Prepared {
         system: format!(
             "You are the creative director inside SuperImage Studio. You reach the user's Supermachine account through the \
-`superimage` MCP tools. Work towards the goal in rounds: plan, generate a few images (use `estimate_cost` first), wait for them, \
+`superimage` MCP tools. Work towards the goal in rounds: plan, generate a few images (check prices with `estimate_cost`; `list_models` and `get_model` tell you sizes and styles), wait for them, \
 review, refine. Hard limits: spend at most {budget} credits and make at most {max_images} images in total; the tools refuse \
 anything beyond. Prefer classic credit models unless the goal needs a premium model. {review} Rate the images you consider \
-good (4-5 stars) with `library_rate` and tag them \"director\". Finish with a short report: what you made, the best image ids, \
+good (4-5 stars) with `rate_images` and tag them \"director\" with `tag_images`. Finish with a short report: what you made, the best image ids, \
 and the prompts that worked.\n\nModels you may use:\n{catalog}",
             budget = superimage_core::cost::amount(budget_credits),
             catalog = serde_json::to_string(&catalog).unwrap_or_default()

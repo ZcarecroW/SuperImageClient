@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- AppStream metadata, shipped unchanged in the .deb, the AppImage and the tarball.
+     Validate it with appstreamcli (package.sh does). The id, the desktop file name and the
+     Wayland app id are one and the same string. No release list: the version lives only in
+     Cargo.toml. (XML comments may not contain two hyphens in a row, so no CLI flags here.) -->
+<component type="desktop-application">
+  <id>io.github.zcarecrow.superimage</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>GPL-3.0-or-later</project_license>
+  <name>SuperImage Studio</name>
+  <summary>Create, queue and organise generated images</summary>
+  <developer id="io.github.zcarecrow">
+    <name>SuperImage Studio contributors</name>
+  </developer>
+  <description>
+    <p>
+      SuperImage Studio is a native desktop app for writing image requests, running them as a
+      queue and keeping the results in a local library. Everything the window can do is also
+      available from the superimage-cli command line tool.
+    </p>
+  </description>
+  <launchable type="desktop-id">io.github.zcarecrow.superimage.desktop</launchable>
+  <provides>
+    <binary>superimage</binary>
+    <binary>superimage-cli</binary>
+  </provides>
+  <url type="homepage">https://github.com/ZcarecroW/SuperImageClient</url>
+  <url type="bugtracker">https://github.com/ZcarecroW/SuperImageClient/issues</url>
+  <categories>
+    <category>Graphics</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+</component>

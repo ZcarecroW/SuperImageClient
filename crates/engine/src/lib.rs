@@ -23,9 +23,9 @@ mod tasks;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -35,15 +35,15 @@ use superimage_library::Library;
 
 pub use catalog::Catalog;
 pub use commands::{CommandSpec, catalog as command_catalog, find, list};
+use events::Event;
 pub use events::{Notice, NoticeKind};
+use history::History;
 pub use planning::Plan;
+use runner::{Runner, RunnerConfig, Shared};
 pub use services::{RealOptions, Services, library_database, real as real_services};
 pub use state::{ClaudeState, CloudState, DirectorState, Selection};
-pub use tasks::{TaskId, TaskKind, TaskRecord};
-use events::Event;
-use history::History;
-use runner::{Runner, RunnerConfig, Shared};
 use tasks::TaskOutput;
+pub use tasks::{TaskId, TaskKind, TaskRecord};
 
 /// Save the workspace this long after the last change.
 const WORKSPACE_SAVE_DELAY: Duration = Duration::from_millis(1500);
@@ -487,7 +487,12 @@ impl Session {
 
     // --- Background tasks --------------------------------------------------------------------
 
-    pub(crate) fn start_task(&mut self, kind: TaskKind, label: &str, work: impl FnOnce(Arc<AtomicBool>) -> Result<TaskOutput, String> + Send + 'static) -> TaskId {
+    pub(crate) fn start_task(
+        &mut self,
+        kind: TaskKind,
+        label: &str,
+        work: impl FnOnce(Arc<AtomicBool>) -> Result<TaskOutput, String> + Send + 'static,
+    ) -> TaskId {
         let id = TaskId(self.next_task);
         self.next_task += 1;
         let cancel = Arc::new(AtomicBool::new(false));
@@ -757,5 +762,8 @@ fn load_workspace(dir: &std::path::Path) -> Workspace {
 /// Unix ms of local midnight today.
 pub fn start_of_today() -> i64 {
     let now = chrono::Local::now();
-    now.date_naive().and_hms_opt(0, 0, 0).and_then(|midnight| midnight.and_local_timezone(chrono::Local).earliest()).map_or(0, |midnight| midnight.timestamp_millis())
+    now.date_naive()
+        .and_hms_opt(0, 0, 0)
+        .and_then(|midnight| midnight.and_local_timezone(chrono::Local).earliest())
+        .map_or(0, |midnight| midnight.timestamp_millis())
 }

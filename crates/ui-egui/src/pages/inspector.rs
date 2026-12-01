@@ -67,7 +67,13 @@ fn body(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
             app.run(c::LIBRARY_RATE, json!({"ids": [image.id.0], "rating": rating}));
         }
         ui.add_space(t.space.item);
-        let heart = widgets::icon_button(ui, Icon::Heart, if image.favorite { "Unmark favourite (F)" } else { "Mark favourite (F)" }, t.size.control_sm + 4.0, image.favorite);
+        let heart = widgets::icon_button(
+            ui,
+            Icon::Heart,
+            if image.favorite { "Unmark favourite (F)" } else { "Mark favourite (F)" },
+            t.size.control_sm + 4.0,
+            image.favorite,
+        );
         if heart.clicked() {
             app.run(c::LIBRARY_FAVORITE, json!({"ids": [image.id.0], "favorite": !image.favorite}));
         }
@@ -99,11 +105,19 @@ fn preview(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
         let target = super::fit(rect, w, h);
         ui.painter().image(texture.id(), target, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
     } else {
-        widgets::progress(&mut ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(rect.center(), vec2(80.0, 4.0)))), None, 80.0);
+        widgets::progress(
+            &mut ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(rect.center(), vec2(80.0, 4.0)))),
+            None,
+            80.0,
+        );
     }
     let name = image.display_name();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &name));
-    let response = response.on_hover_text(if image.is_video() { "Double-click to play in your video player" } else { "Double-click to open in your image viewer" });
+    let response = response.on_hover_text(if image.is_video() {
+        "Double-click to play in your video player"
+    } else {
+        "Double-click to open in your image viewer"
+    });
     if response.double_clicked() {
         open_file(app, image);
     }
@@ -124,18 +138,34 @@ fn actions(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
     ui.add_space(t.space.item);
     ui.horizontal_wrapped(|ui| {
         let has_settings = image.params.get("draft").is_some();
-        if ui.add_enabled_ui(has_settings, |ui| widgets::icon_text_button(ui, Icon::Refresh, "Remix", Variant::Secondary)).inner.on_hover_text("Load the settings that made this picture into the form").clicked() {
+        if ui
+            .add_enabled_ui(has_settings, |ui| widgets::icon_text_button(ui, Icon::Refresh, "Remix", Variant::Secondary))
+            .inner
+            .on_hover_text("Load the settings that made this picture into the form")
+            .clicked()
+        {
             app.run(c::DRAFT_FROM_IMAGE, json!({"id": id}));
             app.go(crate::app::Page::Create);
         }
-        if ui.add_enabled_ui(has_settings, |ui| widgets::icon_text_button(ui, Icon::Dice, "Variations", Variant::Secondary)).inner.on_hover_text("Make it again with 4 new seeds").clicked() {
+        if ui
+            .add_enabled_ui(has_settings, |ui| widgets::icon_text_button(ui, Icon::Dice, "Variations", Variant::Secondary))
+            .inner
+            .on_hover_text("Make it again with 4 new seeds")
+            .clicked()
+        {
             app.run(c::GENERATE_VARIATIONS, json!({"id": id, "count": 4}));
         }
         if image.kind != MediaKind::Video {
-            if widgets::icon_text_button(ui, Icon::Expand, "Upscale ×2", Variant::Secondary).on_hover_text("2 credits. More options on the Tools page.").clicked() {
+            if widgets::icon_text_button(ui, Icon::Expand, "Upscale ×2", Variant::Secondary)
+                .on_hover_text("2 credits. More options on the Tools page.")
+                .clicked()
+            {
                 app.run(c::TOOL_RUN, json!({"tool": "upscale", "image": id, "settings": {"factor": 2.0, "faceEnhance": true}}));
             }
-            if widgets::icon_text_button(ui, Icon::Scissors, "Cut out", Variant::Secondary).on_hover_text("Remove the background (2 credits)").clicked() {
+            if widgets::icon_text_button(ui, Icon::Scissors, "Cut out", Variant::Secondary)
+                .on_hover_text("Remove the background (2 credits)")
+                .clicked()
+            {
                 app.run(c::TOOL_RUN, json!({"tool": "removeBackground", "image": id}));
             }
         }
@@ -157,7 +187,11 @@ fn actions(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
                 let field = widgets::text_field(ui, &mut drafts.instruction, "Edit: \"make it sunset\", \"add a hat\"…", ui.available_width() - 44.0);
                 let go = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
                 let enabled = !drafts.instruction.trim().is_empty();
-                let send = ui.add_enabled_ui(enabled, |ui| widgets::icon_button(ui, Icon::Pen, "Edit with this instruction (2 credits)", t.size.control_md, false)).inner;
+                let send = ui
+                    .add_enabled_ui(enabled, |ui| {
+                        widgets::icon_button(ui, Icon::Pen, "Edit with this instruction (2 credits)", t.size.control_md, false)
+                    })
+                    .inner;
                 if (send.clicked() || go) && enabled {
                     app.run(c::TOOL_RUN, json!({"tool": "instruct", "image": id, "settings": {"instruction": drafts.instruction.trim()}}));
                     drafts.instruction.clear();
@@ -201,7 +235,8 @@ fn prompt_section(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) 
 
 fn details(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
     widgets::section(ui, "Details", None);
-    let mut rows: Vec<(&str, String)> = vec![("Model", image.model_title.clone()), ("Size", format!("{} × {}", image.width, image.height)), ("Kind", image.kind.label().to_owned())];
+    let mut rows: Vec<(&str, String)> =
+        vec![("Model", image.model_title.clone()), ("Size", format!("{} × {}", image.width, image.height)), ("Kind", image.kind.label().to_owned())];
     if let Some(seed) = image.seed {
         rows.push(("Seed", seed.to_string()));
     }
@@ -296,7 +331,13 @@ fn claude_section(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) 
     DRAFTS.with(|drafts| {
         let mut drafts = drafts.borrow_mut();
         widgets::text_field(ui, &mut drafts.intent, "What did you want? (optional)", f32::INFINITY);
-        if ui.add_enabled_ui(!busy, |ui| widgets::icon_text_button(ui, Icon::Claude, if busy { "Claude is looking…" } else { "Review with Claude" }, Variant::Secondary)).inner.clicked() {
+        if ui
+            .add_enabled_ui(!busy, |ui| {
+                widgets::icon_text_button(ui, Icon::Claude, if busy { "Claude is looking…" } else { "Review with Claude" }, Variant::Secondary)
+            })
+            .inner
+            .clicked()
+        {
             app.run(c::CLAUDE_CRITIQUE, json!({"id": image.id.0, "intent": drafts.intent}));
         }
     });

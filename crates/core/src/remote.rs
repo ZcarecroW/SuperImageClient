@@ -487,7 +487,10 @@ mod tests {
 
     #[test]
     fn gem_models_from_either_endpoint_expose_their_schema() {
-        let listing: Model = serde_json::from_str(r#"{"type":"image","usesGems":true,"gemPrice":60,"inputSchema":{"inputs":[{"name":"positivePrompt","type":"textarea"}]}}"#).unwrap();
+        let listing: Model = serde_json::from_str(
+            r#"{"type":"image","usesGems":true,"gemPrice":60,"inputSchema":{"inputs":[{"name":"positivePrompt","type":"textarea"}]}}"#,
+        )
+        .unwrap();
         let gems: Model = serde_json::from_str(r#"{"gemPrice":30,"inputs":[{"name":"positivePrompt","type":"textarea"},{"name":"x","type":"color_palette"},{"name":"y","type":"brand_new_kind"}]}"#).unwrap();
         assert_eq!(listing.kind(), ModelKind::GemImage);
         assert_eq!(gems.kind(), ModelKind::GemImage);

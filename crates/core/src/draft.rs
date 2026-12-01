@@ -346,7 +346,12 @@ mod tests {
     fn the_effective_prompt_adds_the_character_and_only_missing_trigger_words() {
         let draft = Draft {
             character: Some(CharacterChoice { name: "Anna".into(), embed_code: "anna_v1".into() }),
-            style: Some(StyleChoice { slug: "s".into(), trigger_words: vec!["lineart".into(), "simple background".into()], add_trigger_words: true, ..Default::default() }),
+            style: Some(StyleChoice {
+                slug: "s".into(),
+                trigger_words: vec!["lineart".into(), "simple background".into()],
+                add_trigger_words: true,
+                ..Default::default()
+            }),
             ..Default::default()
         };
         assert_eq!(draft.effective_prompt("a fox, Lineart"), "anna_v1, a fox, Lineart, simple background");
@@ -354,7 +359,14 @@ mod tests {
 
     #[test]
     fn adapting_to_a_model_lands_on_a_size_and_ranges_it_supports() {
-        let mut draft = Draft { width: 1344, height: 768, steps: Some(5), guidance: Some(30.0), controlnet: Some(ControlInput { image: ImageRef::File("x.png".into()), kind: "canny".into() }), ..Default::default() };
+        let mut draft = Draft {
+            width: 1344,
+            height: 768,
+            steps: Some(5),
+            guidance: Some(30.0),
+            controlnet: Some(ControlInput { image: ImageRef::File("x.png".into()), kind: "canny".into() }),
+            ..Default::default()
+        };
         let model = sd15();
         draft.adapt_to(&model);
         assert!(model.resolution(draft.width, draft.height).is_some());

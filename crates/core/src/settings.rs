@@ -71,8 +71,12 @@ impl ClaudeTask {
             ClaudeTask::Ideas => "Turns a few words (in any language) into ready-to-use English prompts for the chosen model.",
             ClaudeTask::Enhance => "Rewrites the current prompt: more detail, shorter, another style, or for another model.",
             ClaudeTask::Translate => "Translates a prompt into English, which the image models understand best.",
-            ClaudeTask::Critique => "Shows Claude a result and your intent; Claude says what is off and proposes a better prompt. Sends the image, which costs more tokens.",
-            ClaudeTask::Tagging => "Lets Claude look at library images and give them a title and tags for search. Sends images, which costs tokens per image.",
+            ClaudeTask::Critique => {
+                "Shows Claude a result and your intent; Claude says what is off and proposes a better prompt. Sends the image, which costs more tokens."
+            }
+            ClaudeTask::Tagging => {
+                "Lets Claude look at library images and give them a title and tags for search. Sends images, which costs tokens per image."
+            }
             ClaudeTask::Advisor => "Recommends models for what you want to make, from the catalog and your own ratings.",
             ClaudeTask::Storyboard => "Plans a series of consistent images (a story, a comic, a product set) as a list of prompts.",
             ClaudeTask::Chat => "A chat beside your work that knows the current prompt and, if you allow it, the selected image.",
@@ -170,7 +174,14 @@ pub struct BudgetSettings {
 
 impl Default for BudgetSettings {
     fn default() -> Self {
-        Self { confirm_above_credits: 20.0, confirm_above_gems: 1.0, daily_credits: None, daily_gems: None, session_credits: None, session_gems: None }
+        Self {
+            confirm_above_credits: 20.0,
+            confirm_above_gems: 1.0,
+            daily_credits: None,
+            daily_gems: None,
+            session_credits: None,
+            session_gems: None,
+        }
     }
 }
 

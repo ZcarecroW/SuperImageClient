@@ -48,7 +48,9 @@ fn colors(tokens: &Tokens, variant: Variant, hovered: bool, pressed: bool, enabl
         return (fill, Color32::TRANSPARENT, tokens.text.disabled);
     }
     match variant {
-        Variant::Primary => (if hovered { tokens.accent.inverted_hover } else { tokens.accent.inverted }, Color32::TRANSPARENT, tokens.text.on_inverted),
+        Variant::Primary => {
+            (if hovered { tokens.accent.inverted_hover } else { tokens.accent.inverted }, Color32::TRANSPARENT, tokens.text.on_inverted)
+        }
         Variant::Accent => {
             let fill = if pressed {
                 tokens.accent.strong_pressed
@@ -297,12 +299,23 @@ pub fn list_row(ui: &mut Ui, icon: Option<Icon>, label: &str, detail: &str, sele
         icons::paint(ui, icon_rect, icon, 16.0, if selected { tokens.text.normal } else { tokens.text.muted });
         x += 16.0 + ICON_GAP;
     }
-    let detail_galley = (!detail.is_empty()).then(|| ui.painter().layout_no_wrap(detail.to_owned(), FontId::new(tokens.font.caption, FontFamily::Proportional), tokens.text.faint));
+    let detail_galley = (!detail.is_empty())
+        .then(|| ui.painter().layout_no_wrap(detail.to_owned(), FontId::new(tokens.font.caption, FontFamily::Proportional), tokens.text.faint));
     let detail_width = detail_galley.as_ref().map_or(0.0, |galley| galley.size().x + tokens.space.item);
-    let name = elided(ui, label, FontId::new(tokens.font.body, FontFamily::Proportional), tokens.text.normal, rect.right() - x - detail_width - tokens.space.item);
+    let name = elided(
+        ui,
+        label,
+        FontId::new(tokens.font.body, FontFamily::Proportional),
+        tokens.text.normal,
+        rect.right() - x - detail_width - tokens.space.item,
+    );
     ui.painter().galley(pos2(x, rect.center().y - name.size().y / 2.0), name, tokens.text.normal);
     if let Some(galley) = detail_galley {
-        ui.painter().galley(pos2(rect.right() - tokens.space.item - galley.size().x, rect.center().y - galley.size().y / 2.0), galley, tokens.text.faint);
+        ui.painter().galley(
+            pos2(rect.right() - tokens.space.item - galley.size().x, rect.center().y - galley.size().y / 2.0),
+            galley,
+            tokens.text.faint,
+        );
     }
     focus_ring(ui, &response, rect.shrink(FOCUS), CornerRadius::same(tokens.radius.control), &tokens);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, label));
@@ -445,7 +458,13 @@ pub fn rating(ui: &mut Ui, value: u8, label: &str) -> Option<u8> {
         for star in 1..=5u8 {
             let (rect, response) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
             let lit = star <= value;
-            let color = if lit { tokens.status.badge } else if response.hovered() { tokens.text.muted } else { tokens.text.disabled };
+            let color = if lit {
+                tokens.status.badge
+            } else if response.hovered() {
+                tokens.text.muted
+            } else {
+                tokens.text.disabled
+            };
             if lit {
                 // A filled star: the outline icon over a filled shape of the same colour.
                 ui.painter().circle_filled(rect.center(), 3.0, color);
@@ -505,7 +524,11 @@ pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, body: &str, action: Opt
 
 /// A framed card on the raised surface (dialogs' inner blocks, model cards).
 pub fn card_frame(tokens: &Tokens) -> egui::Frame {
-    egui::Frame::new().fill(tokens.surface.raised).stroke(Stroke::new(1.0, tokens.line.divider)).corner_radius(CornerRadius::same(tokens.radius.surface)).inner_margin(egui::Margin::same(12))
+    egui::Frame::new()
+        .fill(tokens.surface.raised)
+        .stroke(Stroke::new(1.0, tokens.line.divider))
+        .corner_radius(CornerRadius::same(tokens.radius.surface))
+        .inner_margin(egui::Margin::same(12))
 }
 
 /// Muted small text.

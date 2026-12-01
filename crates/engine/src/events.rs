@@ -12,12 +12,27 @@ use crate::tasks::{TaskId, TaskOutput};
 pub(crate) enum Event {
     /// A job's state changed (wakes the window).
     JobChanged,
-    JobFinished { ok: bool, label: String, images: usize, error: Option<String> },
-    Spent { cost: Cost, credits_left: Option<f64>, gems_left: Option<f64> },
+    JobFinished {
+        ok: bool,
+        label: String,
+        images: usize,
+        error: Option<String>,
+    },
+    Spent {
+        cost: Cost,
+        credits_left: Option<f64>,
+        gems_left: Option<f64>,
+    },
     LibraryChanged,
-    Task { id: TaskId, result: Result<TaskOutput, String> },
+    Task {
+        id: TaskId,
+        result: Result<TaskOutput, String>,
+    },
     Stream(StreamEvent),
-    WatchFound { folder: String, path: PathBuf },
+    WatchFound {
+        folder: String,
+        path: PathBuf,
+    },
 }
 
 /// How loud a notice is.

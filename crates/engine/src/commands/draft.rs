@@ -3,8 +3,8 @@
 use serde_json::{Map, Value, json};
 use superimage_core::draft::{ControlInput, ImageInput, StyleChoice};
 use superimage_core::settings::merge;
-use superimage_core::workspace::{Preset, PresetScope, Snippet};
 use superimage_core::wildcards::WildcardList;
+use superimage_core::workspace::{Preset, PresetScope, Snippet};
 use superimage_core::{ComposeMode, Draft, ImageRef, ModelKind};
 
 use super::{CommandSpec, Params, always};
@@ -41,7 +41,11 @@ const fn spec(id: &'static str, label: &'static str, group: &'static str, help: 
 }
 
 pub(crate) const SPECS: &[CommandSpec] = &[
-    CommandSpec { shortcut: Some("Ctrl+Z"), enabled: can_undo, ..spec(UNDO, "Undo", "Edit", "Takes back the last change to the form, presets or snippets.", "{}", undo) },
+    CommandSpec {
+        shortcut: Some("Ctrl+Z"),
+        enabled: can_undo,
+        ..spec(UNDO, "Undo", "Edit", "Takes back the last change to the form, presets or snippets.", "{}", undo)
+    },
     CommandSpec { shortcut: Some("Ctrl+Shift+Z"), enabled: can_redo, ..spec(REDO, "Redo", "Edit", "Puts back what Undo took back.", "{}", redo) },
     spec(
         DRAFT_SET,
@@ -51,7 +55,14 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         "{prompt?, negativePrompt?, width?, height?, count?, seed?, steps?, guidance?, sampler?, options?, folderId?, batch?, grid?, gemValues?, style?, character?}",
         set_draft,
     ),
-    spec(DRAFT_SET_MODEL, "Choose model", "Create", "Switches the form to a model (id, slug or title) and adapts size and settings to it.", "{model}", set_model),
+    spec(
+        DRAFT_SET_MODEL,
+        "Choose model",
+        "Create",
+        "Switches the form to a model (id, slug or title) and adapts size and settings to it.",
+        "{model}",
+        set_model,
+    ),
     spec(
         DRAFT_SET_IMAGE,
         "Set input image",
@@ -61,7 +72,14 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         set_image,
     ),
     spec(DRAFT_NEW_SEED, "New random seed", "Create", "Fixes the seed to a new random number (so the result can be remade).", "{}", new_seed),
-    spec(DRAFT_SWAP_SIZE, "Swap width and height", "Create", "Turns portrait into landscape and back, if the model offers that size.", "{}", swap_size),
+    spec(
+        DRAFT_SWAP_SIZE,
+        "Swap width and height",
+        "Create",
+        "Turns portrait into landscape and back, if the model offers that size.",
+        "{}",
+        swap_size,
+    ),
     spec(DRAFT_RESET, "Reset the form", "Create", "Clears prompt and settings; keeps the model.", "{}", reset),
     spec(
         DRAFT_FROM_IMAGE,
@@ -71,10 +89,38 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         "{id?, scope?}",
         from_image,
     ),
-    spec(DRAFT_USE_PROMPT, "Use prompt", "Create", "Puts a prompt (and optionally a negative prompt) into the form.", "{prompt, negativePrompt?}", use_prompt),
-    spec(DRAFT_INSERT_SNIPPET, "Insert snippet", "Create", "Adds a snippet to the prompt (or the negative prompt for negative snippets).", "{id}", insert_snippet),
-    spec(DRAFT_SET_MODE, "Set compose mode", "Create", "Single image, batch (wildcards and repeats) or comparison grid.", "{mode: single|batch|grid}", set_mode),
-    spec(PRESET_SAVE, "Save preset…", "Presets", "Saves the form as a new preset.", "{name, scope?: everything|settings|prompt, description?}", save_preset),
+    spec(
+        DRAFT_USE_PROMPT,
+        "Use prompt",
+        "Create",
+        "Puts a prompt (and optionally a negative prompt) into the form.",
+        "{prompt, negativePrompt?}",
+        use_prompt,
+    ),
+    spec(
+        DRAFT_INSERT_SNIPPET,
+        "Insert snippet",
+        "Create",
+        "Adds a snippet to the prompt (or the negative prompt for negative snippets).",
+        "{id}",
+        insert_snippet,
+    ),
+    spec(
+        DRAFT_SET_MODE,
+        "Set compose mode",
+        "Create",
+        "Single image, batch (wildcards and repeats) or comparison grid.",
+        "{mode: single|batch|grid}",
+        set_mode,
+    ),
+    spec(
+        PRESET_SAVE,
+        "Save preset…",
+        "Presets",
+        "Saves the form as a new preset.",
+        "{name, scope?: everything|settings|prompt, description?}",
+        save_preset,
+    ),
     spec(PRESET_APPLY, "Apply preset", "Presets", "Loads a preset into the form.", "{id}", apply_preset),
     spec(PRESET_UPDATE, "Update preset", "Presets", "Overwrites a preset with the current form.", "{id}", update_preset),
     spec(PRESET_RENAME, "Rename preset", "Presets", "Renames a preset.", "{id, name, description?}", rename_preset),
@@ -84,7 +130,14 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     spec(SNIPPET_UPDATE, "Edit snippet", "Snippets", "Changes a snippet.", "{id, category?, name?, text?, negative?}", update_snippet),
     spec(SNIPPET_DELETE, "Delete snippet", "Snippets", "Deletes a snippet.", "{id}", delete_snippet),
     CommandSpec { query: true, ..spec(SNIPPET_LIST, "List snippets", "Snippets", "Every snippet.", "{}", list_snippets) },
-    spec(WILDCARD_SET, "Save wildcard list", "Snippets", "Creates or replaces a wildcard list, used in prompts as __name__.", "{name, values}", set_wildcard),
+    spec(
+        WILDCARD_SET,
+        "Save wildcard list",
+        "Snippets",
+        "Creates or replaces a wildcard list, used in prompts as __name__.",
+        "{name, values}",
+        set_wildcard,
+    ),
     spec(WILDCARD_DELETE, "Delete wildcard list", "Snippets", "Deletes a wildcard list.", "{name}", delete_wildcard),
     CommandSpec { query: true, ..spec(WILDCARD_LIST, "List wildcard lists", "Snippets", "Every wildcard list.", "{}", list_wildcards) },
 ];
@@ -242,7 +295,11 @@ fn from_image(session: &mut Session, params: &Value) -> Result<Value, CommandErr
         Some("prompt") => PresetScope::Prompt,
         Some(_) => return Err(CommandError::BadParam { command: DRAFT_FROM_IMAGE, name: "scope", expected: "everything, settings or prompt" }),
     };
-    let image = session.library().get(id).map_err(|error| CommandError::Failed(error.to_string()))?.ok_or_else(|| CommandError::NotFound(format!("There is no library image #{id}.")))?;
+    let image = session
+        .library()
+        .get(id)
+        .map_err(|error| CommandError::Failed(error.to_string()))?
+        .ok_or_else(|| CommandError::NotFound(format!("There is no library image #{id}.")))?;
     // The form that made it travels in the params; older or imported images fall back to fields.
     let mut stored: Draft = image.params.get("draft").and_then(|draft| serde_json::from_value(draft.clone()).ok()).unwrap_or_else(|| Draft {
         model_id: image.model_id.clone(),
@@ -289,7 +346,11 @@ pub(crate) fn append_phrase(prompt: &str, text: &str) -> String {
 }
 
 fn insert_snippet(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
-    let id = Params::new(DRAFT_INSERT_SNIPPET, params).opt_u64("id")?.ok_or(CommandError::BadParam { command: DRAFT_INSERT_SNIPPET, name: "id", expected: "a snippet id" })?;
+    let id = Params::new(DRAFT_INSERT_SNIPPET, params).opt_u64("id")?.ok_or(CommandError::BadParam {
+        command: DRAFT_INSERT_SNIPPET,
+        name: "id",
+        expected: "a snippet id",
+    })?;
     let snippet = session.workspace().snippet(id).cloned().ok_or_else(|| CommandError::NotFound(format!("There is no snippet {id}.")))?;
     session.edit("Insert snippet", |workspace| {
         let draft = &mut workspace.draft;
@@ -366,7 +427,8 @@ fn update_preset(session: &mut Session, params: &Value) -> Result<Value, Command
     let id = preset_id(&Params::new(PRESET_UPDATE, params))?;
     session.edit("Update preset", |workspace| {
         let draft = workspace.draft.clone();
-        let preset = workspace.presets.iter_mut().find(|preset| preset.id == id).ok_or_else(|| CommandError::NotFound(format!("There is no preset {id}.")))?;
+        let preset =
+            workspace.presets.iter_mut().find(|preset| preset.id == id).ok_or_else(|| CommandError::NotFound(format!("There is no preset {id}.")))?;
         preset.draft = draft;
         Ok(())
     })?;
@@ -380,7 +442,8 @@ fn rename_preset(session: &mut Session, params: &Value) -> Result<Value, Command
     let description = p.opt_str("description")?;
     let scope = if p.get("scope").is_some() { Some(scope_of(&p)?) } else { None };
     session.edit("Rename preset", |workspace| {
-        let preset = workspace.presets.iter_mut().find(|preset| preset.id == id).ok_or_else(|| CommandError::NotFound(format!("There is no preset {id}.")))?;
+        let preset =
+            workspace.presets.iter_mut().find(|preset| preset.id == id).ok_or_else(|| CommandError::NotFound(format!("There is no preset {id}.")))?;
         preset.name = name;
         if let Some(description) = description {
             preset.description = description;
@@ -427,7 +490,11 @@ fn update_snippet(session: &mut Session, params: &Value) -> Result<Value, Comman
     let (category, name, text) = (p.opt_str("category")?, p.opt_str("name")?, p.opt_str("text")?);
     let negative = p.get("negative").and_then(Value::as_bool);
     session.edit("Edit snippet", |workspace| {
-        let snippet = workspace.snippets.iter_mut().find(|snippet| snippet.id == id).ok_or_else(|| CommandError::NotFound(format!("There is no snippet {id}.")))?;
+        let snippet = workspace
+            .snippets
+            .iter_mut()
+            .find(|snippet| snippet.id == id)
+            .ok_or_else(|| CommandError::NotFound(format!("There is no snippet {id}.")))?;
         if let Some(category) = category {
             snippet.category = category;
         }
@@ -446,7 +513,11 @@ fn update_snippet(session: &mut Session, params: &Value) -> Result<Value, Comman
 }
 
 fn delete_snippet(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
-    let id = Params::new(SNIPPET_DELETE, params).opt_u64("id")?.ok_or(CommandError::BadParam { command: SNIPPET_DELETE, name: "id", expected: "a snippet id" })?;
+    let id = Params::new(SNIPPET_DELETE, params).opt_u64("id")?.ok_or(CommandError::BadParam {
+        command: SNIPPET_DELETE,
+        name: "id",
+        expected: "a snippet id",
+    })?;
     session.edit("Delete snippet", |workspace| {
         let before = workspace.snippets.len();
         workspace.snippets.retain(|snippet| snippet.id != id);

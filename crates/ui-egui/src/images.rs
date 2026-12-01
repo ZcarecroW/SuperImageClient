@@ -61,7 +61,8 @@ impl ImageCache {
         let queue: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
         let (sender, results) = channel();
         for index in 0..WORKERS {
-            let worker = Worker { library: library.clone(), api: api.clone(), cache_dir: cache_dir.join("web"), sender: sender.clone(), ctx: ctx.clone() };
+            let worker =
+                Worker { library: library.clone(), api: api.clone(), cache_dir: cache_dir.join("web"), sender: sender.clone(), ctx: ctx.clone() };
             let queue = queue.clone();
             let _ = std::thread::Builder::new().name(format!("superimage-images-{index}")).spawn(move || worker.run(&queue));
         }
@@ -209,7 +210,8 @@ impl Worker {
                     };
                 }
             };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.load(&request))).unwrap_or_else(|_| Err("decoder stopped".into()));
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.load(&request))).unwrap_or_else(|_| Err("decoder stopped".into()));
             if self.sender.send((request.key, result)).is_err() {
                 return;
             }

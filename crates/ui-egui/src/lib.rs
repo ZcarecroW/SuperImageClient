@@ -15,6 +15,7 @@ pub mod menus;
 pub mod pages;
 pub mod palette;
 pub mod theme;
+pub mod updater;
 pub mod widgets;
 pub mod window;
 

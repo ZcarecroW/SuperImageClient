@@ -1,7 +1,14 @@
 //! The shell's one integration binary: the app over a simulated Supermachine, driven through its
 //! accessibility tree the way a user (or a screen reader) reaches it.
 
+mod assistant_page;
 mod fixture;
+mod library_page;
+mod models_page;
+mod queue_page;
+mod settings_page;
+mod stats_page;
+mod tools_page;
 
 use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
@@ -101,10 +108,8 @@ fn spending_above_the_threshold_asks_in_a_dialog_and_generates_on_yes() {
 }
 
 fn harness(session: Session) -> Harness<'static, App> {
-    let mut harness = Harness::builder()
-        .with_context_setup(superimage_ui_egui::theme::install_fonts)
-        .with_size(egui::vec2(1440.0, 900.0))
-        .build_ui_state(
+    let mut harness =
+        Harness::builder().with_context_setup(superimage_ui_egui::theme::install_fonts).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
             |ui, app: &mut App| {
                 app.step(&ui.ctx().clone());
                 app.draw(ui);

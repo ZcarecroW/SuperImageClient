@@ -1,0 +1,48 @@
+# Automation: CLI, MCP server, control channel
+
+## CLI
+
+`superimage-cli` prints JSON on stdout and `error: …` on stderr; exit 0 success, 1 failure,
+2 usage error. `superimage-cli commands` lists every command (id, label, params, whether it
+spends); `superimage-cli run <id> --params '{…}' [--wait] [--confirm]` runs any of them.
+
+## MCP server
+
+```sh
+claude mcp add --scope user superimage -- superimage-cli mcp [--max-credits N] [--max-gems N] [--max-images N] [--no-images] [--allow-read DIR]
+```
+
+- Speaks MCP on stdio. Answers `server/discover` (revision 2026-07-28, stateless) and the legacy
+  `initialize` handshake (2025-11-25); Claude Code 2.1 probes the first and falls back.
+- When SuperImage Studio is running, the server drives the window through the control channel
+  (results appear live); otherwise it runs its own headless session on the same library.
+- Tools: `get_account`, `list_models`, `get_model`, `estimate_cost`, `generate_image` (waits and
+  returns library ids, file paths and small previews), `wait_for_jobs`, `run_tool`,
+  `describe_image`, `search_library`, `view_image`, `rate_images`, `tag_images`,
+  `set_image_title`, `queue_status`, `cancel_jobs`, `list_presets`, `show_in_app`,
+  `list_commands`, `run_command` (refuses commands that spend, touch files, accounts, settings or
+  Claude — those go through the typed tools).
+- Spending: the app's budgets apply; `--max-credits/--max-gems/--max-images` cap one server run
+  (the creative director uses them); without them, a price above the user's confirmation
+  threshold is refused until the call names a `max_cost` (so the agent has to ask the user).
+- Image arguments are library ids (`12`, `"#12"`) or https URLs; file paths only inside
+  `--allow-read` folders.
+
+## Control channel
+
+The app listens on `127.0.0.1:<random port>` and writes `control.json` (port, pid) and
+`control.token` (64 hex digits, owner-only) into its data folder; both are removed on exit.
+`superimage --no-control` turns it off.
+
+One JSON object per line; the first must authenticate:
+
+```json
+{"id":1,"method":"auth","params":{"token":"…"}}                         → {"id":1,"ok":true}
+{"id":2,"method":"command.run","params":{"id":"library.search","params":{"text":"fox"}}}
+                                                                         → {"id":2,"ok":true,"result":{…}}
+```
+
+Methods: `ping`, `command.run {id, params}`, `command.list`, `session.inspect`,
+`jobs.get {ids}`, `task.get {id}`, `ui.show {page?, imageId?}`. Limits: 8 MiB per request,
+16 connections, 10 s to authenticate, 120 s per answer. `superimage-cli send <method> [json]`
+talks to it from a terminal.

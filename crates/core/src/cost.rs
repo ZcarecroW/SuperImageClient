@@ -46,7 +46,11 @@ impl Cost {
 /// A number as people write prices: no trailing zeros, at most two decimals.
 pub fn amount(value: f64) -> String {
     let rounded = (value * 100.0).round() / 100.0;
-    if (rounded - rounded.round()).abs() < 1e-9 { format!("{}", rounded.round() as i64) } else { format!("{rounded:.2}").trim_end_matches('0').to_owned() }
+    if (rounded - rounded.round()).abs() < 1e-9 {
+        format!("{}", rounded.round() as i64)
+    } else {
+        format!("{rounded:.2}").trim_end_matches('0').to_owned()
+    }
 }
 
 impl Add for Cost {
@@ -146,7 +150,9 @@ pub fn gem(model: &Model, values: &Map<String, Value>) -> Estimate {
         }
         if let Value::Array(chosen) = value {
             for item in chosen {
-                if let Some(multiplier) = field.options.iter().find(|option| values_match(&option.value, item)).and_then(|option| option.gem_multiplier) {
+                if let Some(multiplier) =
+                    field.options.iter().find(|option| values_match(&option.value, item)).and_then(|option| option.gem_multiplier)
+                {
                     factor *= multiplier;
                 }
             }
@@ -164,7 +170,9 @@ pub fn gem(model: &Model, values: &Map<String, Value>) -> Estimate {
         return Estimate {
             cost: Cost::gems(floor),
             exact: false,
-            note: Some("Supermachine does not publish a base price for this model; this is its minimum. The final price depends on the options.".into()),
+            note: Some(
+                "Supermachine does not publish a base price for this model; this is its minimum. The final price depends on the options.".into(),
+            ),
         };
     }
     if priced_by_duration || computed + 1e-9 < floor {
@@ -248,7 +256,10 @@ mod tests {
         let model = Model {
             title: "M".into(),
             config: ModelConfig {
-                resolutions: vec![Resolution { width: 512, height: 512, credit_cost: 1.0, ..Default::default() }, Resolution { width: 1024, height: 1024, credit_cost: 1.5, ..Default::default() }],
+                resolutions: vec![
+                    Resolution { width: 512, height: 512, credit_cost: 1.0, ..Default::default() },
+                    Resolution { width: 1024, height: 1024, credit_cost: 1.5, ..Default::default() },
+                ],
                 ..Default::default()
             },
             ..Default::default()

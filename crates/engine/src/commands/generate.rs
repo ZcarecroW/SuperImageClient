@@ -37,7 +37,14 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     CommandSpec {
         query: true,
         enabled: needs_catalog,
-        ..spec(GENERATE_ESTIMATE, "Estimate cost", "Generate", "What Generate would queue: jobs, images and the price, without spending.", "{}", estimate)
+        ..spec(
+            GENERATE_ESTIMATE,
+            "Estimate cost",
+            "Generate",
+            "What Generate would queue: jobs, images and the price, without spending.",
+            "{}",
+            estimate,
+        )
     },
     CommandSpec {
         shortcut: Some("Ctrl+Enter"),
@@ -55,12 +62,26 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     CommandSpec {
         spends: true,
         enabled: needs_catalog,
-        ..spec(GENERATE_SHOWCASE, "Model showcase", "Generate", "One image per model with the same prompt and seed, to compare models.", "{models: [id], prompt?, confirm?}", showcase)
+        ..spec(
+            GENERATE_SHOWCASE,
+            "Model showcase",
+            "Generate",
+            "One image per model with the same prompt and seed, to compare models.",
+            "{models: [id], prompt?, confirm?}",
+            showcase,
+        )
     },
     CommandSpec {
         spends: true,
         enabled: needs_catalog,
-        ..spec(GENERATE_VARIATIONS, "Variations", "Generate", "Makes the image again with new seeds (same model, prompt and settings).", "{id?, count?: 1-8, confirm?}", variations)
+        ..spec(
+            GENERATE_VARIATIONS,
+            "Variations",
+            "Generate",
+            "Makes the image again with new seeds (same model, prompt and settings).",
+            "{id?, count?: 1-8, confirm?}",
+            variations,
+        )
     },
     CommandSpec {
         spends: true,
@@ -81,10 +102,27 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     },
     CommandSpec {
         enabled: needs_catalog,
-        ..spec(GENERATE_DRY_RUN, "Check price with Supermachine", "Generate", "Asks Supermachine for the exact price of the form's first job (classic models; uses one request of the 10/min budget).", "{}", dry_run)
+        ..spec(
+            GENERATE_DRY_RUN,
+            "Check price with Supermachine",
+            "Generate",
+            "Asks Supermachine for the exact price of the form's first job (classic models; uses one request of the 10/min budget).",
+            "{}",
+            dry_run,
+        )
     },
     CommandSpec { query: true, ..spec(QUEUE_LIST, "List jobs", "Queue", "Every job with its state.", "{unfinished?}", list_jobs) },
-    CommandSpec { shortcut: None, ..spec(QUEUE_CANCEL, "Cancel job", "Queue", "Cancels jobs. A job Supermachine already accepted still costs its credits.", "{ids? | all?}", cancel) },
+    CommandSpec {
+        shortcut: None,
+        ..spec(
+            QUEUE_CANCEL,
+            "Cancel job",
+            "Queue",
+            "Cancels jobs. A job Supermachine already accepted still costs its credits.",
+            "{ids? | all?}",
+            cancel,
+        )
+    },
     spec(QUEUE_RETRY, "Retry job", "Queue", "Queues a failed or cancelled job again.", "{id}", retry),
     CommandSpec { enabled: not_paused, ..spec(QUEUE_PAUSE, "Pause queue", "Queue", "Stops sending new jobs; running ones finish.", "{}", pause) },
     CommandSpec { enabled: paused, ..spec(QUEUE_RESUME, "Resume queue", "Queue", "Sends queued and held jobs again.", "{}", resume) },
@@ -124,7 +162,8 @@ const REQUEST_PARAMS: &str = "{model, prompt, negativePrompt?, width?, height?, 
 /// A form built from request parameters, adapted to the model, plus a title for the results.
 fn request_draft(session: &Session, p: &Params<'_>) -> Result<(Draft, Option<String>), CommandError> {
     let key = p.str("model")?;
-    let model = session.catalog.find(&key).cloned().ok_or_else(|| CommandError::NotFound(format!("There is no model \"{key}\". List models first.")))?;
+    let model =
+        session.catalog.find(&key).cloned().ok_or_else(|| CommandError::NotFound(format!("There is no model \"{key}\". List models first.")))?;
     let mut draft = Draft { prompt: p.str("prompt")?, ..Draft::default() };
     draft.adapt_to(&model);
     if let Some(negative) = p.opt_str("negativePrompt")? {
@@ -169,7 +208,11 @@ fn request_draft(session: &Session, p: &Params<'_>) -> Result<(Draft, Option<Str
         }
     }
     if let Some(options) = p.get("options") {
-        draft.options = serde_json::from_value(options.clone()).map_err(|_| CommandError::BadParam { command: p.command, name: "options", expected: "{tiling, faceEnhance, promptEnhance}" })?;
+        draft.options = serde_json::from_value(options.clone()).map_err(|_| CommandError::BadParam {
+            command: p.command,
+            name: "options",
+            expected: "{tiling, faceEnhance, promptEnhance}",
+        })?;
     }
     if let Some(Value::Object(inputs)) = p.get("inputs") {
         for (name, value) in inputs {
@@ -303,7 +346,11 @@ fn variations(session: &mut Session, params: &Value) -> Result<Value, CommandErr
     let id = p.image("id", session)?;
     let count = p.opt_u64("count")?.unwrap_or(4).clamp(1, 8) as u32;
     let confirmed = p.bool_or("confirm", false)?;
-    let image = session.library().get(id).map_err(|error| CommandError::Failed(error.to_string()))?.ok_or_else(|| CommandError::NotFound(format!("There is no library image #{id}.")))?;
+    let image = session
+        .library()
+        .get(id)
+        .map_err(|error| CommandError::Failed(error.to_string()))?
+        .ok_or_else(|| CommandError::NotFound(format!("There is no library image #{id}.")))?;
     let mut draft: Draft = image.params.get("draft").and_then(|draft| serde_json::from_value(draft.clone()).ok()).ok_or_else(|| {
         CommandError::Failed("This image has no stored settings (it was imported or made by a tool), so it cannot be varied.".into())
     })?;
@@ -383,7 +430,11 @@ fn cancel(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
 
 fn retry(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let ids = job_ids(&Params::new(QUEUE_RETRY, params))?;
-    let jobs: Vec<Job> = session.jobs().into_iter().filter(|job| ids.contains(&job.id) && matches!(job.state, JobState::Failed { .. } | JobState::Cancelled)).collect();
+    let jobs: Vec<Job> = session
+        .jobs()
+        .into_iter()
+        .filter(|job| ids.contains(&job.id) && matches!(job.state, JobState::Failed { .. } | JobState::Cancelled))
+        .collect();
     if jobs.is_empty() {
         return Err(CommandError::NotFound("No failed or cancelled job with that id.".into()));
     }
@@ -460,7 +511,11 @@ fn run_tool(session: &mut Session, params: &Value) -> Result<Value, CommandError
     if tool == ToolKind::ImageToPrompt {
         return describe(session, params);
     }
-    let image = tool_image(session, &p, "image")?.ok_or(CommandError::BadParam { command: TOOL_RUN, name: "image", expected: "an image (library id, file or URL)" })?;
+    let image = tool_image(session, &p, "image")?.ok_or(CommandError::BadParam {
+        command: TOOL_RUN,
+        name: "image",
+        expected: "an image (library id, file or URL)",
+    })?;
     let second = tool_image(session, &p, "secondImage")?;
     if tool.needs_second_image() && second.is_none() {
         return Err(CommandError::BadParam { command: TOOL_RUN, name: "secondImage", expected: "the image with the face to use" });
@@ -483,7 +538,9 @@ fn validate_tool_settings(tool: ToolKind, settings: &Map<String, Value>) -> Resu
     match tool {
         ToolKind::Upscale => {
             if let Some(factor) = settings.get("factor")
-                && !factor.as_f64().is_some_and(|factor| superimage_core::request::UPSCALE_FACTORS.iter().any(|allowed| (allowed - factor).abs() < 1e-9))
+                && !factor
+                    .as_f64()
+                    .is_some_and(|factor| superimage_core::request::UPSCALE_FACTORS.iter().any(|allowed| (allowed - factor).abs() < 1e-9))
             {
                 return Err(bad("settings.factor", "1.5, 2, 2.5, 3, 3.5 or 4"));
             }
@@ -526,7 +583,11 @@ pub(crate) fn tool_job_for(session: &Session, tool: ToolKind, image: ImageRef, s
 
 fn describe(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let p = Params::new(TOOL_DESCRIBE, params);
-    let image = tool_image(session, &p, "image")?.ok_or(CommandError::BadParam { command: TOOL_DESCRIBE, name: "image", expected: "an image (library id, file or URL)" })?;
+    let image = tool_image(session, &p, "image")?.ok_or(CommandError::BadParam {
+        command: TOOL_DESCRIBE,
+        name: "image",
+        expected: "an image (library id, file or URL)",
+    })?;
     guard(session, TOOL_DESCRIBE, Cost::credits(ToolKind::ImageToPrompt.cost()), true)?;
     let api = session.services.api.clone();
     let library = session.services.library.clone();

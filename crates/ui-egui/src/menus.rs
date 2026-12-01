@@ -155,7 +155,9 @@ pub fn invoke(app: &mut App, ctx: &egui::Context, id: &str) {
         PALETTE => app.palette.open = !app.palette.open,
         CHAT => app.ui.show_chat = !app.ui.show_chat,
         IMPORT => crate::pages::import_files(app),
-        ADD_ACCOUNT => app.dialog = Some(Dialog::AddProfile { name: format!("Account {}", app.session.settings().profiles.len() + 1), key: String::new() }),
+        ADD_ACCOUNT => {
+            app.dialog = Some(Dialog::AddProfile { name: format!("Account {}", app.session.settings().profiles.len() + 1), key: String::new() })
+        }
         SAVE_PRESET => app.dialog = Some(Dialog::SavePreset { name: String::new(), scope: Default::default(), description: String::new() }),
         DELETE_SELECTED => {
             let mut ids = app.session.selection().images.clone();
@@ -284,9 +286,10 @@ mod tests {
     #[test]
     fn no_two_items_share_a_shortcut() {
         let mut seen = std::collections::HashMap::new();
-        let all = CATALOG.iter().filter_map(|entry| shortcut_text(entry).map(|text| (text, entry.id))).chain(
-            superimage_engine::command_catalog().iter().filter_map(|spec| spec.shortcut.map(|text| (text, spec.id))),
-        );
+        let all = CATALOG
+            .iter()
+            .filter_map(|entry| shortcut_text(entry).map(|text| (text, entry.id)))
+            .chain(superimage_engine::command_catalog().iter().filter_map(|spec| spec.shortcut.map(|text| (text, spec.id))));
         for (text, id) in all {
             if let Some(other) = seen.insert(text, id) {
                 assert_eq!(other, id, "{text} is bound to {other} and {id}");

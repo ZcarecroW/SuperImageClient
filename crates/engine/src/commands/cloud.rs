@@ -24,17 +24,42 @@ const fn spec(id: &'static str, label: &'static str, help: &'static str, params:
 
 pub(crate) const SPECS: &[CommandSpec] = &[
     spec(CLOUD_FOLDERS, "Refresh cloud folders", "Lists your Supermachine folders.", "{}", folders),
-    spec(CLOUD_IMAGES, "Browse cloud gallery", "Lists images in the Supermachine gallery (all, or one folder), 20 per page.", "{folderId?, page?}", images),
-    spec(CLOUD_IMPORT, "Import from cloud", "Downloads cloud images into the local library (already imported ones are skipped).", "{ids: [remote id]}", import),
+    spec(
+        CLOUD_IMAGES,
+        "Browse cloud gallery",
+        "Lists images in the Supermachine gallery (all, or one folder), 20 per page.",
+        "{folderId?, page?}",
+        images,
+    ),
+    spec(
+        CLOUD_IMPORT,
+        "Import from cloud",
+        "Downloads cloud images into the local library (already imported ones are skipped).",
+        "{ids: [remote id]}",
+        import,
+    ),
     spec(CLOUD_CREATE_FOLDER, "New cloud folder", "Creates a folder in the Supermachine gallery.", "{name}", create_folder),
     spec(CLOUD_RENAME_FOLDER, "Rename cloud folder", "Renames a Supermachine folder.", "{id, name}", rename_folder),
-    spec(CLOUD_DELETE_FOLDER, "Delete cloud folder", "Deletes a Supermachine folder; its images move to uncategorised unless deleteImages is true.", "{id, deleteImages?}", delete_folder),
-    spec(CLOUD_MOVE, "Move to cloud folder", "Moves images into a Supermachine folder (library ids or remote ids; folderId null = uncategorised).", "{ids?, remoteIds?, folderId?}", move_images),
+    spec(
+        CLOUD_DELETE_FOLDER,
+        "Delete cloud folder",
+        "Deletes a Supermachine folder; its images move to uncategorised unless deleteImages is true.",
+        "{id, deleteImages?}",
+        delete_folder,
+    ),
+    spec(
+        CLOUD_MOVE,
+        "Move to cloud folder",
+        "Moves images into a Supermachine folder (library ids or remote ids; folderId null = uncategorised).",
+        "{ids?, remoteIds?, folderId?}",
+        move_images,
+    ),
 ];
 
 fn folders(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
     let api = session.services.api.clone();
-    let id = session.start_task(TaskKind::Cloud, "Listing cloud folders", move |_| api.folders().map(TaskOutput::Folders).map_err(|error| error.to_string()));
+    let id = session
+        .start_task(TaskKind::Cloud, "Listing cloud folders", move |_| api.folders().map(TaskOutput::Folders).map_err(|error| error.to_string()));
     Ok(json!({ "task": id }))
 }
 
@@ -74,9 +99,12 @@ pub(crate) fn images_loaded(session: &mut Session, folder: Option<RemoteId>, pag
 }
 
 fn import(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
-    let ids: Vec<RemoteId> = Params::new(CLOUD_IMPORT, params).strings("ids")?.into_iter().map(RemoteId::from).chain(
-        params.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(|id| RemoteId(id.to_string())),
-    ).collect();
+    let ids: Vec<RemoteId> = Params::new(CLOUD_IMPORT, params)
+        .strings("ids")?
+        .into_iter()
+        .map(RemoteId::from)
+        .chain(params.get("ids").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).map(|id| RemoteId(id.to_string())))
+        .collect();
     if ids.is_empty() {
         return Err(CommandError::BadParam { command: CLOUD_IMPORT, name: "ids", expected: "remote image ids" });
     }
@@ -84,7 +112,8 @@ fn import(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
     let api = session.services.api.clone();
     let library = session.services.library.clone();
     let profile = session.active_profile_id();
-    let models: Vec<(String, RemoteId, String)> = session.catalog.models.iter().map(|model| (model.slug.clone(), model.id.clone(), model.title.clone())).collect();
+    let models: Vec<(String, RemoteId, String)> =
+        session.catalog.models.iter().map(|model| (model.slug.clone(), model.id.clone(), model.title.clone())).collect();
     let embed = session.settings.library.embed_metadata;
     let id = session.start_task(TaskKind::Cloud, "Importing from the cloud gallery", move |_| {
         let mut imported = Vec::new();

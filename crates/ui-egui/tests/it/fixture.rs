@@ -41,7 +41,9 @@ pub fn with_images(images: usize) -> Session {
     settle(&mut session);
     if images > 0 {
         session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
-        session.execute(c::DRAFT_SET, &json!({"prompt": "a lighthouse at dusk, cinematic", "width": 512, "height": 512, "count": images.min(4)})).unwrap();
+        session
+            .execute(c::DRAFT_SET, &json!({"prompt": "a lighthouse at dusk, cinematic", "width": 512, "height": 512, "count": images.min(4)}))
+            .unwrap();
         session.execute(c::GENERATE_RUN, &json!({})).unwrap();
         for _ in 0..50 {
             session.step_runner();

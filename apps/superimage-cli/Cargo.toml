@@ -22,3 +22,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 env_logger.workspace = true
+
+[build-dependencies]
+# Icon + VERSIONINFO in superimage-cli.exe (build.rs). Inert on other targets.
+winresource = "0.1"

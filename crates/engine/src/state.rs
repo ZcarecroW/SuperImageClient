@@ -38,7 +38,15 @@ pub struct DirectorState {
 
 impl Default for DirectorState {
     fn default() -> Self {
-        Self { running: false, goal: String::new(), budget: 0.0, log: Vec::new(), report: None, error: None, cancel: Arc::new(AtomicBool::new(false)) }
+        Self {
+            running: false,
+            goal: String::new(),
+            budget: 0.0,
+            log: Vec::new(),
+            report: None,
+            error: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        }
     }
 }
 

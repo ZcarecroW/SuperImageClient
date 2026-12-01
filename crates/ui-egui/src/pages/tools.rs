@@ -1,23 +1,1236 @@
-//! PLACEHOLDER page: being built.
+//! The Tools page: image tools (upscale, cut out, edit, reimagine, face swap, image to prompt) on a
+//! picked, selected, dropped or pasted image; watch folders that run a tool by themselves; and the
+//! snippets and wildcard lists the Create page builds prompts from.
 
-use egui::Ui;
+use std::collections::HashMap;
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use crate::app::App;
-use crate::icons::Icon;
-use crate::widgets;
+use egui::{
+    Align, Align2, Color32, ColorImage, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, TextureHandle, Ui,
+    pos2, vec2,
+};
+use serde_json::{Map, Value, json};
+use superimage_core::cost::amount;
+use superimage_core::request::{UPSCALE_FACTORS, UPSCALERS};
+use superimage_core::settings::WatchFolder;
+use superimage_core::workspace::Snippet;
+use superimage_core::{Cost, ImageId, Job, JobState, LibraryImage, ToolKind};
+use superimage_engine::commands as c;
+use superimage_engine::{NoticeKind, TaskKind};
 
+use super::queue::named_button;
+use crate::app::{App, Page};
+use crate::icons::{self, Icon};
+use crate::theme::{self, Tokens};
+use crate::widgets::{self, Variant};
+
+/// Default width of the navigation column.
+const NAV_WIDTH: f32 = 280.0;
+/// Narrowest and widest the navigation column may be dragged.
+const NAV_RANGE: std::ops::RangeInclusive<f32> = 220.0..=400.0;
+/// Widest the forms get, so lines stay readable on wide windows.
+const CONTENT_MAX: f32 = 760.0;
+/// Side of an input image's preview.
+const PREVIEW: f32 = 136.0;
+/// Longest side, in pixels, a file preview is decoded at.
+const PREVIEW_PIXELS: u32 = 320;
+/// Largest file the preview decodes.
+const PREVIEW_MAX_BYTES: u64 = 64 * 1024 * 1024;
+/// File previews kept before the cache starts over.
+const PREVIEW_CACHE: usize = 8;
+/// Side of a recent result.
+const RECENT_SIDE: f32 = 104.0;
+/// Recent results shown.
+const RECENT_LIMIT: usize = 12;
+/// Width of a slider in a tool's settings.
+const SLIDER_WIDTH: f32 = 220.0;
+/// Width of the upscaler and tool dropdowns.
+const DROPDOWN_WIDTH: f32 = 230.0;
+/// Width of the name column of snippet and list rows.
+const NAME_COLUMN: f32 = 150.0;
+/// Width of the "#id or file path" field of an image slot.
+const PATH_FIELD: f32 = 260.0;
+/// Width of the keyboard focus ring drawn on custom rows.
+const FOCUS_RING: f32 = 2.0;
+/// Width of the name field of a wildcard list.
+const LIST_NAME_FIELD: f32 = 220.0;
+/// Denoise a new reimagine starts with.
+const DEFAULT_DENOISE: f32 = 0.6;
+/// Instructions offered as examples.
+const INSTRUCTION_EXAMPLES: [&str; 5] = ["make it sunset", "add a hat", "turn it into winter", "make it a watercolor", "remove the people"];
+/// Tools a watch folder can run (they need one image and no answer from the user).
+const WATCH_TOOLS: [ToolKind; 4] = [ToolKind::Upscale, ToolKind::RemoveBackground, ToolKind::Instruct, ToolKind::FluxImg2Img];
+
+const UPSCALER_HELP: &str = "General (R-ESRGAN 4x+) suits photos and most pictures. Anime6B is tuned for illustrations, anime and drawings with flat colours and clean lines.";
+const WATCH_HELP: &str = "Every new image that appears in a watched folder is sent through its tool automatically, while the app runs. Each one costs credits like a manual run (2 credits), and the daily and session limits in Settings → Costs still apply: when one is reached, files are skipped and you get a message.";
+const SNIPPET_HELP: &str = "Reusable pieces of prompt text. On the Create page, the tag button under the prompt inserts them with a click. Negative snippets go into the negative prompt.";
+const WILDCARD_HELP: &str = "Write __name__ in a prompt to use a list: each line of the list is one choice. Write {red|green|blue} to choose between alternatives right in the prompt. In Batch mode every combination is made (or a random sample); a single image draws one at random.";
+
+/// What the page shows on the right of the navigation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum View {
+    Tool,
+    Watch,
+    Snippets,
+    Wildcards,
+}
+
+/// An input image: a library image or a file.
+#[derive(Clone, Debug, PartialEq)]
+enum Input {
+    Library(ImageId),
+    File(String),
+}
+
+impl Input {
+    /// `#12` is library image 12; anything else is a file path.
+    fn parse(text: &str) -> Option<Input> {
+        let text = text.trim().trim_matches('"').trim();
+        if text.is_empty() {
+            return None;
+        }
+        match text.strip_prefix('#') {
+            Some(id) => id.trim().parse().ok().map(|id| Input::Library(ImageId(id))),
+            None => Some(Input::File(text.to_owned())),
+        }
+    }
+
+    /// The value `tool.run` takes: a library id number, or the path.
+    fn param(&self) -> Value {
+        match self {
+            Input::Library(id) => json!(id.0),
+            Input::File(path) => json!(path),
+        }
+    }
+
+    fn describe(&self) -> String {
+        match self {
+            Input::Library(id) => format!("Library image #{id}"),
+            Input::File(path) => std::path::Path::new(path).file_name().map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+/// A tool's settings as the form holds them.
+#[derive(Clone, Debug)]
+struct ToolForm {
+    factor: f64,
+    upscaler: String,
+    face_enhance: bool,
+    instruction: String,
+    auto_prompt: bool,
+    prompt: String,
+    denoise: f32,
+}
+
+impl Default for ToolForm {
+    fn default() -> Self {
+        Self {
+            factor: 2.0,
+            upscaler: UPSCALERS[0].to_owned(),
+            face_enhance: false,
+            instruction: String::new(),
+            auto_prompt: true,
+            prompt: String::new(),
+            denoise: DEFAULT_DENOISE,
+        }
+    }
+}
+
+impl ToolForm {
+    /// The `settings` object of `tool.run` / `watch.add`.
+    fn settings(&self, tool: ToolKind) -> Map<String, Value> {
+        let mut settings = Map::new();
+        match tool {
+            ToolKind::Upscale => {
+                settings.insert("factor".into(), json!(self.factor));
+                settings.insert("upscaler".into(), json!(self.upscaler));
+                settings.insert("faceEnhance".into(), json!(self.face_enhance));
+            }
+            ToolKind::Instruct => {
+                settings.insert("instruction".into(), json!(self.instruction.trim()));
+            }
+            ToolKind::FluxImg2Img => {
+                settings.insert("autoPrompt".into(), json!(self.auto_prompt));
+                if !self.auto_prompt {
+                    settings.insert("prompt".into(), json!(self.prompt.trim()));
+                }
+                settings.insert("denoise".into(), json!((f64::from(self.denoise) * 100.0).round() / 100.0));
+            }
+            ToolKind::RemoveBackground | ToolKind::FaceSwap | ToolKind::ImageToPrompt => {}
+        }
+        settings
+    }
+
+    /// Why the settings are not complete yet.
+    fn missing(&self, tool: ToolKind) -> Option<&'static str> {
+        match tool {
+            ToolKind::Instruct if self.instruction.trim().is_empty() => Some("Write what should change."),
+            ToolKind::FluxImg2Img if !self.auto_prompt && self.prompt.trim().is_empty() => Some("Write a prompt, or switch the automatic prompt on."),
+            _ => None,
+        }
+    }
+}
+
+/// The add-a-watch-folder form.
+#[derive(Clone, Debug)]
+struct WatchDraft {
+    path: String,
+    tool: ToolKind,
+    form: ToolForm,
+}
+
+impl Default for WatchDraft {
+    fn default() -> Self {
+        Self { path: String::new(), tool: ToolKind::Upscale, form: ToolForm::default() }
+    }
+}
+
+/// A snippet being written or edited (`id` is `None` for a new one).
+#[derive(Clone, Debug, Default)]
+struct SnippetDraft {
+    id: Option<u64>,
+    category: String,
+    name: String,
+    text: String,
+    negative: bool,
+}
+
+/// A wildcard list being written or edited (`original` is the name it had).
+#[derive(Clone, Debug, Default)]
+struct ListDraft {
+    original: Option<String>,
+    name: String,
+    values: String,
+}
+
+enum Preview {
+    Ready(TextureHandle),
+    Loading,
+    Failed,
+}
+
+/// Previews of input files, decoded on a worker thread.
 #[derive(Default)]
+struct Previews {
+    ready: HashMap<String, Option<TextureHandle>>,
+    loading: HashMap<String, Receiver<Option<ColorImage>>>,
+}
+
+impl Previews {
+    fn get(&mut self, ctx: &egui::Context, path: &str) -> Preview {
+        if let Some(slot) = self.ready.get(path) {
+            return slot.clone().map_or(Preview::Failed, Preview::Ready);
+        }
+        if let Some(receiver) = self.loading.get(path) {
+            let image = match receiver.try_recv() {
+                Ok(image) => image,
+                Err(TryRecvError::Empty) => return Preview::Loading,
+                Err(TryRecvError::Disconnected) => None,
+            };
+            self.loading.remove(path);
+            let texture = image.map(|image| ctx.load_texture(format!("tool-input-{path}"), image, egui::TextureOptions::LINEAR));
+            self.ready.insert(path.to_owned(), texture.clone());
+            return texture.map_or(Preview::Failed, Preview::Ready);
+        }
+        if self.ready.len() >= PREVIEW_CACHE {
+            self.ready.clear();
+        }
+        let (sender, receiver) = channel();
+        let (owned, repaint) = (path.to_owned(), ctx.clone());
+        let spawned = std::thread::Builder::new().name("superimage-tool-preview".into()).spawn(move || {
+            let _ = sender.send(load_preview(&owned));
+            repaint.request_repaint();
+        });
+        if spawned.is_err() {
+            self.ready.insert(path.to_owned(), None);
+            return Preview::Failed;
+        }
+        self.loading.insert(path.to_owned(), receiver);
+        Preview::Loading
+    }
+}
+
+fn load_preview(path: &str) -> Option<ColorImage> {
+    let size = std::fs::metadata(path).ok()?.len();
+    if size > PREVIEW_MAX_BYTES {
+        return None;
+    }
+    let bytes = std::fs::read(path).ok()?;
+    let rgba = superimage_library::decode_rgba(&bytes, PREVIEW_PIXELS).ok()?;
+    Some(ColorImage::from_rgba_unmultiplied([rgba.width as usize, rgba.height as usize], &rgba.pixels))
+}
+
 pub struct ToolsPage {
-    input: Option<String>,
+    view: View,
+    tool: ToolKind,
+    image: Option<Input>,
+    /// The face of a face swap.
+    face: Option<Input>,
+    /// What is typed into the "#id or path" fields of the two slots.
+    typed: [String; 2],
+    form: ToolForm,
+    previews: Previews,
+    /// Recent results: the ids they were read for, the library revision, the records.
+    recent: Option<(u64, Vec<ImageId>, Vec<LibraryImage>)>,
+    watch: Option<WatchDraft>,
+    snippet: Option<SnippetDraft>,
+    list: Option<ListDraft>,
+}
+
+impl Default for ToolsPage {
+    fn default() -> Self {
+        Self {
+            view: View::Tool,
+            tool: ToolKind::Upscale,
+            image: None,
+            face: None,
+            typed: Default::default(),
+            form: ToolForm::default(),
+            previews: Previews::default(),
+            recent: None,
+            watch: None,
+            snippet: None,
+            list: None,
+        }
+    }
 }
 
 impl ToolsPage {
     /// Makes a file (or `#id`) the input of the tools.
     pub fn set_input(&mut self, image: String) {
-        self.input = Some(image);
+        if let Some(input) = Input::parse(&image) {
+            self.image = Some(input);
+            self.view = View::Tool;
+        }
     }
 }
 
-pub fn show(_app: &mut App, ui: &mut Ui) {
-    widgets::empty_state(ui, Icon::Tools, "Coming next", "The tools page is being built.", None);
+pub fn show(app: &mut App, ui: &mut Ui) {
+    let t = Tokens::get(ui.ctx());
+    egui::Panel::left("tools-nav")
+        .default_size(NAV_WIDTH)
+        .size_range(NAV_RANGE)
+        .resizable(true)
+        .frame(Frame::NONE.fill(t.surface.panel).inner_margin(Margin::same(t.space.pad_panel as i8)))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("tools-nav").auto_shrink([false, false]).show(ui, |ui| nav(app, ui, &t));
+        });
+    egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.background).inner_margin(Margin::same(t.space.pad_panel as i8))).show(ui, |ui| {
+        egui::ScrollArea::vertical().id_salt("tools-body").auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_max_width(CONTENT_MAX);
+            match app.tools.view {
+                View::Tool => tool_view(app, ui, &t),
+                View::Watch => watch_view(app, ui, &t),
+                View::Snippets => snippets_view(app, ui, &t),
+                View::Wildcards => wildcards_view(app, ui, &t),
+            }
+            ui.add_space(t.space.section);
+        });
+    });
+}
+
+// --- Navigation ----------------------------------------------------------------------------------
+
+fn tool_icon(tool: ToolKind) -> Icon {
+    match tool {
+        ToolKind::Upscale => Icon::Expand,
+        ToolKind::RemoveBackground => Icon::Scissors,
+        ToolKind::Instruct => Icon::Pen,
+        ToolKind::FluxImg2Img => Icon::Refresh,
+        ToolKind::FaceSwap => Icon::User,
+        ToolKind::ImageToPrompt => Icon::Eye,
+    }
+}
+
+fn price(tool: ToolKind) -> String {
+    Cost::credits(tool.cost()).describe()
+}
+
+fn nav(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    widgets::section(
+        ui,
+        "Image tools",
+        Some("Each tool works on one image (face swap on two) and puts its result into the library, linked to the original."),
+    );
+    for tool in ToolKind::ALL {
+        let selected = app.tools.view == View::Tool && app.tools.tool == tool;
+        if tool_card(ui, t, tool, selected).clicked() {
+            app.tools.tool = tool;
+            app.tools.view = View::Tool;
+        }
+        ui.add_space(t.space.tight);
+    }
+    ui.add_space(t.space.section);
+    widgets::section(ui, "Automation", None);
+    let active = app.session.settings().watch_folders.iter().filter(|folder| folder.enabled).count();
+    let detail = if active == 0 { String::new() } else { format!("{active} active") };
+    if widgets::list_row(ui, Some(Icon::Folder), "Watch folders", &detail, app.tools.view == View::Watch).clicked() {
+        app.tools.view = View::Watch;
+    }
+    ui.add_space(t.space.section);
+    widgets::section(
+        ui,
+        "Prompt building blocks",
+        Some("The pieces the Create page builds prompts from: insert snippets with a click, vary prompts with wildcard lists."),
+    );
+    let workspace = app.session.workspace();
+    let (snippets, lists) = (workspace.snippets.len().to_string(), workspace.wildcards.len().to_string());
+    if widgets::list_row(ui, Some(Icon::Tag), "Snippets", &snippets, app.tools.view == View::Snippets).clicked() {
+        app.tools.view = View::Snippets;
+    }
+    if widgets::list_row(ui, Some(Icon::Dice), "Wildcard lists", &lists, app.tools.view == View::Wildcards).clicked() {
+        app.tools.view = View::Wildcards;
+    }
+}
+
+/// A tool in the navigation: icon, name, price, and its help on one line.
+fn tool_card(ui: &mut Ui, t: &Tokens, tool: ToolKind, selected: bool) -> egui::Response {
+    let width = ui.available_width();
+    let pad = t.space.item;
+    let cost = ui.painter().layout_no_wrap(format!("{} cr", amount(tool.cost())), FontId::new(t.font.mono, FontFamily::Monospace), t.text.faint);
+    let text_left = pad + t.size.icon_md + pad;
+    let title =
+        widgets::elided(ui, tool.label(), FontId::new(t.font.body, theme::semibold()), t.text.normal, width - text_left - pad - cost.size().x - pad);
+    let help = widgets::elided(ui, tool.help(), FontId::new(t.font.caption, FontFamily::Proportional), t.text.faint, width - text_left - pad);
+    let height = pad + title.size().y + t.space.tight + help.size().y + pad;
+    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
+    let fill = if selected {
+        t.state.selected
+    } else if response.hovered() {
+        t.state.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let radius = CornerRadius::same(t.radius.control);
+    ui.painter().rect_filled(rect, radius, fill);
+    let icon_rect = Rect::from_min_size(rect.min + vec2(pad, pad), vec2(t.size.icon_md, t.size.icon_md));
+    icons::paint(ui, icon_rect, tool_icon(tool), t.size.icon_md, if selected { t.text.normal } else { t.text.muted });
+    let top = rect.top() + pad;
+    ui.painter().galley(pos2(rect.left() + text_left, top), title.clone(), t.text.normal);
+    ui.painter().galley(pos2(rect.right() - pad - cost.size().x, top + (title.size().y - cost.size().y) / 2.0), cost, t.text.faint);
+    ui.painter().galley(pos2(rect.left() + text_left, top + title.size().y + t.space.tight), help, t.text.faint);
+    if response.has_focus() {
+        ui.painter().rect_stroke(rect, radius, Stroke::new(FOCUS_RING, t.line.focus), egui::StrokeKind::Inside);
+    }
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, tool.label()));
+    response.on_hover_text(format!("{}\n{} per image", tool.help(), price(tool)))
+}
+
+// --- One tool ------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Image,
+    Face,
+}
+
+fn tool_view(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    let tool = app.tools.tool;
+    ui.horizontal(|ui| {
+        icons::show(ui, tool_icon(tool), t.size.icon_md, t.text.muted);
+        widgets::page_title(ui, tool.label());
+        ui.add_space(t.space.item);
+        widgets::badge(ui, &price(tool), t.text.muted).on_hover_text("Paid in credits when Supermachine accepts the job.");
+    });
+    widgets::muted(ui, tool.help());
+    ui.add_space(t.space.section);
+
+    let image_help = if tool == ToolKind::FaceSwap {
+        "The picture with the person whose face is replaced. Choose a file, use the picture selected in the Library, type #id, or drop or paste an image on the window."
+    } else {
+        "Choose a file, use the picture selected in the Library, type #id (a library number), or drop or paste an image on the window."
+    };
+    widgets::section(ui, if tool == ToolKind::FaceSwap { "Picture" } else { "Image" }, Some(image_help));
+    image_slot(app, ui, t, Slot::Image);
+    if tool.needs_second_image() {
+        ui.add_space(t.space.item);
+        widgets::section(ui, "Face", Some("A clear, front-facing photo of the face to put in."));
+        image_slot(app, ui, t, Slot::Face);
+    }
+
+    if matches!(tool, ToolKind::Upscale | ToolKind::Instruct | ToolKind::FluxImg2Img) {
+        ui.add_space(t.space.section);
+        widgets::section(ui, "Settings", None);
+        let mut form = app.tools.form.clone();
+        settings_form(ui, t, tool, &mut form);
+        app.tools.form = form;
+    }
+
+    ui.add_space(t.space.section);
+    run_row(app, ui, t);
+    if tool == ToolKind::ImageToPrompt {
+        descriptions(app, ui, t);
+    } else {
+        recent(app, ui, t);
+    }
+}
+
+/// The settings of `tool` (shared by the tool form and the watch folder form).
+fn settings_form(ui: &mut Ui, t: &Tokens, tool: ToolKind, form: &mut ToolForm) {
+    match tool {
+        ToolKind::Upscale => {
+            widgets::row(
+                ui,
+                "Factor",
+                Some("How much larger the result is: 2× turns 1024 px into 2048 px. Every factor costs the same."),
+                |ui, _| {
+                    for factor in UPSCALE_FACTORS {
+                        if widgets::chip(ui, &format!("{}×", amount(factor)), (form.factor - factor).abs() < 1e-9).clicked() {
+                            form.factor = factor;
+                        }
+                    }
+                },
+            );
+            widgets::row(ui, "Upscaler", Some(UPSCALER_HELP), |ui, _| {
+                let options: Vec<(String, String)> = UPSCALERS
+                    .iter()
+                    .map(|name| {
+                        (
+                            (*name).to_owned(),
+                            if name.contains("Anime") { "Illustrations (Anime6B)".to_owned() } else { "General (R-ESRGAN 4x+)".to_owned() },
+                        )
+                    })
+                    .collect();
+                if let Some(upscaler) = widgets::dropdown(ui, "tool-upscaler", "Upscaler", &form.upscaler, &options, DROPDOWN_WIDTH) {
+                    form.upscaler = upscaler;
+                }
+            });
+            ui.horizontal(|ui| {
+                widgets::toggle(ui, &mut form.face_enhance, "Enhance faces");
+                widgets::info(ui, "Restores faces after enlarging. Good for portraits; leave it off for pictures without people.");
+            });
+        }
+        ToolKind::Instruct => {
+            widgets::text_field(ui, &mut form.instruction, "What should change? For example: make it sunset", ui.available_width());
+            ui.add_space(t.space.tight);
+            ui.horizontal_wrapped(|ui| {
+                widgets::faint(ui, "Examples:");
+                for example in INSTRUCTION_EXAMPLES {
+                    if widgets::chip(ui, example, form.instruction.trim() == example).clicked() {
+                        form.instruction = example.to_owned();
+                    }
+                }
+            });
+        }
+        ToolKind::FluxImg2Img => {
+            ui.horizontal(|ui| {
+                widgets::toggle(ui, &mut form.auto_prompt, "Write the prompt automatically");
+                widgets::info(
+                    ui,
+                    "On: Supermachine describes the image and redraws it from that description. Off: you write what the new picture should show.",
+                );
+            });
+            if !form.auto_prompt {
+                widgets::text_area(ui, &mut form.prompt, "What the new picture should show", 2, egui::Id::unique("tool-flux-prompt"));
+            }
+            widgets::row(
+                ui,
+                "Denoise",
+                Some(
+                    "How far the result may move away from the original. Low (0.2-0.4) keeps the composition and colours and refines details; high (0.7-1) reimagines the picture freely.",
+                ),
+                |ui, _| {
+                    widgets::slider(ui, &mut form.denoise, 0.0..=1.0, 0.05, SLIDER_WIDTH, "Denoise");
+                    widgets::mono(ui, format!("{:.2}", form.denoise));
+                    let meaning = if form.denoise < 0.35 {
+                        "keeps the original closely"
+                    } else if form.denoise < 0.7 {
+                        "a balanced redraw"
+                    } else {
+                        "reimagines it freely"
+                    };
+                    widgets::faint(ui, meaning);
+                },
+            );
+        }
+        ToolKind::RemoveBackground | ToolKind::FaceSwap | ToolKind::ImageToPrompt => {}
+    }
+}
+
+/// An input slot: a preview, what is set, and the ways to set or clear it.
+fn image_slot(app: &mut App, ui: &mut Ui, t: &Tokens, slot: Slot) {
+    let noun = match slot {
+        Slot::Image => "image",
+        Slot::Face => "face",
+    };
+    let current = match slot {
+        Slot::Image => app.tools.image.clone(),
+        Slot::Face => app.tools.face.clone(),
+    };
+    let mut chosen: Option<Option<Input>> = None;
+    ui.horizontal(|ui| {
+        preview(app, ui, t, current.as_ref(), noun);
+        ui.add_space(t.space.item);
+        ui.vertical(|ui| {
+            match &current {
+                Some(input) => {
+                    ui.label(RichText::new(input.describe()).family(theme::semibold()).size(t.font.body));
+                    match input {
+                        Input::Library(id) => {
+                            let record = app.session.library().get(*id).ok().flatten();
+                            match record {
+                                Some(image) => widgets::faint(ui, format!("{} · {}×{}", image.display_name(), image.width, image.height)),
+                                None => ui.label(RichText::new("There is no such image in the library.").size(t.font.caption).color(t.status.bad.fg)),
+                            };
+                        }
+                        Input::File(path) => {
+                            widgets::faint(ui, path.as_str());
+                            if !std::path::Path::new(path).is_file() {
+                                ui.label(RichText::new("This file does not exist.").size(t.font.caption).color(t.status.bad.fg));
+                            }
+                        }
+                    }
+                }
+                None => {
+                    widgets::muted(ui, if slot == Slot::Face { "No face yet" } else { "No image yet" });
+                }
+            }
+            ui.add_space(t.space.stack);
+            ui.horizontal_wrapped(|ui| {
+                let label = if slot == Slot::Face { "Choose face…" } else { "Choose image…" };
+                if widgets::icon_text_button(ui, Icon::Folder, label, Variant::Secondary).on_hover_text("Pick a picture file").clicked() {
+                    let picked = app.platform.pick_images.as_ref().map(|pick| pick(false)).unwrap_or_default();
+                    if let Some(path) = picked.first() {
+                        chosen = Some(Some(Input::File(path.to_string_lossy().into_owned())));
+                    }
+                }
+                let focused = app.session.focused_image();
+                let label = if slot == Slot::Face { "Use selected as face" } else { "Use selected image" };
+                let response = ui.add_enabled_ui(focused.is_some(), |ui| widgets::icon_text_button(ui, Icon::Library, label, Variant::Ghost)).inner;
+                let response =
+                    response.on_hover_text("The picture selected in the Library").on_disabled_hover_text("Select a picture in the Library first.");
+                if response.clicked()
+                    && let Some(id) = focused
+                {
+                    chosen = Some(Some(Input::Library(id)));
+                }
+                if current.is_some() && widgets::icon_button(ui, Icon::Close, &format!("Clear the {noun}"), t.size.control_md, false).clicked() {
+                    chosen = Some(None);
+                }
+            });
+            let mut unreadable = false;
+            ui.horizontal(|ui| {
+                let hint = if slot == Slot::Face { "Face: #id or file path, then Enter" } else { "#id or file path, then Enter" };
+                let typed = match slot {
+                    Slot::Image => &mut app.tools.typed[0],
+                    Slot::Face => &mut app.tools.typed[1],
+                };
+                let response = widgets::text_field(ui, typed, hint, PATH_FIELD);
+                if response.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                    match Input::parse(typed) {
+                        Some(input) => {
+                            chosen = Some(Some(input));
+                            typed.clear();
+                        }
+                        None => unreadable = true,
+                    }
+                }
+            });
+            if unreadable {
+                app.toast(NoticeKind::Error, "Not an image", "Type # and a library number (#12), or the path of a picture file.");
+            }
+        });
+    });
+    if let Some(input) = chosen {
+        match slot {
+            Slot::Image => app.tools.image = input,
+            Slot::Face => app.tools.face = input,
+        }
+    }
+}
+
+/// The square preview of an input (or a drop hint while there is none).
+fn preview(app: &mut App, ui: &mut Ui, t: &Tokens, input: Option<&Input>, noun: &str) {
+    let (rect, response) = ui.allocate_exact_size(vec2(PREVIEW, PREVIEW), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::ZERO, t.surface.sunken);
+    let texture = match input {
+        Some(Input::Library(id)) => app.images.thumb(*id).map_or(Preview::Loading, Preview::Ready),
+        Some(Input::File(path)) => app.tools.previews.get(ui.ctx(), path),
+        None => {
+            painter.rect_stroke(rect.shrink(0.5), CornerRadius::ZERO, Stroke::new(t.hairline().width, t.line.dashed), egui::StrokeKind::Inside);
+            icons::paint(ui, rect.translate(vec2(0.0, -t.space.item)), Icon::Upload, t.size.icon_md, t.text.faint);
+            painter.text(
+                rect.center() + vec2(0.0, t.space.section),
+                Align2::CENTER_CENTER,
+                "Drop or paste",
+                FontId::new(t.font.hud, theme::hud()),
+                t.text.faint,
+            );
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, format!("No {noun} yet")));
+            return;
+        }
+    };
+    match texture {
+        Preview::Ready(texture) => {
+            let [w, h] = texture.size().map(|side| side as f32);
+            painter.image(texture.id(), super::fit(rect, w, h), Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
+        Preview::Loading => icons::paint(ui, rect, Icon::Library, t.size.icon_md, t.text.faint),
+        Preview::Failed => icons::paint(ui, rect, Icon::Warning, t.size.icon_md, t.text.faint),
+    }
+    let name = input.map(Input::describe).unwrap_or_default();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, format!("The {noun}: {name}")));
+}
+
+/// Why the tool cannot run yet, if it cannot.
+fn blocked(app: &App) -> Option<&'static str> {
+    let tool = app.tools.tool;
+    if let Some(why) = app.session.disabled_reason(if tool == ToolKind::ImageToPrompt { c::TOOL_DESCRIBE } else { c::TOOL_RUN }) {
+        return Some(why);
+    }
+    if app.tools.image.is_none() {
+        return Some(if tool == ToolKind::FaceSwap { "Choose the picture first." } else { "Choose an image first." });
+    }
+    if tool.needs_second_image() && app.tools.face.is_none() {
+        return Some("Choose the face too.");
+    }
+    app.tools.form.missing(tool)
+}
+
+fn run_row(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    let tool = app.tools.tool;
+    let why = blocked(app);
+    let describing = tool == ToolKind::ImageToPrompt && app.session.busy(&TaskKind::ImageToPrompt);
+    ui.horizontal(|ui| {
+        let (label, icon) = if tool == ToolKind::ImageToPrompt {
+            (format!("Describe · {}", price(tool)), Icon::Eye)
+        } else {
+            (format!("Run · {}", price(tool)), Icon::Play)
+        };
+        let response = ui
+            .add_enabled_ui(why.is_none() && !describing, |ui| widgets::button_full(ui, Some(icon), &label, Variant::Primary, t.size.dialog_button))
+            .inner;
+        let response = match why {
+            Some(why) => response.on_disabled_hover_text(why),
+            None => response.on_hover_text("Supermachine charges when it accepts the job."),
+        };
+        if response.clicked() {
+            run(app);
+        }
+        ui.add_space(t.space.item);
+        match (why, describing) {
+            (_, true) => {
+                widgets::progress(ui, None, t.size.dialog_button);
+                widgets::faint(ui, "Describing…");
+            }
+            (Some(why), false) => {
+                widgets::faint(ui, why);
+            }
+            (None, false) if tool == ToolKind::ImageToPrompt => {
+                widgets::faint(ui, "The answer appears below.");
+            }
+            (None, false) => {
+                widgets::faint(ui, "The result goes into the library and shows up below.");
+            }
+        }
+    });
+}
+
+fn run(app: &mut App) {
+    let tool = app.tools.tool;
+    let Some(image) = app.tools.image.clone() else { return };
+    if tool == ToolKind::ImageToPrompt {
+        app.run(c::TOOL_DESCRIBE, json!({"image": image.param()}));
+        return;
+    }
+    let mut params =
+        json!({"tool": serde_json::to_value(tool).unwrap_or_default(), "image": image.param(), "settings": app.tools.form.settings(tool)});
+    if tool.needs_second_image()
+        && let Some(face) = &app.tools.face
+    {
+        params["secondImage"] = face.param();
+    }
+    if app.run(c::TOOL_RUN, params).is_some() {
+        app.toast(NoticeKind::Info, "Queued", format!("{} · {}. Follow it below or on the Queue page.", tool.label(), image.describe()));
+    }
+}
+
+/// Image to prompt: the answers so far, newest first.
+fn descriptions(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    let answers = app.session.claude().descriptions.clone();
+    ui.add_space(t.space.section);
+    widgets::section(
+        ui,
+        "Descriptions",
+        Some("Prompts Supermachine wrote for your images this session. Use one on the Create page to make similar pictures."),
+    );
+    if answers.is_empty() {
+        widgets::faint(ui, "No descriptions yet.");
+        return;
+    }
+    for (number, (label, text)) in answers.iter().enumerate().rev() {
+        let number = number + 1;
+        Frame::new().fill(t.surface.panel).stroke(t.hairline()).inner_margin(Margin::same(t.space.pad_control as i8)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            widgets::faint(ui, label.as_str());
+            ui.add(egui::Label::new(RichText::new(text).size(t.font.body)).selectable(true));
+            ui.add_space(t.space.stack);
+            ui.horizontal(|ui| {
+                if named_button(ui, Some(Icon::Create), "Use as prompt", &format!("Use description {number} as prompt"), Variant::Secondary)
+                    .on_hover_text("Puts it into the Create form")
+                    .clicked()
+                    && app.run(c::DRAFT_USE_PROMPT, json!({"prompt": text})).is_some()
+                {
+                    app.toast(NoticeKind::Success, "Prompt set", "It is in the Create form.");
+                }
+                if widgets::icon_button(ui, Icon::Copy, &format!("Copy description {number}"), t.size.control_md, false).clicked() {
+                    ui.ctx().copy_text(text.clone());
+                    app.toast(NoticeKind::Success, "Copied", "The description is on the clipboard.");
+                }
+            });
+        });
+        ui.add_space(t.space.tight);
+    }
+}
+
+/// The tool jobs in flight and the last results.
+fn recent(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    let jobs: Vec<Job> = app.session.jobs().into_iter().rev().filter(|job| job.request.tool().is_some()).collect();
+    let ids: Vec<ImageId> = jobs
+        .iter()
+        .filter_map(|job| match &job.state {
+            JobState::Done { images, .. } => Some(images.clone()),
+            _ => None,
+        })
+        .flatten()
+        .take(RECENT_LIMIT)
+        .collect();
+    ui.add_space(t.space.section);
+    widgets::section(
+        ui,
+        "Recent results",
+        Some(
+            "What the tools made lately, newest first. Click one to make it the input (to run another tool on it); double-click to open it in the Library.",
+        ),
+    );
+    for job in jobs.iter().filter(|job| !job.state.is_finished()) {
+        ui.horizontal(|ui| {
+            widgets::badge(ui, job.state.label(), if matches!(job.state, JobState::Held { .. }) { t.status.warn.fg } else { t.accent.text });
+            widgets::muted(ui, job.label.as_str());
+            if job.state.is_active() {
+                widgets::progress(ui, None, t.size.dialog_button);
+            }
+        });
+    }
+    for job in jobs.iter().filter(|job| matches!(job.state, JobState::Failed { .. })).take(1) {
+        if let JobState::Failed { error } = &job.state {
+            ui.horizontal(|ui| {
+                widgets::badge(ui, job.state.label(), t.status.bad.fg);
+                ui.label(RichText::new(format!("{}: {error}", job.label)).size(t.font.label).color(t.status.bad.fg));
+            });
+        }
+    }
+    let revision = app.session.library_revision();
+    if app.tools.recent.as_ref().is_none_or(|(seen, seen_ids, _)| *seen != revision || *seen_ids != ids) {
+        let records: Vec<LibraryImage> = ids.iter().filter_map(|id| app.session.library().get(*id).ok().flatten()).collect();
+        app.tools.recent = Some((revision, ids.clone(), records));
+    }
+    let records = app.tools.recent.as_ref().map(|(_, _, records)| records.clone()).unwrap_or_default();
+    if records.is_empty() {
+        widgets::faint(ui, "Results appear here and in the Library.");
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = vec2(t.space.inline, t.space.inline);
+        for image in &records {
+            let selected = app.tools.image == Some(Input::Library(image.id));
+            let response = super::image_tile(app, ui, image, RECENT_SIDE, selected);
+            let name = format!("Result #{}: {}", image.id, image.display_name());
+            response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name));
+            if response.double_clicked() {
+                app.focus_image(image.id);
+                app.go(Page::Library);
+            } else if response.clicked() {
+                app.tools.image = Some(Input::Library(image.id));
+            }
+        }
+    });
+}
+
+// --- Watch folders -------------------------------------------------------------------------------
+
+/// "2× · General · faces" for a watch folder's row.
+fn describe_settings(tool: ToolKind, settings: &Map<String, Value>) -> String {
+    let text = |name: &str| settings.get(name).and_then(Value::as_str).unwrap_or_default().to_owned();
+    match tool {
+        ToolKind::Upscale => {
+            let factor = settings.get("factor").and_then(Value::as_f64).unwrap_or(1.5);
+            let upscaler = if text("upscaler").contains("Anime") { "illustrations" } else { "general" };
+            let faces = if settings.get("faceEnhance").and_then(Value::as_bool).unwrap_or(false) { " · faces enhanced" } else { "" };
+            format!("{}× · {upscaler}{faces}", amount(factor))
+        }
+        ToolKind::Instruct => format!("\"{}\"", text("instruction")),
+        ToolKind::FluxImg2Img => {
+            let denoise =
+                settings.get("denoise").and_then(Value::as_f64).map(|denoise| format!(" · denoise {}", amount(denoise))).unwrap_or_default();
+            if settings.get("autoPrompt").and_then(Value::as_bool).unwrap_or(true) {
+                format!("automatic prompt{denoise}")
+            } else {
+                format!("\"{}\"{denoise}", text("prompt"))
+            }
+        }
+        ToolKind::RemoveBackground | ToolKind::FaceSwap | ToolKind::ImageToPrompt => String::new(),
+    }
+}
+
+fn watch_view(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    ui.horizontal(|ui| {
+        icons::show(ui, Icon::Folder, t.size.icon_md, t.text.muted);
+        widgets::page_title(ui, "Watch folders");
+        widgets::info(ui, WATCH_HELP);
+    });
+    widgets::muted(
+        ui,
+        "New images that appear in a watched folder go through its tool by themselves, and the results land in the library. Each image costs the tool's price.",
+    );
+    ui.add_space(t.space.section);
+    let folders = app.session.settings().watch_folders.clone();
+    if folders.is_empty() {
+        widgets::faint(ui, "No folder is watched yet.");
+    }
+    for (index, folder) in folders.iter().enumerate() {
+        watch_row(app, ui, t, &folders, index, folder);
+        ui.add_space(t.space.tight);
+    }
+    ui.add_space(t.space.item);
+    match app.tools.watch.clone() {
+        None => {
+            if widgets::icon_text_button(ui, Icon::Add, "Add watch folder…", Variant::Secondary).clicked() {
+                app.tools.watch = Some(WatchDraft::default());
+            }
+        }
+        Some(mut draft) => {
+            let keep = watch_form(app, ui, t, &mut draft);
+            app.tools.watch = keep.then_some(draft);
+        }
+    }
+}
+
+fn watch_row(app: &mut App, ui: &mut Ui, t: &Tokens, folders: &[WatchFolder], index: usize, folder: &WatchFolder) {
+    Frame::new().fill(t.surface.panel).stroke(t.hairline()).inner_margin(Margin::symmetric(t.space.pad_control as i8, t.space.stack as i8)).show(
+        ui,
+        |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                icons::show(ui, Icon::Folder, t.size.icon_md, if folder.enabled { t.text.normal } else { t.text.faint });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_button(ui, Icon::Trash, &format!("Stop watching {}", folder.path), t.size.control_md, false).clicked() {
+                        app.run(c::WATCH_REMOVE, json!({"id": folder.id}));
+                    }
+                    let mut on = folder.enabled;
+                    let response = widgets::toggle(ui, &mut on, "Active");
+                    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, format!("Watch {}", folder.path)));
+                    let response = response.on_hover_text("Off: the folder stays in the list but is not watched.");
+                    if response.changed() {
+                        let mut all = folders.to_vec();
+                        if let Some(changed) = all.get_mut(index) {
+                            changed.enabled = on;
+                        }
+                        let all = serde_json::to_value(&all).unwrap_or_default();
+                        app.run(c::SETTINGS_UPDATE, json!({"patch": {"watchFolders": all}}));
+                    }
+                    let width = ui.available_width();
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                        let path = widgets::elided(ui, &folder.path, FontId::new(t.font.body, FontFamily::Proportional), t.text.normal, width);
+                        let (rect, response) = ui.allocate_exact_size(path.size(), Sense::hover());
+                        ui.painter().galley(rect.min, path, t.text.normal);
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &folder.path));
+                        response.on_hover_text(&folder.path);
+                        let settings = describe_settings(folder.tool, &folder.settings);
+                        let summary =
+                            if settings.is_empty() { folder.tool.label().to_owned() } else { format!("{} · {settings}", folder.tool.label()) };
+                        widgets::faint(ui, summary);
+                    });
+                });
+            });
+        },
+    );
+}
+
+/// The add-a-folder form. Returns whether it stays open.
+fn watch_form(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &mut WatchDraft) -> bool {
+    let mut keep = true;
+    Frame::new().fill(t.surface.panel).stroke(t.hairline()).inner_margin(Margin::same(t.space.pad_panel as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new("Add a watch folder").family(theme::semibold()).size(t.font.title));
+        ui.add_space(t.space.item);
+        widgets::row(ui, "Folder", Some("New pictures that appear in this folder are processed. Pictures already in it are left alone."), |ui, _| {
+            widgets::text_field(ui, &mut draft.path, "Folder to watch", PATH_FIELD);
+            if widgets::button(ui, "Choose folder…", Variant::Secondary).clicked()
+                && let Some(folder) = app.platform.pick_folder.as_ref().and_then(|pick| pick())
+            {
+                draft.path = folder.to_string_lossy().into_owned();
+            }
+        });
+        widgets::row(ui, "Tool", Some("Face swap and image to prompt need you, so they cannot run on their own."), |ui, _| {
+            let options: Vec<(ToolKind, String)> = WATCH_TOOLS.iter().map(|tool| (*tool, format!("{} · {}", tool.label(), price(*tool)))).collect();
+            if let Some(tool) = widgets::dropdown(ui, "watch-tool", "Tool for the folder", &draft.tool, &options, DROPDOWN_WIDTH) {
+                draft.tool = tool;
+            }
+        });
+        settings_form(ui, t, draft.tool, &mut draft.form);
+        ui.add_space(t.space.item);
+        let why = if draft.path.trim().is_empty() { Some("Choose a folder first.") } else { draft.form.missing(draft.tool) };
+        ui.horizontal(|ui| {
+            let response = ui.add_enabled_ui(why.is_none(), |ui| widgets::button_full(ui, Some(Icon::Eye), "Start watching", Variant::Primary, t.size.dialog_button)).inner;
+            let response = match why {
+                Some(why) => response.on_disabled_hover_text(why),
+                None => response.on_hover_text(format!("Each new picture costs {}.", price(draft.tool))),
+            };
+            if response.clicked() {
+                let params = json!({"path": draft.path.trim(), "tool": serde_json::to_value(draft.tool).unwrap_or_default(), "settings": draft.form.settings(draft.tool)});
+                if app.run(c::WATCH_ADD, params).is_some() {
+                    app.toast(NoticeKind::Success, "Watching", format!("{} → {}", draft.path.trim(), draft.tool.label()));
+                    keep = false;
+                }
+            }
+            if widgets::button(ui, "Cancel", Variant::Ghost).clicked() {
+                keep = false;
+            }
+            if let Some(why) = why {
+                widgets::faint(ui, why);
+            }
+        });
+    });
+    keep
+}
+
+// --- Snippets ------------------------------------------------------------------------------------
+
+fn snippets_view(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    ui.horizontal(|ui| {
+        icons::show(ui, Icon::Tag, t.size.icon_md, t.text.muted);
+        widgets::page_title(ui, "Snippets");
+        widgets::info(ui, SNIPPET_HELP);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let adding = app.tools.snippet.as_ref().is_some_and(|draft| draft.id.is_none());
+            if !adding && widgets::icon_text_button(ui, Icon::Add, "New snippet…", Variant::Secondary).clicked() {
+                let category = app.session.workspace().snippet_categories().first().cloned().unwrap_or_default();
+                app.tools.snippet = Some(SnippetDraft { category, ..SnippetDraft::default() });
+            }
+        });
+    });
+    widgets::muted(ui, "Pieces of prompt text you insert with a click on the Create page.");
+    ui.add_space(t.space.item);
+    if app.tools.snippet.as_ref().is_some_and(|draft| draft.id.is_none()) {
+        snippet_form(app, ui, t);
+        ui.add_space(t.space.item);
+    }
+    let snippets = app.session.workspace().snippets.clone();
+    let categories = app.session.workspace().snippet_categories();
+    if snippets.is_empty() {
+        widgets::faint(ui, "No snippets yet.");
+    }
+    for category in categories {
+        widgets::section(ui, &category, None);
+        for snippet in snippets.iter().filter(|snippet| snippet.category == category) {
+            if app.tools.snippet.as_ref().is_some_and(|draft| draft.id == Some(snippet.id)) {
+                snippet_form(app, ui, t);
+            } else {
+                snippet_row(app, ui, t, snippet);
+            }
+            ui.add_space(t.space.tight);
+        }
+    }
+}
+
+fn snippet_row(app: &mut App, ui: &mut Ui, t: &Tokens, snippet: &Snippet) {
+    let name = format!("{} / {}", snippet.category, snippet.name);
+    ui.horizontal(|ui| {
+        ui.allocate_ui_with_layout(vec2(NAME_COLUMN, t.size.control_md), Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_width(NAME_COLUMN);
+            let galley = widgets::elided(ui, &snippet.name, FontId::new(t.font.body, theme::semibold()), t.text.normal, NAME_COLUMN);
+            let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+            ui.painter().galley(rect.min, galley, t.text.normal);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &snippet.name));
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if widgets::icon_button(ui, Icon::Trash, &format!("Delete snippet {name}"), t.size.control_md, false).clicked()
+                && app.run(c::SNIPPET_DELETE, json!({"id": snippet.id})).is_some()
+            {
+                app.toast(NoticeKind::Info, "Snippet deleted", "Undo (Ctrl+Z) brings it back.");
+            }
+            if widgets::icon_button(ui, Icon::Pen, &format!("Edit snippet {name}"), t.size.control_md, false).clicked() {
+                app.tools.snippet = Some(SnippetDraft {
+                    id: Some(snippet.id),
+                    category: snippet.category.clone(),
+                    name: snippet.name.clone(),
+                    text: snippet.text.clone(),
+                    negative: snippet.negative,
+                });
+            }
+            if snippet.negative {
+                widgets::badge(ui, "Negative", t.text.muted).on_hover_text("Goes into the negative prompt");
+            }
+            let width = ui.available_width();
+            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                let galley = widgets::elided(ui, &snippet.text, FontId::new(t.font.label, FontFamily::Proportional), t.text.muted, width);
+                let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                ui.painter().galley(rect.min, galley, t.text.muted);
+                response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &snippet.text));
+                response.on_hover_text(&snippet.text);
+            });
+        });
+    });
+}
+
+/// The form of the snippet being written or edited.
+fn snippet_form(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    let Some(mut draft) = app.tools.snippet.clone() else { return };
+    let editing = draft.id.is_some();
+    let mut close = false;
+    Frame::new().fill(t.surface.panel).stroke(t.hairline()).inner_margin(Margin::same(t.space.pad_control as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(if editing { "Edit snippet" } else { "New snippet" }).family(theme::semibold()).size(t.font.title));
+        ui.add_space(t.space.stack);
+        ui.horizontal(|ui| {
+            widgets::text_field(ui, &mut draft.category, "Snippet category", NAME_COLUMN);
+            widgets::text_field(ui, &mut draft.name, "Snippet name", ui.available_width());
+        });
+        widgets::text_area(ui, &mut draft.text, "Snippet text", 2, egui::Id::unique(("tools-snippet-text", draft.id)));
+        ui.horizontal(|ui| {
+            widgets::toggle(ui, &mut draft.negative, "Negative snippet");
+            widgets::info(ui, "A negative snippet is added to the negative prompt (what to avoid) instead of the prompt.");
+        });
+        ui.add_space(t.space.stack);
+        ui.horizontal(|ui| {
+            let ready = !draft.text.trim().is_empty();
+            let label = if editing { "Save snippet" } else { "Add snippet" };
+            let response = ui
+                .add_enabled_ui(ready, |ui| widgets::icon_text_button(ui, Icon::Check, label, Variant::Accent))
+                .inner
+                .on_disabled_hover_text("Write the text first.");
+            if response.clicked() {
+                let fields =
+                    json!({"category": draft.category.trim(), "name": draft.name.trim(), "text": draft.text.trim(), "negative": draft.negative});
+                let done = match draft.id {
+                    Some(id) => {
+                        let mut params = fields;
+                        params["id"] = json!(id);
+                        app.run(c::SNIPPET_UPDATE, params).is_some()
+                    }
+                    None => app.run(c::SNIPPET_ADD, fields).is_some(),
+                };
+                if done {
+                    close = true;
+                }
+            }
+            if widgets::button(ui, "Cancel", Variant::Ghost).clicked() {
+                close = true;
+            }
+            if !editing {
+                widgets::faint(ui, "Without a category it goes into Mine; without a name, the text names it.");
+            }
+        });
+    });
+    app.tools.snippet = if close { None } else { Some(draft) };
+}
+
+// --- Wildcard lists ------------------------------------------------------------------------------
+
+fn wildcards_view(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    ui.horizontal(|ui| {
+        icons::show(ui, Icon::Dice, t.size.icon_md, t.text.muted);
+        widgets::page_title(ui, "Wildcard lists");
+        widgets::info(ui, WILDCARD_HELP);
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let adding = app.tools.list.as_ref().is_some_and(|draft| draft.original.is_none());
+            if !adding && widgets::icon_text_button(ui, Icon::Add, "New list…", Variant::Secondary).clicked() {
+                app.tools.list = Some(ListDraft::default());
+            }
+        });
+    });
+    widgets::muted(
+        ui,
+        "Write __name__ in a prompt and each picture gets one line of the list. {red|green|blue} picks between alternatives written right in the prompt.",
+    );
+    ui.add_space(t.space.item);
+    if app.tools.list.as_ref().is_some_and(|draft| draft.original.is_none()) {
+        list_form(app, ui, t);
+        ui.add_space(t.space.item);
+    }
+    let lists = app.session.workspace().wildcards.clone();
+    if lists.is_empty() {
+        widgets::faint(ui, "No lists yet.");
+    }
+    for list in &lists {
+        if app.tools.list.as_ref().is_some_and(|draft| draft.original.as_deref() == Some(list.name.as_str())) {
+            list_form(app, ui, t);
+        } else {
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(vec2(NAME_COLUMN, t.size.control_md), Layout::left_to_right(Align::Center), |ui| {
+                    ui.set_min_width(NAME_COLUMN);
+                    widgets::mono(ui, format!("__{}__", list.name));
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if widgets::icon_button(ui, Icon::Trash, &format!("Delete list {}", list.name), t.size.control_md, false).clicked()
+                        && app.run(c::WILDCARD_DELETE, json!({"name": list.name})).is_some()
+                    {
+                        app.toast(NoticeKind::Info, "List deleted", "Undo (Ctrl+Z) brings it back.");
+                    }
+                    if widgets::icon_button(ui, Icon::Pen, &format!("Edit list {}", list.name), t.size.control_md, false).clicked() {
+                        app.tools.list =
+                            Some(ListDraft { original: Some(list.name.clone()), name: list.name.clone(), values: list.values.join("\n") });
+                    }
+                    widgets::faint(ui, format!("{} values", list.values.len()));
+                    let width = ui.available_width();
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        let joined = list.values.join(", ");
+                        let galley = widgets::elided(ui, &joined, FontId::new(t.font.label, FontFamily::Proportional), t.text.muted, width);
+                        let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                        ui.painter().galley(rect.min, galley, t.text.muted);
+                        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &joined));
+                        response.on_hover_text(list.values.join("\n"));
+                    });
+                });
+            });
+        }
+        ui.add_space(t.space.tight);
+    }
+}
+
+/// The form of the list being written or edited.
+fn list_form(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    let Some(mut draft) = app.tools.list.clone() else { return };
+    let editing = draft.original.is_some();
+    let mut close = false;
+    Frame::new().fill(t.surface.panel).stroke(t.hairline()).inner_margin(Margin::same(t.space.pad_control as i8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(if editing { "Edit list" } else { "New list" }).family(theme::semibold()).size(t.font.title));
+        ui.add_space(t.space.stack);
+        ui.horizontal(|ui| {
+            widgets::text_field(ui, &mut draft.name, "List name", LIST_NAME_FIELD);
+            let name: String = draft.name.trim().chars().filter(|c| c.is_alphanumeric() || *c == '-' || *c == '_').collect();
+            if !name.is_empty() {
+                widgets::faint(ui, format!("In a prompt: __{name}__"));
+            } else {
+                widgets::faint(ui, "Letters, digits, - and _");
+            }
+        });
+        widgets::text_area(ui, &mut draft.values, "List values, one per line", 4, egui::Id::unique(("tools-list-values", draft.original.clone())));
+        ui.add_space(t.space.stack);
+        ui.horizontal(|ui| {
+            let count = draft.values.lines().filter(|line| !line.trim().is_empty()).count();
+            let ready = !draft.name.trim().is_empty() && count > 0;
+            let response = ui
+                .add_enabled_ui(ready, |ui| widgets::icon_text_button(ui, Icon::Check, "Save list", Variant::Accent))
+                .inner
+                .on_disabled_hover_text("Give it a name and at least one value.");
+            if response.clicked() && app.run(c::WILDCARD_SET, json!({"name": draft.name.trim(), "values": draft.values})).is_some() {
+                if let Some(original) = &draft.original
+                    && !original.eq_ignore_ascii_case(draft.name.trim())
+                {
+                    app.run(c::WILDCARD_DELETE, json!({"name": original}));
+                }
+                close = true;
+            }
+            if widgets::button(ui, "Cancel", Variant::Ghost).clicked() {
+                close = true;
+            }
+            widgets::faint(ui, format!("{count} value(s)"));
+        });
+    });
+    app.tools.list = if close { None } else { Some(draft) };
 }

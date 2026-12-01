@@ -46,19 +46,37 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     spec(LIBRARY_SELECT, "Select images", "Selects library images (what commands act on when given no ids).", "{ids, focus?}", select),
     spec(LIBRARY_RATE, "Rate", "Sets the star rating (0-5) of images.", "{ids?, rating}", set_rating),
     spec(LIBRARY_FAVORITE, "Set favourite", "Marks images as favourites or not.", "{ids?, favorite}", set_favorite),
-    CommandSpec { shortcut: Some("F"), ..spec(LIBRARY_TOGGLE_FAVORITE, "Toggle favourite", "Flips the favourite mark of the selected images.", "{ids?}", toggle_favorite) },
+    CommandSpec {
+        shortcut: Some("F"),
+        ..spec(LIBRARY_TOGGLE_FAVORITE, "Toggle favourite", "Flips the favourite mark of the selected images.", "{ids?}", toggle_favorite)
+    },
     spec(LIBRARY_ADD_TAGS, "Add tags", "Adds tags to images.", "{ids?, tags}", add_tags),
     spec(LIBRARY_REMOVE_TAGS, "Remove tags", "Removes tags from images.", "{ids?, tags}", remove_tags),
     spec(LIBRARY_SET_TITLE, "Set title", "Gives an image a title.", "{id?, title}", set_title),
     spec(LIBRARY_SET_NOTES, "Set notes", "Writes notes on an image.", "{id?, notes}", set_notes),
     // No shortcut here: the window's Delete key goes through a confirmation (ui.library.delete).
     CommandSpec {
-        ..spec(LIBRARY_DELETE, "Delete images", "Removes images from the library and deletes their files. With cloud: true also from the Supermachine gallery.", "{ids?, keepFiles?, cloud?}", delete)
+        ..spec(
+            LIBRARY_DELETE,
+            "Delete images",
+            "Removes images from the library and deletes their files. With cloud: true also from the Supermachine gallery.",
+            "{ids?, keepFiles?, cloud?}",
+            delete,
+        )
     },
     spec(LIBRARY_IMPORT, "Import images", "Copies image files into the library.", "{paths}", import),
-    spec(LIBRARY_EXPORT_ZIP, "Export as ZIP", "Writes the images, a JSON file per image with its settings, and an index into a ZIP file.", "{ids?, path}", export_zip),
+    spec(
+        LIBRARY_EXPORT_ZIP,
+        "Export as ZIP",
+        "Writes the images, a JSON file per image with its settings, and an index into a ZIP file.",
+        "{ids?, path}",
+        export_zip,
+    ),
     spec(LIBRARY_CONTACT_SHEET, "Export contact sheet", "Writes the images as one PNG grid.", "{ids?, path, columns?, cell?}", contact_sheet),
-    CommandSpec { query: true, ..spec(LIBRARY_LINEAGE, "Show family", "The image's ancestors and descendants (upscales, edits, variations).", "{id?}", lineage) },
+    CommandSpec {
+        query: true,
+        ..spec(LIBRARY_LINEAGE, "Show family", "The image's ancestors and descendants (upscales, edits, variations).", "{id?}", lineage)
+    },
     CommandSpec { query: true, ..spec(LIBRARY_TAGS, "List tags", "Every tag with how many images carry it.", "{}", tags) },
 ];
 
@@ -107,7 +125,11 @@ fn select(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
 fn set_rating(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let p = Params::new(LIBRARY_RATE, params);
     let ids = p.images("ids", session)?;
-    let rating = p.opt_u64("rating")?.filter(|rating| *rating <= 5).ok_or(CommandError::BadParam { command: LIBRARY_RATE, name: "rating", expected: "0 to 5" })? as u8;
+    let rating = p.opt_u64("rating")?.filter(|rating| *rating <= 5).ok_or(CommandError::BadParam {
+        command: LIBRARY_RATE,
+        name: "rating",
+        expected: "0 to 5",
+    })? as u8;
     let changed = session.library().set_rating(&ids, rating).map_err(failed)?;
     session.library_changed();
     Ok(json!({ "changed": changed }))
@@ -199,7 +221,11 @@ fn delete(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
                     failures += 1;
                 }
             }
-            if failures > 0 { Err(format!("{failures} image(s) could not be deleted from the cloud gallery.")) } else { Ok(TaskOutput::Done(json!({ "deletedInCloud": remote.len() }))) }
+            if failures > 0 {
+                Err(format!("{failures} image(s) could not be deleted from the cloud gallery."))
+            } else {
+                Ok(TaskOutput::Done(json!({ "deletedInCloud": remote.len() })))
+            }
         });
     }
     Ok(json!({ "deleted": deleted }))

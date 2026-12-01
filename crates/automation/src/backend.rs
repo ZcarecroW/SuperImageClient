@@ -68,7 +68,10 @@ fn engine_error(error: superimage_engine::CommandError) -> BackendError {
 }
 
 fn preview_from(library: &Library, id: i64, max_side: u32) -> Result<(Vec<u8>, String), BackendError> {
-    let image = library.get(ImageId(id)).map_err(|error| BackendError::new("FAILED", error.to_string()))?.ok_or_else(|| BackendError::new("NOT_FOUND", format!("There is no library image #{id}.")))?;
+    let image = library
+        .get(ImageId(id))
+        .map_err(|error| BackendError::new("FAILED", error.to_string()))?
+        .ok_or_else(|| BackendError::new("NOT_FOUND", format!("There is no library image #{id}.")))?;
     let path = library.file_path(&image).to_string_lossy().into_owned();
     if image.is_video() {
         let still = library.thumbnail_rgba(&image).map_err(|error| BackendError::new("FAILED", error.to_string()))?;
@@ -202,7 +205,10 @@ pub fn base64(bytes: &[u8]) -> String {
 /// Resolves a path argument inside the allowed read roots, or refuses.
 pub fn confined(path: &str, roots: &[PathBuf]) -> Result<PathBuf, BackendError> {
     if roots.is_empty() {
-        return Err(BackendError::new("NO_FILE_ACCESS", "Reading files is not allowed for this MCP server (start it with --allow-read <folder>). Use a library id or an https URL."));
+        return Err(BackendError::new(
+            "NO_FILE_ACCESS",
+            "Reading files is not allowed for this MCP server (start it with --allow-read <folder>). Use a library id or an https URL.",
+        ));
     }
     let candidate = std::fs::canonicalize(path).map_err(|_| BackendError::new("NOT_FOUND", format!("{path} does not exist.")))?;
     for root in roots {

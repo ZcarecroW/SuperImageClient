@@ -37,29 +37,82 @@ const fn spec(id: &'static str, label: &'static str, group: &'static str, help: 
 }
 
 pub(crate) const SPECS: &[CommandSpec] = &[
-    CommandSpec { enabled: needs_key, ..spec(MODELS_REFRESH, "Refresh models", "Models", "Loads the model catalog (classic, premium and video models) from Supermachine.", "{}", refresh_models) },
+    CommandSpec {
+        enabled: needs_key,
+        ..spec(
+            MODELS_REFRESH,
+            "Refresh models",
+            "Models",
+            "Loads the model catalog (classic, premium and video models) from Supermachine.",
+            "{}",
+            refresh_models,
+        )
+    },
     CommandSpec {
         query: true,
-        ..spec(MODELS_LIST, "List models", "Models", "The catalog, filtered.", "{kind?: classic|premium|video, category?, text?, favorites?, capability?}", list_models)
+        ..spec(
+            MODELS_LIST,
+            "List models",
+            "Models",
+            "The catalog, filtered.",
+            "{kind?: classic|premium|video, category?, text?, favorites?, capability?}",
+            list_models,
+        )
     },
     CommandSpec { query: true, ..spec(MODELS_GET, "Model details", "Models", "Everything about one model, with your notes.", "{model}", get_model) },
     spec(MODELS_SELECT, "Show model", "Models", "Shows a model in the model browser.", "{model}", select_model),
-    CommandSpec { enabled: needs_key, ..spec(MODELS_LORAS, "Load LoRA styles", "Models", "Loads the LoRA styles a model supports.", "{model?}", loras) },
-    CommandSpec { enabled: needs_key, ..spec(MODELS_CHARACTERS, "Load characters", "Models", "Loads the consistent characters a model supports.", "{model?}", characters) },
+    CommandSpec {
+        enabled: needs_key,
+        ..spec(MODELS_LORAS, "Load LoRA styles", "Models", "Loads the LoRA styles a model supports.", "{model?}", loras)
+    },
+    CommandSpec {
+        enabled: needs_key,
+        ..spec(MODELS_CHARACTERS, "Load characters", "Models", "Loads the consistent characters a model supports.", "{model?}", characters)
+    },
     spec(MODELS_SET_NOTE, "Edit model notes", "Models", "Your own notes and rating (0-5) for a model.", "{model, notes?, rating?}", set_note),
     spec(MODELS_TOGGLE_FAVORITE, "Star model", "Models", "Stars or unstars a model; starred models come first.", "{model}", toggle_favorite),
-    CommandSpec { enabled: needs_key, ..spec(ACCOUNT_REFRESH, "Refresh balance", "Account", "Reloads the account: plan, credits and gems.", "{}", refresh_account) },
-    spec(PROFILE_ADD, "Add account…", "Account", "Adds a Supermachine account (the key goes into the system keychain) and switches to it.", "{name, key}", add_profile),
+    CommandSpec {
+        enabled: needs_key,
+        ..spec(ACCOUNT_REFRESH, "Refresh balance", "Account", "Reloads the account: plan, credits and gems.", "{}", refresh_account)
+    },
+    spec(
+        PROFILE_ADD,
+        "Add account…",
+        "Account",
+        "Adds a Supermachine account (the key goes into the system keychain) and switches to it.",
+        "{name, key}",
+        add_profile,
+    ),
     spec(PROFILE_SET_KEY, "Change API key", "Account", "Replaces the API key of a profile.", "{id?, key}", set_key),
     spec(PROFILE_SWITCH, "Switch account", "Account", "Makes another profile the active one.", "{id}", switch_profile),
     spec(PROFILE_RENAME, "Rename account", "Account", "Renames a profile.", "{id?, name}", rename_profile),
     spec(PROFILE_REMOVE, "Remove account", "Account", "Removes a profile and deletes its key from the keychain.", "{id}", remove_profile),
     CommandSpec { query: true, ..spec(SETTINGS_GET, "Get settings", "Settings", "All preferences.", "{}", get_settings) },
-    spec(SETTINGS_UPDATE, "Change settings", "Settings", "Changes preferences with a JSON merge patch, e.g. {\"budget\": {\"dailyCredits\": 50}}.", "{patch}", update_settings),
-    CommandSpec { query: true, ..spec(STATS_USAGE, "Usage statistics", "Account", "Credits and gems spent per day, model and kind.", "{days?}", usage) },
-    spec(WATCH_ADD, "Add watch folder", "Tools", "Sends every new image in a folder through a tool automatically.", "{path, tool, settings?}", add_watch),
+    spec(
+        SETTINGS_UPDATE,
+        "Change settings",
+        "Settings",
+        "Changes preferences with a JSON merge patch, e.g. {\"budget\": {\"dailyCredits\": 50}}.",
+        "{patch}",
+        update_settings,
+    ),
+    CommandSpec {
+        query: true,
+        ..spec(STATS_USAGE, "Usage statistics", "Account", "Credits and gems spent per day, model and kind.", "{days?}", usage)
+    },
+    spec(
+        WATCH_ADD,
+        "Add watch folder",
+        "Tools",
+        "Sends every new image in a folder through a tool automatically.",
+        "{path, tool, settings?}",
+        add_watch,
+    ),
     spec(WATCH_REMOVE, "Remove watch folder", "Tools", "Stops watching a folder.", "{id}", remove_watch),
-    CommandSpec { query: true, ..spec(SESSION_INSPECT, "Session summary", "Help", "Account, form, queue, selection and spending at a glance.", "{}", inspect) },
+    CommandSpec {
+        query: true,
+        ..spec(SESSION_INSPECT, "Session summary", "Help", "Account, form, queue, selection and spending at a glance.", "{}", inspect)
+    },
 ];
 
 fn failed(error: impl ToString) -> CommandError {
@@ -267,7 +320,8 @@ fn valid_key(command: &'static str, key: &str) -> Result<String, CommandError> {
 fn add_profile(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let p = Params::new(PROFILE_ADD, params);
     let key = valid_key(PROFILE_ADD, &p.str("key")?)?;
-    let name = p.opt_str("name")?.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| format!("Account {}", session.settings.profiles.len() + 1));
+    let name =
+        p.opt_str("name")?.filter(|name| !name.trim().is_empty()).unwrap_or_else(|| format!("Account {}", session.settings.profiles.len() + 1));
     let id = superimage_platform::random_id();
     session.services.keys.set(&id, &key).map_err(|error| CommandError::Failed(format!("Couldn't store the key: {error}")))?;
     let mut settings = session.settings.clone();
@@ -284,7 +338,11 @@ fn add_profile(session: &mut Session, params: &Value) -> Result<Value, CommandEr
 
 fn profile_id(session: &Session, p: &Params<'_>) -> Result<String, CommandError> {
     let id = p.opt_str("id")?.unwrap_or_else(|| session.active_profile_id());
-    if session.settings.profiles.iter().any(|profile| profile.id == id) { Ok(id) } else { Err(CommandError::NotFound(format!("There is no profile \"{id}\"."))) }
+    if session.settings.profiles.iter().any(|profile| profile.id == id) {
+        Ok(id)
+    } else {
+        Err(CommandError::NotFound(format!("There is no profile \"{id}\".")))
+    }
 }
 
 fn set_key(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
@@ -354,7 +412,8 @@ fn update_settings(session: &mut Session, params: &Value) -> Result<Value, Comma
     if patch.get("profiles").is_some() {
         return Err(CommandError::BadParam { command: SETTINGS_UPDATE, name: "patch.profiles", expected: "profile.* commands instead" });
     }
-    let settings: Settings = session.settings.patched(&patch).map_err(|error| CommandError::Failed(format!("The settings change was not applied: {error}")))?;
+    let settings: Settings =
+        session.settings.patched(&patch).map_err(|error| CommandError::Failed(format!("The settings change was not applied: {error}")))?;
     session.set_settings(settings);
     Ok(serde_json::to_value(session.settings()).unwrap_or_default())
 }
@@ -373,10 +432,17 @@ fn add_watch(session: &mut Session, params: &Value) -> Result<Value, CommandErro
     if !std::path::Path::new(&path).is_dir() {
         return Err(CommandError::Failed(format!("{path} is not a folder.")));
     }
-    let tool: ToolKind = serde_json::from_value(Value::from(p.str("tool")?))
-        .map_err(|_| CommandError::BadParam { command: WATCH_ADD, name: "tool", expected: "upscale, removeBackground, instruct or fluxImg2Img" })?;
+    let tool: ToolKind = serde_json::from_value(Value::from(p.str("tool")?)).map_err(|_| CommandError::BadParam {
+        command: WATCH_ADD,
+        name: "tool",
+        expected: "upscale, removeBackground, instruct or fluxImg2Img",
+    })?;
     if matches!(tool, ToolKind::FaceSwap | ToolKind::ImageToPrompt) {
-        return Err(CommandError::BadParam { command: WATCH_ADD, name: "tool", expected: "a tool that needs one image (not face swap or image to prompt)" });
+        return Err(CommandError::BadParam {
+            command: WATCH_ADD,
+            name: "tool",
+            expected: "a tool that needs one image (not face swap or image to prompt)",
+        });
     }
     let settings = p.get("settings").and_then(Value::as_object).cloned().unwrap_or_default();
     let id = superimage_platform::random_id();
