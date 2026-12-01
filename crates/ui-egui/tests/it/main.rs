@@ -188,11 +188,15 @@ fn undo_takes_back_and_both_redo_shortcuts_put_it_back() {
     harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
     harness.run();
     assert_eq!(prompt(&harness), "first");
-    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Y);
-    harness.run();
-    assert_eq!(prompt(&harness), "second", "Ctrl+Y redoes");
-    harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
-    harness.run();
+    // Ctrl+Y is the Windows and Linux habit; macOS has only Cmd+Shift+Z.
+    if !cfg!(target_os = "macos") {
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Y);
+        harness.run();
+        assert_eq!(prompt(&harness), "second", "Ctrl+Y redoes");
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+        harness.run();
+        assert_eq!(prompt(&harness), "first");
+    }
     harness.key_press_modifiers(egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, egui::Key::Z);
     harness.run();
     assert_eq!(prompt(&harness), "second", "Ctrl+Shift+Z redoes");
