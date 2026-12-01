@@ -4,7 +4,7 @@
   you pass the same -d values).
 
   Schema: http://wixtoolset.org/schemas/v4/wxs is the namespace of WiX v4, v5, v6 and v7 alike.
-  The UI namespace needs the WixToolset.UI.wixext extension (`wix extension add`, `-ext`).
+  The dialogs come from the WixToolset.UI.wixext extension (`wix extension add`, `-ext`).
 
   Per-user install into %LOCALAPPDATA%\Programs\SuperImage Studio: no UAC prompt, so the in-app
   updater can run the next MSI without elevation. Both exes share that folder, and the folder is
@@ -14,12 +14,15 @@
     Version     numeric MSI version major.minor.patch, at most 255.255.65535
     BinDir      folder holding superimage.exe and superimage-cli.exe
     IconFile    superimage.ico (Add/Remove Programs icon)
-    LicenseRtf  the licence as RTF, shown by WixUI_Minimal
+    LicenseRtf  the licence as RTF, shown on the first page
+
+  Public properties (msiexec /i … NAME=value):
+    DESKTOPSHORTCUT  1 puts a shortcut on the desktop, 0 does not. Unset, the installer offers it
+                     ticked on a first install and as chosen last time on an upgrade.
 
   NEVER change the UpgradeCode: a new MSI finds and replaces the installed one through it.
 -->
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
-     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="SuperImage Studio"
            Manufacturer="SuperImage Studio contributors"
            Version="$(var.Version)"
@@ -42,10 +45,83 @@
     <Property Id="ARPHELPLINK" Value="https://github.com/ZcarecroW/SuperImageClient/issues" />
     <Property Id="ARPURLUPDATEINFO" Value="https://github.com/ZcarecroW/SuperImageClient/releases" />
 
-    <!-- WixUI_Minimal: one licence page, then install. It already sets ARPNOMODIFY (defining it
-         here again fails with WIX0091). -->
-    <ui:WixUI Id="WixUI_Minimal" />
-    <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+    <!-- The desktop shortcut is offered on the first page and remembered for upgrades (the in-app
+         updater starts the next MSI with its UI, so the page shows the earlier choice). Before
+         AppSearch the old product is still installed: InstallDir says it was, DesktopShortcut
+         says it had the shortcut. Ticked by default only on a first install. -->
+    <Property Id="PREVIOUSINSTALLDIR">
+      <RegistrySearch Id="FindPreviousInstall" Root="HKCU" Key="Software\SuperImage Studio\Installer" Name="InstallDir" Type="raw" />
+    </Property>
+    <Property Id="PREVIOUSDESKTOPSHORTCUT">
+      <RegistrySearch Id="FindPreviousDesktopShortcut" Root="HKCU" Key="Software\SuperImage Studio\Installer" Name="DesktopShortcut" Type="raw" />
+    </Property>
+    <SetProperty Id="DESKTOPSHORTCUT" Value="1" After="AppSearch" Sequence="first"
+                 Condition="NOT DESKTOPSHORTCUT AND (NOT PREVIOUSINSTALLDIR OR PREVIOUSDESKTOPSHORTCUT)" />
+    <Property Id="DESKTOPSHORTCUT" Secure="yes" />
+
+    <!-- WixUI_Minimal with its licence page replaced by WelcomeShortcutDlg below: the same page,
+         plus the desktop shortcut checkbox. The rest is WixUI_Minimal of WiX v5 as it is. -->
+    <UI Id="SuperImageUI">
+      <TextStyle Id="WixUI_Font_Normal" FaceName="Tahoma" Size="8" />
+      <TextStyle Id="WixUI_Font_Bigger" FaceName="Tahoma" Size="12" />
+      <TextStyle Id="WixUI_Font_Title" FaceName="Tahoma" Size="9" Bold="yes" />
+      <Property Id="DefaultUIFont" Value="WixUI_Font_Normal" />
+      <!-- WixUI_Minimal sets it too: no Change button in Installed apps. -->
+      <Property Id="ARPNOMODIFY" Value="1" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="PrepareDlg" />
+      <DialogRef Id="ProgressDlg" />
+      <DialogRef Id="ResumeDlg" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="WelcomeDlg" />
+
+      <Publish Dialog="ExitDialog" Control="Finish" Event="EndDialog" Value="Return" Order="999" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceWelcomeDlg" Control="Next" Event="NewDialog" Value="MaintenanceTypeDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RepairButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="RemoveButton" Event="NewDialog" Value="VerifyReadyDlg" />
+      <Publish Dialog="MaintenanceTypeDlg" Control="Back" Event="NewDialog" Value="MaintenanceWelcomeDlg" />
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="VerifyReadyDlg" Condition="Installed AND PATCH" />
+      <Publish Dialog="VerifyReadyDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="Installed AND PATCH" />
+
+      <!-- WelcomeEulaDlg of WiX v5 with a shorter licence box and the shortcut checkbox under the
+           licence checkbox. PrintEula prints the control named LicenseText: keep that name. -->
+      <Dialog Id="WelcomeShortcutDlg" Width="370" Height="270" Title="!(loc.WelcomeEulaDlg_Title)">
+        <Control Id="Bitmap" Type="Bitmap" X="0" Y="0" Width="370" Height="234" TabSkip="no" Text="!(loc.WelcomeEulaDlgBitmap)" />
+        <Control Id="Title" Type="Text" X="130" Y="6" Width="225" Height="30" Transparent="yes" NoPrefix="yes" Text="!(loc.WelcomeEulaDlgTitle)" />
+        <Control Id="BottomLine" Type="Line" X="0" Y="234" Width="370" Height="0" />
+        <Control Id="LicenseText" Type="ScrollableText" X="130" Y="36" Width="226" Height="148" Sunken="yes" TabSkip="no">
+          <Text SourceFile="$(var.LicenseRtf)" />
+        </Control>
+        <Control Id="LicenseAcceptedCheckBox" Type="CheckBox" X="130" Y="190" Width="226" Height="17" CheckBoxValue="1" Property="LicenseAccepted" Text="!(loc.WelcomeEulaDlgLicenseAcceptedCheckBox)" />
+        <Control Id="DesktopShortcutCheckBox" Type="CheckBox" X="130" Y="209" Width="226" Height="17" CheckBoxValue="1" Property="DESKTOPSHORTCUT" Text="Create a &amp;desktop shortcut" />
+        <Control Id="Print" Type="PushButton" X="88" Y="243" Width="56" Height="17" Text="!(loc.WixUIPrint)">
+          <Publish Event="DoAction" Value="WixUIPrintEula_X64" />
+        </Control>
+        <Control Id="Back" Type="PushButton" X="156" Y="243" Width="56" Height="17" Disabled="yes" Text="!(loc.WixUIBack)" />
+        <Control Id="Install" Type="PushButton" ElevationShield="no" X="212" Y="243" Width="80" Height="17" Default="yes" Text="!(loc.WelcomeEulaDlgInstall)" DisableCondition="LicenseAccepted &lt;&gt; &quot;1&quot;" EnableCondition="LicenseAccepted = &quot;1&quot;">
+          <Publish Event="SpawnWaitDialog" Value="WaitForCostingDlg" Condition="!(wix.WixUICostingPopupOptOut) OR CostingComplete = 1" />
+          <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace &lt;&gt; 1" />
+          <Publish Event="SpawnDialog" Value="OutOfRbDiskDlg" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND (PROMPTROLLBACKCOST=&quot;P&quot; OR NOT PROMPTROLLBACKCOST)" />
+          <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND PROMPTROLLBACKCOST=&quot;D&quot;" />
+          <Publish Event="EnableRollback" Value="False" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND PROMPTROLLBACKCOST=&quot;D&quot;" />
+          <Publish Event="SpawnDialog" Value="OutOfDiskDlg" Condition="(OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 1) OR (OutOfDiskSpace = 1 AND PROMPTROLLBACKCOST=&quot;F&quot;)" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="!(loc.WixUICancel)">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <InstallUISequence>
+        <Show Dialog="WelcomeShortcutDlg" Before="ProgressDlg" Condition="NOT Installed" />
+        <Show Dialog="override WelcomeDlg" Before="WelcomeShortcutDlg" Condition="Installed AND PATCH" />
+      </InstallUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
@@ -57,7 +133,7 @@
          user-profile folders are removed on uninstall (ICE64). The values double as the marker
          the in-app updater reads to tell an MSI install from the portable zip.
          A component holding a file AND a registry KeyPath cannot get a generated GUID (WIX0230),
-         so these two carry fixed GUIDs: keep them as long as the component keeps its KeyPath. -->
+         so these carry fixed GUIDs: keep them as long as the component keeps its KeyPath. -->
     <ComponentGroup Id="AppFiles" Directory="INSTALLFOLDER">
       <Component Id="GuiExe" Guid="2EEB4C49-194C-4F45-86D9-2FC5D467F887">
         <File Id="SuperImageExe" Source="$(var.BinDir)\superimage.exe" />
@@ -77,9 +153,19 @@
              effect in terminals started after the install. -->
         <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" Permanent="no" System="no" />
       </Component>
+      <!-- Optional desktop shortcut. Its target is a path, not [#SuperImageExe], because the exe
+           belongs to another component (ICE69); the shortcut takes the exe's icon. Its KeyPath is
+           the DesktopShortcut value the next install reads (see PREVIOUSDESKTOPSHORTCUT). -->
+      <Component Id="DesktopShortcut" Directory="DesktopFolder" Guid="56E69953-A1C8-46E8-9D20-C7C7B28AE8BE" Condition="DESKTOPSHORTCUT = 1">
+        <Shortcut Id="DesktopAppShortcut" Name="SuperImage Studio" Description="SuperImage Studio" Target="[INSTALLFOLDER]superimage.exe" WorkingDirectory="INSTALLFOLDER">
+          <ShortcutProperty Key="System.AppUserModel.ID" Value="io.github.zcarecrow.superimage" />
+        </Shortcut>
+        <RegistryValue Root="HKCU" Key="Software\SuperImage Studio\Installer" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
     </ComponentGroup>
 
     <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
 
     <Feature Id="Main" Title="SuperImage Studio">
       <ComponentGroupRef Id="AppFiles" />

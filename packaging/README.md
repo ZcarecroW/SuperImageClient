@@ -23,7 +23,7 @@ Before the first release:
 
 | File | Platform | What |
 |---|---|---|
-| `superimage-<v>-windows-x64.msi` | Windows 10/11 x64 | Per-user installer: `%LOCALAPPDATA%\Programs\SuperImage Studio`, Start Menu entry, folder added to the user's `PATH` for `superimage-cli`. No admin rights needed. |
+| `superimage-<v>-windows-x64.msi` | Windows 10/11 x64 | Per-user installer: `%LOCALAPPDATA%\Programs\SuperImage Studio`, Start Menu entry, folder added to the user's `PATH` for `superimage-cli`. The first page offers a desktop shortcut (ticked on a first install, as chosen before on an upgrade; `msiexec /i … DESKTOPSHORTCUT=0` or `=1` without the UI). No admin rights needed. |
 | `superimage-<v>-windows-x64-portable.zip` | Windows x64 | Both exes and the licence in one folder. |
 | `superimage-<v>-macos-universal.dmg` | macOS 11+, Apple Silicon and Intel | `SuperImage Studio.app` (the CLI is inside too: `Contents/MacOS/superimage-cli`). |
 | `superimage-cli-<v>-macos-universal.zip` | macOS 11+ | The CLI on its own. |

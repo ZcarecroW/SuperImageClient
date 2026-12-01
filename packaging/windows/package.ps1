@@ -54,14 +54,19 @@ function Get-MsiVersion([string] $SemVer) {
     "$major.$minor.$patch"
 }
 
-# Plain text to a minimal RTF document for the WixUI licence page.
+# Plain text to a minimal RTF document for the licence page. The text is wrapped at 70-odd
+# columns for a terminal; the page's box is narrower, so each paragraph (lines up to a blank
+# line) is joined into one line and the box wraps it, in the dialogs' own typeface.
 function ConvertTo-Rtf([string] $Text) {
-    $escaped = $Text.Replace('\', '\\').Replace('{', '\{').Replace('}', '\}')
+    $paragraphs = $Text.Replace("`r`n", "`n").Trim() -split '\n[ \t]*\n' | ForEach-Object {
+        (($_ -split '\n' | ForEach-Object { $_.Trim() }) -join ' ') -replace ' {2,}', ' '
+    }
+    $escaped = ($paragraphs -join "`n").Replace('\', '\\').Replace('{', '\{').Replace('}', '\}')
     $escaped = [regex]::Replace($escaped, '[^\x00-\x7F]', {
             param($m) $code = [int][char]$m.Value; if ($code -gt 32767) { $code -= 65536 }; '\u{0}?' -f $code
         })
-    $escaped = $escaped.Replace("`r`n", "`n").Replace("`n", "\par`r`n")
-    "{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fmodern Consolas;}}\f0\fs18`r`n$escaped}"
+    $escaped = $escaped.Replace("`n", "\par\par`r`n")
+    "{\rtf1\ansi\ansicpg1252\deff0{\fonttbl{\f0\fswiss Segoe UI;}}\f0\fs16`r`n$escaped\par}"
 }
 
 Push-Location $Root
