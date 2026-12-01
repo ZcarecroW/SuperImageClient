@@ -119,3 +119,19 @@ fn harness(session: Session) -> Harness<'static, App> {
     harness.run();
     harness
 }
+
+/// Runs frames until no background task is left, at most a few seconds. Tasks the app starts
+/// on its own (the account, the Claude check) finish at any moment and each asks for a frame, so
+/// a frame that does not come to rest is retried instead of failing the test.
+fn settle(harness: &mut Harness<'static, App>) {
+    let start = std::time::Instant::now();
+    loop {
+        let _ = harness.try_run();
+        let busy = harness.state().session.tasks().any(|task| task.outcome.is_none());
+        if !busy || start.elapsed() > std::time::Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    harness.run_steps(2);
+}

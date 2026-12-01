@@ -120,8 +120,9 @@ pub struct Session {
 
 impl Session {
     /// Opens the session: settings, workspace, cached catalog, the saved queue; starts the runner.
-    pub fn open(services: Services) -> Session {
+    pub fn open(mut services: Services) -> Session {
         let (events_tx, events_rx) = std::sync::mpsc::channel();
+        services.claude = Arc::new(services::Metered { inner: services.claude.clone(), events: events_tx.clone() });
         let settings = if services.persist { load_settings(&services.config_dir) } else { Settings::default() };
         let workspace = if services.persist { load_workspace(&services.data_dir) } else { Workspace::default() };
         let shared = Arc::new(Shared::new());
@@ -615,6 +616,7 @@ impl Session {
             Event::LibraryChanged => self.library_changed(),
             Event::Task { id, result } => self.task_finished(id, result),
             Event::Stream(event) => self.claude.director.log.push(event),
+            Event::ClaudeSpent(cost) => self.claude.cost_usd += cost,
             Event::WatchFound { folder, path } => commands::watch_found(self, &folder, path),
         }
     }

@@ -241,6 +241,27 @@ fn claude_ideas_land_in_the_state_and_one_can_be_used_in_the_form() {
 }
 
 #[test]
+fn what_claude_costs_adds_up_over_the_session() {
+    let mut fixture = fixture();
+    let answer = |cost: f64| superimage_claude::ClaudeResponse {
+        structured: Some(json!({"prompts": [{"title": "Fox", "prompt": "a fox", "negativePrompt": ""}]})),
+        cost_usd: cost,
+        ..superimage_claude::ClaudeResponse::default()
+    };
+    fixture.claude.push(Ok(answer(0.012)));
+    fixture.claude.push(Ok(answer(0.003)));
+    let session = &mut fixture.session;
+    assert!(session.claude().cost_usd.abs() < f64::EPSILON);
+    session.execute(c::CLAUDE_IDEAS, &json!({"idea": "fox"})).unwrap();
+    settle(session);
+    let first = session.claude().cost_usd;
+    assert!((first - 0.012).abs() < 1e-9, "the first answer is counted: {first}");
+    session.execute(c::CLAUDE_IDEAS, &json!({"idea": "fox again"})).unwrap();
+    settle(session);
+    assert!((session.claude().cost_usd - 0.015).abs() < 1e-9, "the second adds to the first");
+}
+
+#[test]
 fn jobs_saved_by_one_session_come_back_held_in_the_next() {
     let dir = temp_dir();
     let api = Arc::new(MockApi::new());

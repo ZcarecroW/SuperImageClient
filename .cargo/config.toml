@@ -1,2 +1,12 @@
 [alias]
 xtask = "run --quiet --package xtask --"
+
+# Link the C runtime statically on Windows so the exes run without the VC++ redistributable
+# (the MSI and the portable zip ship no vcruntime DLL). Kept here rather than in RUSTFLAGS so
+# local, CI and release builds share one configuration and one cache: a RUSTFLAGS variable
+# would replace these flags, not add to them.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

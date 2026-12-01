@@ -586,11 +586,18 @@ fn card(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, model: &M
     if response.has_focus() {
         painter.rect_stroke(rect, CornerRadius::ZERO, Stroke::new(FOCUS, t.line.focus), egui::StrokeKind::Inside);
     }
-    // Text part.
+    // Text part: title with my rating as dots at its right, then kind and price, then the
+    // capabilities that fit (the rest behind "+N").
     let info = Rect::from_min_max(pos2(rect.left(), picture.bottom()), rect.max).shrink(CARD_PAD);
-    let title = widgets::elided(ui, &model.title, FontId::new(t.font.title, theme::semibold()), t.text.normal, info.width());
+    let rating = note_of(page, &model.id).rating;
+    let dots = if rating == 0 { 0.0 } else { f32::from(rating) * DOT_STEP + t.space.inline };
+    let title = widgets::elided(ui, &model.title, FontId::new(t.font.title, theme::semibold()), t.text.normal, info.width() - dots);
     let title_height = title.size().y;
     ui.painter().galley(info.min, title, t.text.normal);
+    for star in 0..rating {
+        let center = pos2(info.right() - f32::from(rating - 1 - star) * DOT_STEP - DOT_RADIUS, info.top() + title_height / 2.0);
+        ui.painter().circle_filled(center, DOT_RADIUS, t.status.badge);
+    }
     let mut child = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(Rect::from_min_max(pos2(info.left(), info.top() + title_height + t.space.inline), info.max))
@@ -607,15 +614,26 @@ fn card(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, model: &M
         }
     });
     child.horizontal(|ui| {
-        for capability in Capability::ALL.into_iter().filter(|capability| capability.of(&model.capabilities)) {
+        let all: Vec<Capability> = Capability::ALL.into_iter().filter(|capability| capability.of(&model.capabilities)).collect();
+        let gap = ui.spacing().item_spacing.x;
+        let mut used = 0.0;
+        let mut shown = 0;
+        for (index, capability) in all.iter().enumerate() {
+            let width = widgets::badge_width(ui, capability.label());
+            let rest = all.len() - index - 1;
+            let reserve = if rest > 0 { gap + widgets::badge_width(ui, &format!("+{rest}")) } else { 0.0 };
+            if used + width + reserve > info.width() {
+                break;
+            }
             widgets::badge(ui, capability.label(), t.text.faint).on_hover_text(capability.explain());
+            used += width + gap;
+            shown += 1;
+        }
+        if shown < all.len() {
+            let hidden: Vec<&str> = all[shown..].iter().map(|capability| capability.explain()).collect();
+            widgets::badge(ui, &format!("+{}", all.len() - shown), t.text.faint).on_hover_text(hidden.join("\n"));
         }
     });
-    let rating = note_of(page, &model.id).rating;
-    for star in 0..rating {
-        let center = pos2(info.right() - f32::from(rating - 1 - star) * DOT_STEP - DOT_RADIUS, info.bottom() - DOT_RADIUS);
-        ui.painter().circle_filled(center, DOT_RADIUS, t.status.badge);
-    }
     // Controls over the picture.
     let starred = app.session.settings().favorite_models.contains(&model.id.0);
     let star_rect = Rect::from_min_size(pos2(picture.right() - CARD_INSET - STAR_SIDE, picture.top() + CARD_INSET), vec2(STAR_SIDE, STAR_SIDE));

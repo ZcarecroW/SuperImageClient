@@ -318,7 +318,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         });
     egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.background).inner_margin(Margin::same(t.space.pad_panel as i8))).show(ui, |ui| {
         egui::ScrollArea::vertical().id_salt("tools-body").auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_max_width(CONTENT_MAX);
+            ui.set_max_width(ui.available_width().min(CONTENT_MAX));
             match app.tools.view {
                 View::Tool => tool_view(app, ui, &t),
                 View::Watch => watch_view(app, ui, &t),

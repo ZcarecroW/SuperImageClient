@@ -1,6 +1,6 @@
 //! The Library page, driven through the accessibility tree.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use egui::accesskit::Role;
 use egui_kittest::Harness;
@@ -15,18 +15,7 @@ use superimage_ui_egui::{App, UiState};
 use super::fixture::with_images;
 use super::harness;
 
-/// Runs frames until no background task is left (folders, listings), at most a few seconds.
-pub fn settle(harness: &mut Harness<'static, App>) {
-    let start = Instant::now();
-    loop {
-        harness.run();
-        if !harness.state().session.tasks().any(|task| task.outcome.is_none()) || start.elapsed() > Duration::from_secs(5) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    harness.run_steps(2);
-}
+use super::settle;
 
 fn tiles(harness: &Harness<'static, App>) -> usize {
     harness.query_all(By::new().role(Role::ListBoxOption)).count()
@@ -61,9 +50,9 @@ fn searching_narrows_the_grid_to_the_matching_pictures() {
     harness.state_mut().run(c::LIBRARY_SET_TITLE, json!({"id": first.0, "title": "Zebra crossing"}));
     harness.run_steps(2);
     assert_eq!(tiles(&harness), 3, "every picture is shown before searching");
-    harness.get_by_label("Search prompts, titles, tags and notes").focus();
+    harness.get_by_label("Search prompts, titles, tags, notes").focus();
     harness.run();
-    harness.get_by_label("Search prompts, titles, tags and notes").type_text("zebra");
+    harness.get_by_label("Search prompts, titles, tags, notes").type_text("zebra");
     harness.run_steps(3);
     assert_eq!(tiles(&harness), 1, "only the picture with the word is left");
     harness.get_by_label("Zebra crossing");

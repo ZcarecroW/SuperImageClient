@@ -8,7 +8,7 @@ use superimage_core::grid::AxisKind;
 use superimage_core::remote::{FieldKind, Model, ModelKind, SchemaField};
 use superimage_core::request::{CONTROLNET_TYPES, SAMPLERS};
 use superimage_core::wildcards::WildcardMode;
-use superimage_core::{ClaudeTask, ComposeMode, Draft, JobState, LibraryImage, LibraryQuery, now_millis};
+use superimage_core::{ClaudeTask, ComposeMode, Draft, JobState, LibraryImage, LibraryQuery};
 use superimage_engine::commands as c;
 use superimage_engine::{NoticeKind, TaskKind};
 
@@ -969,6 +969,7 @@ fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
         }
     }
     ui.add_space(6.0);
+    let mut cost_fits = true;
     ui.horizontal(|ui| {
         if classic
             && widgets::chip(ui, "Avoid", app.create.negative_open).on_hover_text("Negative prompt: what should not be in the picture").clicked()
@@ -995,9 +996,16 @@ fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
             if response.clicked() {
                 app.run(c::GENERATE_RUN, json!({}));
             }
-            cost_line(app, ui, t);
+            cost_fits = cost_line(app, ui, t);
         });
     });
+    if !cost_fits {
+        // A narrow window: the price goes on a row of its own under the buttons.
+        let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+            cost_line(app, ui, t);
+        });
+    }
 }
 
 fn claude_buttons(app: &mut App, ui: &mut Ui, t: &Tokens) {
@@ -1155,8 +1163,10 @@ fn snippets_panel(app: &mut App, ui: &mut Ui, t: &Tokens) {
     ui.separator();
 }
 
-/// "≈ 6 credits · 4 images", from `generate.estimate`, cached per form revision.
-fn cost_line(app: &mut App, ui: &mut Ui, t: &Tokens) {
+/// "≈ 6 credits · 4 images", from `generate.estimate`, cached per form revision. Returns false
+/// (and draws nothing) when the row has no room for the whole line: the caller then gives it a
+/// row of its own, because the price must always be readable.
+fn cost_line(app: &mut App, ui: &mut Ui, t: &Tokens) -> bool {
     let key = (app.session.revision(), app.session.catalog().fetched_at);
     if app.create.estimate.as_ref().is_none_or(|(revision, fetched, _)| (*revision, *fetched) != key) {
         let line = match app.session.execute(c::GENERATE_ESTIMATE, &json!({})) {
@@ -1174,16 +1184,19 @@ fn cost_line(app: &mut App, ui: &mut Ui, t: &Tokens) {
         };
         app.create.estimate = Some((key.0, key.1, line));
     }
-    match app.create.estimate.as_ref().map(|(_, _, line)| line.clone()) {
-        Some(Ok(line)) => {
-            widgets::mono(ui, line).on_hover_text("Price from the model's list. Supermachine charges when the job is accepted.");
-        }
-        Some(Err(error)) => {
-            ui.label(RichText::new(error).size(t.font.caption).color(t.status.warn.fg));
-        }
-        None => {}
+    let (text, font, ink) = match app.create.estimate.as_ref().map(|(_, _, line)| line.clone()) {
+        Some(Ok(line)) => (line, egui::FontId::new(t.font.mono, egui::FontFamily::Monospace), t.text.muted),
+        Some(Err(error)) => (error, egui::FontId::new(t.font.caption, egui::FontFamily::Proportional), t.status.warn.fg),
+        None => return true,
+    };
+    let width = ui.painter().layout_no_wrap(text.clone(), font.clone(), ink).size().x;
+    if width > ui.available_width() {
+        return false;
     }
-    let _ = now_millis;
+    if let Some(response) = widgets::fitted(ui, &text, font, ink) {
+        response.on_hover_text("Price from the model's list. Supermachine charges when the job is accepted.");
+    }
+    true
 }
 
 // --- Model picker --------------------------------------------------------------------------------

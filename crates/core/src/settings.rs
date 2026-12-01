@@ -194,13 +194,11 @@ pub struct LibrarySettings {
     pub embed_metadata: bool,
     /// Longest side of a thumbnail, in pixels.
     pub thumbnail_size: u32,
-    /// Download every result automatically.
-    pub auto_download: bool,
 }
 
 impl Default for LibrarySettings {
     fn default() -> Self {
-        Self { dir: String::new(), embed_metadata: true, thumbnail_size: 384, auto_download: true }
+        Self { dir: String::new(), embed_metadata: true, thumbnail_size: 384 }
     }
 }
 

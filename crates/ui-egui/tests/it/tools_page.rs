@@ -5,7 +5,7 @@ use superimage_core::{ImageRef, JobRequest, JobState, ToolKind};
 use superimage_ui_egui::app::Page;
 
 use super::fixture;
-use super::queue_page::settle;
+use super::settle;
 
 /// The tool and factor of the newest job, and its input image.
 fn last_upscale(harness: &egui_kittest::Harness<'static, superimage_ui_egui::App>) -> (ToolKind, Option<f64>, ImageRef) {

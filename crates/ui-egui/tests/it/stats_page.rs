@@ -5,7 +5,7 @@ use superimage_core::cost::amount;
 use superimage_ui_egui::app::Page;
 
 use super::fixture;
-use super::queue_page::settle;
+use super::settle;
 
 #[test]
 fn the_usage_page_shows_the_credits_the_generation_spent() {

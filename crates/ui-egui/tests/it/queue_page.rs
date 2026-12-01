@@ -10,16 +10,7 @@ use super::fixture;
 
 type Harness = egui_kittest::Harness<'static, superimage_ui_egui::App>;
 
-/// Runs until the window is still. Background tasks the app starts (the account, the Claude
-/// check) may finish at any moment and ask for a frame each, so a busy machine gets a few tries.
-pub(super) fn settle(harness: &mut Harness) {
-    for _ in 0..5 {
-        if harness.try_run().is_ok() {
-            return;
-        }
-    }
-    harness.run();
-}
+use super::settle;
 
 fn step(harness: &mut Harness, times: usize) {
     for _ in 0..times {

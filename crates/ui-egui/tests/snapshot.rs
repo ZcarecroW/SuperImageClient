@@ -13,7 +13,9 @@ use superimage_ui_egui::theme::Appearance;
 use superimage_ui_egui::{App, UiState};
 
 fn render(page: Page, appearance: Appearance, size: [f32; 2], ppp: f32, images: usize, path: &std::path::Path) {
-    let session = fixture::with_images(images);
+    let mut session = fixture::with_images(images);
+    // The fixture's "Ready" toast would cover the top right of every page.
+    session.take_notices();
     let ui = UiState { appearance, page, welcomed: true, ..UiState::default() };
     let mut harness = Harness::builder()
         .with_context_setup(superimage_ui_egui::theme::install_fonts)
@@ -38,11 +40,21 @@ fn window_states() {
     };
     std::fs::create_dir_all(&dir).unwrap();
     let window = [1440.0, 900.0];
+    // `SUPERIMAGE_SNAPSHOT_PAGES=library,models` renders only those pages.
+    let only = std::env::var("SUPERIMAGE_SNAPSHOT_PAGES").unwrap_or_default().to_lowercase();
     for page in Page::ALL {
-        render(page, Appearance::Dark, window, 1.0, 4, &dir.join(format!("{}-dark.png", page.label().to_lowercase())));
+        let name = page.label().to_lowercase();
+        if !only.is_empty() && !only.split(',').any(|wanted| wanted.trim() == name) {
+            continue;
+        }
+        render(page, Appearance::Dark, window, 1.0, 4, &dir.join(format!("{name}-dark.png")));
+        render(page, Appearance::Light, window, 1.0, 4, &dir.join(format!("{name}-light.png")));
+        // The smallest window the app allows, and a 1280 × 800 laptop at 150 %.
+        render(page, Appearance::Dark, [960.0, 600.0], 1.0, 4, &dir.join(format!("{name}-minimum.png")));
+        render(page, Appearance::Dark, [1280.0, 800.0], 1.5, 4, &dir.join(format!("{name}-150.png")));
     }
-    render(Page::Create, Appearance::Light, window, 1.0, 4, &dir.join("create-light.png"));
-    render(Page::Create, Appearance::Dark, window, 1.0, 0, &dir.join("create-empty.png"));
-    render(Page::Create, Appearance::Dark, [960.0, 600.0], 1.0, 4, &dir.join("create-minimum.png"));
-    render(Page::Create, Appearance::Dark, window, 1.5, 4, &dir.join("create-150.png"));
+    if only.is_empty() {
+        render(Page::Create, Appearance::Dark, window, 1.0, 0, &dir.join("create-empty.png"));
+        render(Page::Library, Appearance::Dark, window, 1.0, 0, &dir.join("library-empty.png"));
+    }
 }

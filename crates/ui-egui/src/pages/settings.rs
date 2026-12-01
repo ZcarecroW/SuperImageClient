@@ -680,14 +680,6 @@ fn library(app: &mut App, ui: &mut Ui, t: &Tokens) {
     if let Some(on) = switch(ui, settings.embed_metadata, "Write the settings into each picture", Some(help)) {
         patch(app, json!({"library": {"embedMetadata": on}}));
     }
-    ui.add_enabled_ui(false, |ui| {
-        switch(
-            ui,
-            true,
-            "Download every result",
-            Some("Every finished picture is saved into the library at once. This version always does that; turning it off is not available yet."),
-        );
-    });
     let slide = Slide {
         key: "thumbnail",
         label: "Thumbnails",

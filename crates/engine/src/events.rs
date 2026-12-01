@@ -29,6 +29,8 @@ pub(crate) enum Event {
         result: Result<TaskOutput, String>,
     },
     Stream(StreamEvent),
+    /// A Claude request finished and cost this much (US dollars, as the CLI reports it).
+    ClaudeSpent(f64),
     WatchFound {
         folder: String,
         path: PathBuf,

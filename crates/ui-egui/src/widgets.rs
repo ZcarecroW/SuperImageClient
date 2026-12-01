@@ -255,11 +255,20 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
 }
 
 /// A small coloured tag: "NEW", a price, a capability.
+/// Room a badge's text takes around it: horizontal, vertical.
+const BADGE_PAD: egui::Vec2 = vec2(10.0, 6.0);
+
+/// The width [`badge`] will take for `text`, to decide what fits before drawing.
+pub fn badge_width(ui: &Ui, text: &str) -> f32 {
+    let tokens = Tokens::get(ui.ctx());
+    ui.painter().layout_job(hud_job(text, &tokens, Color32::PLACEHOLDER)).size().x + BADGE_PAD.x
+}
+
 pub fn badge(ui: &mut Ui, text: &str, color: Color32) -> Response {
     let tokens = Tokens::get(ui.ctx());
     let job = hud_job(text, &tokens, color);
     let galley = ui.painter().layout_job(job);
-    let size = galley.size() + vec2(10.0, 6.0);
+    let size = galley.size() + BADGE_PAD;
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     ui.painter().rect_stroke(rect, CornerRadius::same(tokens.radius.control), Stroke::new(1.0, color.gamma_multiply(0.6)), egui::StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, color);
@@ -544,6 +553,26 @@ pub fn muted(ui: &mut Ui, text: impl Into<String>) -> Response {
 }
 
 /// A value in the mono face (sizes, seeds, prices).
+/// Narrowest room [`fitted`] still draws text into; below it, nothing is drawn.
+const FITTED_MIN: f32 = 24.0;
+
+/// One line of text cut with "…" to the room left in the row (a cost line beside buttons). The
+/// whole text stays in the tooltip and the accessible name. `None` when there is no room at all.
+pub fn fitted(ui: &mut Ui, text: &str, font: FontId, ink: Color32) -> Option<Response> {
+    let room = ui.available_width();
+    if room < FITTED_MIN {
+        return None;
+    }
+    let full = ui.painter().layout_no_wrap(text.to_owned(), font.clone(), ink).size().x;
+    let galley = elided(ui, text, font, ink, room);
+    let cut = galley.size().x + 0.5 < full;
+    let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, ink);
+    let owned = text.to_owned();
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &owned));
+    Some(if cut { response.on_hover_text(text) } else { response })
+}
+
 pub fn mono(ui: &mut Ui, text: impl Into<String>) -> Response {
     let tokens = Tokens::get(ui.ctx());
     ui.label(RichText::new(text.into()).family(FontFamily::Monospace).size(tokens.font.mono).color(tokens.text.muted))

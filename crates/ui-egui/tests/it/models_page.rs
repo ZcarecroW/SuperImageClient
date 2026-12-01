@@ -20,7 +20,8 @@ use superimage_ui_egui::theme::Appearance;
 
 use super::fixture::{temp_dir, with_images};
 use super::harness;
-use super::library_page::{render_harness, settle, shot};
+use super::library_page::{render_harness, shot};
+use super::settle;
 
 fn models(session: Session) -> Harness<'static, App> {
     let mut harness = harness(session);

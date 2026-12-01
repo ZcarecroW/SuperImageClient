@@ -359,7 +359,7 @@ fn filter_bar(page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     let query = &mut page.query;
     let facets = page.facets.as_ref();
     ui.horizontal_wrapped(|ui| {
-        widgets::text_field(ui, &mut query.text, "Search prompts, titles, tags and notes", SEARCH_WIDTH);
+        widgets::text_field(ui, &mut query.text, "Search prompts, titles, tags, notes", SEARCH_WIDTH);
         if widgets::chip(ui, "Favourites", query.favorites_only).on_hover_text("Only pictures marked with the heart").clicked() {
             query.favorites_only = !query.favorites_only;
         }
@@ -870,7 +870,8 @@ fn header_text(ui: &Ui, t: &Tokens, text: &str, rect: Rect, align: Align) {
         Align::Center => rect.center().x - galley.size().x / 2.0,
         _ => rect.left(),
     };
-    let y = if align == Align::Center { rect.center().y - galley.size().y / 2.0 } else { rect.top() + t.space.stack };
+    // Column labels and row labels alike sit in the middle of their band.
+    let y = rect.center().y - galley.size().y / 2.0;
     ui.painter().galley(pos2(x, y), galley, t.text.muted);
 }
 

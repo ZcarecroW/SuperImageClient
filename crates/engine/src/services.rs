@@ -27,6 +27,47 @@ pub struct Services {
     pub background: bool,
 }
 
+/// Wraps the Claude runner so every answer's price reaches the session (Usage page, Claude page).
+pub(crate) struct Metered {
+    pub(crate) inner: Arc<dyn ClaudeRunner>,
+    pub(crate) events: std::sync::mpsc::Sender<crate::events::Event>,
+}
+
+impl Metered {
+    fn report(&self, response: &superimage_claude::ClaudeResponse) {
+        if response.cost_usd > 0.0 {
+            let _ = self.events.send(crate::events::Event::ClaudeSpent(response.cost_usd));
+        }
+    }
+}
+
+impl ClaudeRunner for Metered {
+    fn check(&self) -> Result<(PathBuf, String), superimage_claude::ClaudeError> {
+        self.inner.check()
+    }
+
+    fn run(
+        &self,
+        request: &superimage_claude::ClaudeRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+    ) -> Result<superimage_claude::ClaudeResponse, superimage_claude::ClaudeError> {
+        let response = self.inner.run(request, cancel)?;
+        self.report(&response);
+        Ok(response)
+    }
+
+    fn run_streaming(
+        &self,
+        request: &superimage_claude::ClaudeRequest,
+        cancel: &std::sync::atomic::AtomicBool,
+        on_event: &mut dyn FnMut(superimage_claude::StreamEvent),
+    ) -> Result<superimage_claude::ClaudeResponse, superimage_claude::ClaudeError> {
+        let response = self.inner.run_streaming(request, cancel, on_event)?;
+        self.report(&response);
+        Ok(response)
+    }
+}
+
 /// Where the library's index lives inside a library folder.
 pub fn library_database(root: &std::path::Path) -> PathBuf {
     root.join(".superimage").join("library.sqlite")
