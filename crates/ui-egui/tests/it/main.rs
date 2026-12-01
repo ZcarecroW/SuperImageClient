@@ -167,7 +167,13 @@ fn harness(session: Session) -> Harness<'static, App> {
 
 fn harness_with(session: Session, ui: UiState) -> Harness<'static, App> {
     let mut harness =
-        Harness::builder().with_context_setup(superimage_ui_egui::theme::install_fonts).with_size(egui::vec2(1440.0, 900.0)).build_ui_state(
+        // Tasks the app starts on its own (account, catalog, styles) finish at any moment and
+        // each asks for a frame: allow a few more frames than kittest's default to settle.
+        Harness::builder()
+            .with_context_setup(superimage_ui_egui::theme::install_fonts)
+            .with_size(egui::vec2(1440.0, 900.0))
+            .with_max_steps(12)
+            .build_ui_state(
             |ui, app: &mut App| {
                 app.step(&ui.ctx().clone());
                 app.draw(ui);
@@ -240,4 +246,19 @@ fn settle(harness: &mut Harness<'static, App>) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     harness.run_steps(2);
+}
+
+#[test]
+fn fields_show_what_the_form_holds_after_a_change_from_elsewhere() {
+    use egui_kittest::kittest::NodeT as _;
+    let mut harness = harness(with_images(0));
+    harness.state_mut().run(c::DRAFT_SET_MODEL, json!({"model": "Mock General"}));
+    harness.state_mut().run(c::DRAFT_SET, json!({"seed": 111}));
+    harness.run_steps(2);
+    let seed = egui_kittest::kittest::By::new().role(egui::accesskit::Role::TextInput).label("Seed");
+    assert_eq!(harness.get(seed.clone()).accesskit_node().value().as_deref(), Some("111"));
+    // A remix, an undo or a script changes the seed while the field is not being typed in.
+    harness.state_mut().run(c::DRAFT_SET, json!({"seed": 222}));
+    harness.run_steps(2);
+    assert_eq!(harness.get(seed).accesskit_node().value().as_deref(), Some("222"));
 }

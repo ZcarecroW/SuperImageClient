@@ -17,10 +17,12 @@ pub mod updates;
 pub use error::ApiError;
 pub use http::{ApiConfig, HttpApi};
 #[cfg(feature = "mock")]
-pub use mock::MockApi;
+pub use mock::{MOCK_PNG, MockApi};
 use serde::Serialize;
 use superimage_core::RemoteId;
-use superimage_core::remote::{Account, Category, Character, DryRun, Folder, ImagePrompt, Lora, Model, Page, RemoteImage, RemoteVideo, Submitted};
+use superimage_core::remote::{
+    Account, Category, Character, DryRun, Folder, FolderSort, ImagePrompt, Lora, Model, Page, RemoteImage, RemoteVideo, Submitted,
+};
 use superimage_core::request::{ClassicRequest, GemRequest, ToolRequest};
 
 /// The production endpoint.
@@ -79,10 +81,15 @@ pub trait Api: Send + Sync {
     fn check_key(&self, key: &str) -> Result<Account, ApiError>;
     fn models(&self, list: ModelList) -> Result<Vec<Model>, ApiError>;
     fn gem_models(&self) -> Result<Vec<Model>, ApiError>;
+    /// One premium image model (`GET /models/gems/id/:id`): its current inputs and price. Video
+    /// models are not served here (404).
+    fn gem_model(&self, id: &RemoteId) -> Result<Model, ApiError>;
     fn model_categories(&self) -> Result<Vec<Category>, ApiError>;
-    fn loras(&self, model_id: &RemoteId) -> Result<Vec<Lora>, ApiError>;
+    /// The model's LoRA styles, all or one category's.
+    fn loras(&self, model_id: &RemoteId, category: Option<&RemoteId>) -> Result<Vec<Lora>, ApiError>;
     fn lora_categories(&self) -> Result<Vec<Category>, ApiError>;
-    fn characters(&self, model_id: &RemoteId) -> Result<Vec<Character>, ApiError>;
+    /// The model's characters, all or one category's.
+    fn characters(&self, model_id: &RemoteId, category: Option<&RemoteId>) -> Result<Vec<Character>, ApiError>;
     fn character_categories(&self) -> Result<Vec<Category>, ApiError>;
 
     /// `POST /generate`.
@@ -105,7 +112,9 @@ pub trait Api: Send + Sync {
     fn video(&self, id: &RemoteId) -> Result<RemoteVideo, ApiError>;
     fn delete_video(&self, id: &RemoteId) -> Result<(), ApiError>;
 
-    fn folders(&self) -> Result<Vec<Folder>, ApiError>;
+    fn folders(&self, sort: FolderSort) -> Result<Vec<Folder>, ApiError>;
+    /// One folder (`GET /folders/:id`), e.g. its picture count after a move.
+    fn folder(&self, id: &RemoteId) -> Result<Folder, ApiError>;
     fn create_folder(&self, name: &str) -> Result<Folder, ApiError>;
     fn rename_folder(&self, id: &RemoteId, name: &str) -> Result<(), ApiError>;
     fn delete_folder(&self, id: &RemoteId, delete_images: bool) -> Result<(), ApiError>;

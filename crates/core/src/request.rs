@@ -11,12 +11,32 @@ pub const MAX_COUNT: u32 = 4;
 pub const UPSCALE_FACTORS: [f64; 6] = [1.5, 2.0, 2.5, 3.0, 3.5, 4.0];
 /// Upscaler models the API accepts.
 pub const UPSCALERS: [&str; 2] = ["R-ESRGAN 4x+", "R-ESRGAN 4x+ Anime6B"];
-/// ControlNet guidance types.
+/// ControlNet guidance types as documented. The API refuses every documented ControlNet request
+/// ("no matching generation method"; see the `supermachine-api` skill), so the app does not
+/// offer it; the type stays so it can be switched on when the API documents its module ids.
 pub const CONTROLNET_TYPES: [&str; 5] = ["canny", "openpose", "depth", "composition", "superclone"];
+/// Whether ControlNet requests are sent at all (see [`CONTROLNET_TYPES`]).
+pub const CONTROLNET_AVAILABLE: bool = false;
 /// The sampler the API uses when none is given.
 pub const DEFAULT_SAMPLER: &str = "Restart";
-/// Samplers offered in the form. The API documents only the default; others are passed through.
-pub const SAMPLERS: [&str; 6] = ["Restart", "DPM++ 2M Karras", "DPM++ SDE Karras", "Euler a", "Euler", "DDIM"];
+/// The samplers Supermachine offers (its web app's list). The API does not check the name, so a
+/// name outside this list would be ignored without an error.
+pub const SAMPLERS: [&str; 14] = [
+    "Restart",
+    "Euler a",
+    "Euler",
+    "LMS",
+    "Heun",
+    "DPM2",
+    "DPM2 a",
+    "DPM++ 2S a",
+    "DPM++ 2M",
+    "LMS Karras",
+    "DPM2 Karras",
+    "DPM2 a Karras",
+    "DPM++ 2M Karras",
+    "DPM++ 2S a Karras",
+];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

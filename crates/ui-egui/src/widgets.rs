@@ -600,6 +600,9 @@ pub fn dropdown<T: Clone + PartialEq>(ui: &mut Ui, id: &str, label: &str, curren
         for (value, text) in options {
             if ui.selectable_label(value == current, text).clicked() {
                 picked = Some(value.clone());
+                // A choice made through the accessibility tree (a screen reader) is no pointer
+                // click, which is what closes the list on its own.
+                ui.close();
             }
         }
     });

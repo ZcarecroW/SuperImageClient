@@ -46,7 +46,8 @@ const BLOCKED_PREFIXES: &[&str] = &[
     "library.export",
     "library.contactSheet",
     "library.delete",
-    "cloud.deleteFolder",
+    // Deleting from the Supermachine gallery cannot be undone (pictures, videos, folders).
+    "cloud.delete",
 ];
 
 /// Limits for one agent run, from the command line.

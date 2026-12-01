@@ -201,7 +201,10 @@ fn request_draft(session: &Session, p: &Params<'_>) -> Result<(Draft, Option<Str
             draft.img2img = Some(superimage_core::draft::ImageInput { image, strength: nested.opt_f64("strength")?.unwrap_or(0.6).clamp(0.0, 1.0) });
         }
     }
-    if let Some(input) = p.get("controlnet") {
+    if let Some(input) = p.get("controlnet").filter(|input| !input.is_null()) {
+        if !superimage_core::request::CONTROLNET_AVAILABLE {
+            return Err(CommandError::Failed(super::draft::CONTROLNET_REFUSED.into()));
+        }
         let nested = Params::new(p.command, input);
         if let Some(image) = nested.image_ref("image")? {
             draft.controlnet = Some(superimage_core::draft::ControlInput { image, kind: nested.opt_str("kind")?.unwrap_or_else(|| "canny".into()) });
@@ -619,6 +622,7 @@ pub(crate) fn described(session: &mut Session, id: TaskId, text: String) -> Valu
     // Paid like the other tools, so it counts in today's spending and the statistics too.
     let credits = ToolKind::ImageToPrompt.cost();
     session.spent_session += Cost::credits(credits);
+    session.spend_revision += 1;
     let event = superimage_core::library::SpendEvent {
         at: now_millis(),
         profile_id: session.active_profile_id(),

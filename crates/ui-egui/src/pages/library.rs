@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::{Value, json};
 use superimage_core::library::{GridRef, SortOrder};
-use superimage_core::remote::{RemoteImage, RemoteStatus};
+use superimage_core::remote::{FolderSort, RemoteImage, RemoteStatus, RemoteVideo};
 use superimage_core::{ImageId, LibraryImage, LibraryQuery, MediaKind, RemoteId};
 use superimage_engine::commands as c;
 use superimage_engine::{NoticeKind, TaskId, TaskKind};
@@ -155,6 +155,8 @@ struct CloudPage {
     in_library: Option<(u64, Vec<RemoteId>, HashSet<RemoteId>)>,
     /// A folder waiting for the delete confirmation: id, name, also delete its pictures.
     delete_folder: Option<(RemoteId, String, bool)>,
+    /// The gallery's videos are shown instead of a folder's pictures.
+    videos: bool,
 }
 
 #[derive(Default)]
@@ -953,15 +955,32 @@ fn cloud(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
 
 fn browse_folder(app: &mut App, page: &mut LibraryPage, folder: Option<RemoteId>) {
     page.cloud.folder = folder;
+    page.cloud.videos = false;
     page.cloud.selected.clear();
     page.cloud.anchor = None;
     app.run(c::CLOUD_IMAGES, json!({"folderId": page.cloud.folder, "page": 1}));
 }
 
+fn browse_videos(app: &mut App, page: &mut LibraryPage) {
+    page.cloud.videos = true;
+    page.cloud.selected.clear();
+    page.cloud.anchor = None;
+    app.run(c::CLOUD_VIDEOS, json!({"page": 1}));
+}
+
 fn refresh_cloud(app: &mut App, page: &LibraryPage) {
     app.run(c::CLOUD_FOLDERS, json!({}));
-    app.run(c::CLOUD_IMAGES, json!({"folderId": page.cloud.folder, "page": 1}));
+    if page.cloud.videos {
+        app.run(c::CLOUD_VIDEOS, json!({"page": 1}));
+    } else {
+        app.run(c::CLOUD_IMAGES, json!({"folderId": page.cloud.folder, "page": 1}));
+    }
 }
+
+/// The listing of pictures outside folders holds only the newest few: Supermachine's API lists
+/// no older ones (see the `supermachine-api` skill).
+const OUTSIDE_FOLDERS: &str = "Newest outside folders";
+const OUTSIDE_FOLDERS_HINT: &str = "Supermachine lists only the 10 newest pictures that are in no folder. Older ones stay in your gallery on supermachine.art; move new pictures into folders to keep them reachable here.";
 
 fn folders(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     let cloud = app.session.cloud().clone();
@@ -969,7 +988,7 @@ fn folders(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
         widgets::hud(ui, "Folders");
         widgets::info(
             ui,
-            "The folders of your Supermachine gallery. Click one to see its pictures; select pictures to move them into another folder.",
+            "The folders of your Supermachine gallery. Click one to see its pictures; select pictures to move them into another folder, import them or delete them.",
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if widgets::icon_button(ui, Icon::Refresh, "Refresh the cloud gallery", t.size.control_sm, false).clicked() {
@@ -1007,14 +1026,29 @@ fn folders(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
         }
     });
     ui.add_space(t.space.stack);
+    let sort = app.session.settings().library.cloud_folder_sort;
+    let options: Vec<(FolderSort, String)> = FolderSort::ALL.iter().map(|sort| (*sort, sort.label().to_owned())).collect();
+    if let Some(chosen) = widgets::dropdown(ui, "cloud-folder-sort", "Folder order", &sort, &options, ui.available_width()) {
+        app.run(c::CLOUD_FOLDERS, json!({"sort": chosen}));
+    }
+    ui.add_space(t.space.stack);
     egui::ScrollArea::vertical().id_salt("cloud-folder-list").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = t.space.tight;
         let total = if cloud.folder.is_none() && cloud.page > 0 { cloud.total.to_string() } else { String::new() };
-        if widgets::list_row(ui, Some(Icon::Cloud), "Not in a folder", &total, page.cloud.folder.is_none()).clicked() && page.cloud.folder.is_some() {
+        let outside = page.cloud.folder.is_none() && !page.cloud.videos;
+        if widgets::list_row(ui, Some(Icon::Cloud), "Outside folders", &total, outside).on_hover_text(OUTSIDE_FOLDERS_HINT).clicked() && !outside {
             browse_folder(app, page, None);
         }
+        let videos = if cloud.videos_page > 0 { cloud.videos_total.to_string() } else { String::new() };
+        if widgets::list_row(ui, Some(Icon::Video), "Videos", &videos, page.cloud.videos)
+            .on_hover_text("Every video in your Supermachine gallery (videos are not kept in folders).")
+            .clicked()
+            && !page.cloud.videos
+        {
+            browse_videos(app, page);
+        }
         for folder in &cloud.folders {
-            let selected = page.cloud.folder.as_ref() == Some(&folder.id);
+            let selected = !page.cloud.videos && page.cloud.folder.as_ref() == Some(&folder.id);
             if widgets::list_row(ui, Some(Icon::Folder), &folder.name, &folder.image_count.to_string(), selected).clicked() && !selected {
                 browse_folder(app, page, Some(folder.id.clone()));
             }
@@ -1030,14 +1064,25 @@ fn folders(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
 
 fn cloud_toolbar(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     let cloud = app.session.cloud();
-    let title = match &page.cloud.folder {
-        None => "Not in a folder".to_owned(),
-        Some(id) => cloud.folders.iter().find(|folder| &folder.id == id).map_or_else(|| "Folder".to_owned(), |folder| folder.name.clone()),
+    let title = match (&page.cloud.folder, page.cloud.videos) {
+        (_, true) => "Videos".to_owned(),
+        (None, false) => OUTSIDE_FOLDERS.to_owned(),
+        (Some(id), false) => cloud.folders.iter().find(|folder| &folder.id == id).map_or_else(|| "Folder".to_owned(), |folder| folder.name.clone()),
     };
-    let order: Vec<RemoteId> = cloud.images.iter().map(|image| image.id.clone()).collect();
+    let videos = page.cloud.videos;
+    let order: Vec<RemoteId> = if videos {
+        cloud.videos.iter().map(|video| video.id.clone()).collect()
+    } else {
+        cloud.images.iter().map(|image| image.id.clone()).collect()
+    };
+    // Deleted or moved items leave the listing: they are not selected any more either.
+    page.cloud.selected.retain(|id| order.contains(id));
     let folders: Vec<(RemoteId, String)> = cloud.folders.iter().map(|folder| (folder.id.clone(), folder.name.clone())).collect();
     ui.horizontal_wrapped(|ui| {
         ui.label(RichText::new(title).family(theme::semibold()).size(t.font.title));
+        if page.cloud.folder.is_none() && !videos {
+            widgets::info(ui, OUTSIDE_FOLDERS_HINT);
+        }
         ui.add_space(t.space.item);
         let selected = page.cloud.selected.clone();
         if !selected.is_empty() {
@@ -1056,13 +1101,33 @@ fn cloud_toolbar(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens)
             app.toast(NoticeKind::Info, "Importing", format!("{} picture(s) go into the library.", selected.len()));
             page.pending.push(Pending { task, what: PendingKind::CloudImport });
         }
+        let delete = ui.add_enabled(!selected.is_empty(), |ui: &mut Ui| widgets::icon_text_button(ui, Icon::Trash, "Delete…", Variant::Secondary));
+        let delete = if selected.is_empty() {
+            delete.on_disabled_hover_text("Select pictures first.")
+        } else {
+            delete.on_hover_text("Deletes the selected items from your Supermachine gallery (asks first).")
+        };
+        if delete.clicked() {
+            app.dialog = Some(Dialog::ConfirmCloudDelete { ids: selected.clone(), videos });
+        }
+        if videos {
+            // Videos have no folders.
+            if selected.is_empty() {
+                if !order.is_empty() && widgets::button(ui, "Select all", Variant::Ghost).clicked() {
+                    page.cloud.selected = order.clone();
+                }
+            } else if widgets::button(ui, "Clear selection", Variant::Ghost).clicked() {
+                page.cloud.selected.clear();
+            }
+            return;
+        }
         let move_button =
             ui.add_enabled(!selected.is_empty(), |ui: &mut Ui| widgets::icon_text_button(ui, Icon::Folder, "Move to folder…", Variant::Secondary));
         let move_button = if selected.is_empty() { move_button.on_disabled_hover_text("Select pictures first.") } else { move_button };
         let mut target: Option<Option<RemoteId>> = None;
         egui::Popup::menu(&move_button).show(|ui| {
             ui.set_min_width(FOLDER_COLUMN);
-            if ui.button("Not in a folder").clicked() {
+            if ui.button("Outside folders").clicked() {
                 target = Some(None);
                 ui.close();
             }
@@ -1106,10 +1171,16 @@ fn cloud_error(app: &mut App, page: &LibraryPage, ui: &mut Ui, t: &Tokens, error
         });
 }
 
-/// Which listed cloud pictures are already in the library (asked again when either changes).
+/// Which listed cloud pictures (or videos) are already in the library, asked again only when the
+/// listing or the library changes.
 fn in_library(app: &App, page: &mut LibraryPage) -> HashSet<RemoteId> {
     let revision = app.session.library_revision();
-    let listed: Vec<RemoteId> = app.session.cloud().images.iter().map(|image| image.id.clone()).collect();
+    let cloud = app.session.cloud();
+    let listed: Vec<RemoteId> = if page.cloud.videos {
+        cloud.videos.iter().map(|video| video.id.clone()).collect()
+    } else {
+        cloud.images.iter().map(|image| image.id.clone()).collect()
+    };
     if let Some((seen, ids, set)) = &page.cloud.in_library
         && *seen == revision
         && *ids == listed
@@ -1123,6 +1194,10 @@ fn in_library(app: &App, page: &mut LibraryPage) -> HashSet<RemoteId> {
 }
 
 fn cloud_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
+    if page.cloud.videos {
+        video_grid(app, page, ui, t);
+        return;
+    }
     let busy = app.session.busy(&TaskKind::Cloud);
     let cloud = app.session.cloud().clone();
     let current = cloud.page > 0 && cloud.folder == page.cloud.folder;
@@ -1141,9 +1216,9 @@ fn cloud_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     }
     if cloud.images.is_empty() {
         let body = if page.cloud.folder.is_some() {
-            "This folder is empty. Select pictures in All images and move them here."
+            "This folder is empty. Select pictures in another folder and move them here."
         } else {
-            "Pictures you generate with Supermachine appear here."
+            "Pictures you generate with Supermachine appear here (the 10 newest outside folders)."
         };
         if widgets::empty_state(ui, Icon::Cloud, "No pictures here", body, Some("Refresh")) {
             refresh_cloud(app, page);
@@ -1190,6 +1265,117 @@ fn cloud_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     if wants_more {
         app.run(c::CLOUD_IMAGES, json!({"folderId": cloud.folder, "page": cloud.page + 1}));
     }
+}
+
+/// The gallery's videos: their stills, newest first, selectable for import and delete.
+fn video_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
+    let busy = app.session.busy(&TaskKind::Cloud);
+    let cloud = app.session.cloud().clone();
+    if cloud.videos_page == 0 {
+        if busy {
+            ui.vertical_centered(|ui| {
+                ui.add_space(ui.available_height() * 0.3);
+                widgets::muted(ui, "Loading the videos…");
+                widgets::progress(ui, None, LOADING_BAR);
+            });
+        } else if cloud.error.is_none()
+            && widgets::empty_state(ui, Icon::Video, "Not loaded", "The video list has not been loaded yet.", Some("Load"))
+        {
+            browse_videos(app, page);
+        }
+        return;
+    }
+    if cloud.videos.is_empty() {
+        if widgets::empty_state(ui, Icon::Video, "No videos yet", "Videos you make with a video model appear here.", Some("Refresh")) {
+            browse_videos(app, page);
+        }
+        return;
+    }
+    let known = in_library(app, page);
+    let width = ui.available_width();
+    let wish = app.ui.thumb_size.clamp(THUMB_MIN, THUMB_MAX);
+    let columns = ((width + GAP) / (wish + GAP)).floor().max(1.0) as usize;
+    let side = ((width - GAP * (columns as f32 - 1.0)) / columns as f32).floor().max(1.0);
+    let rows = cloud.videos.len().div_ceil(columns) + usize::from(cloud.videos_has_next);
+    let order: Vec<RemoteId> = cloud.videos.iter().map(|video| video.id.clone()).collect();
+    let mut wants_more = false;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = GAP;
+        egui::ScrollArea::vertical().id_salt("cloud-videos").auto_shrink([false, false]).show_rows(ui, side, rows, |ui, range| {
+            for row in range {
+                let start = row * columns;
+                if start >= cloud.videos.len() {
+                    ui.allocate_ui_with_layout(vec2(ui.available_width(), side), Layout::top_down(Align::Center), |ui| {
+                        ui.add_space(t.space.section);
+                        widgets::faint(ui, count_line(cloud.videos.len() as u64, cloud.videos_total, "video"));
+                        if ui.add_enabled(!busy, |ui: &mut Ui| widgets::button(ui, "Load more", Variant::Secondary)).clicked() {
+                            wants_more = true;
+                        }
+                    });
+                    continue;
+                }
+                let end = (start + columns).min(cloud.videos.len());
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = GAP;
+                    for video in &cloud.videos[start..end] {
+                        let selected = page.cloud.selected.contains(&video.id);
+                        let response = video_tile(app, ui, t, video, side, selected, known.contains(&video.id));
+                        if response.clicked() {
+                            cloud_click(page, ui, &video.id, &order);
+                        }
+                    }
+                });
+            }
+        });
+    });
+    if wants_more {
+        app.run(c::CLOUD_VIDEOS, json!({"page": cloud.videos_page + 1}));
+    }
+}
+
+/// A cloud video: its still with a play mark, status, the "in library" mark and selection.
+fn video_tile(app: &mut App, ui: &mut Ui, t: &Tokens, video: &RemoteVideo, side: f32, selected: bool, in_library: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, CornerRadius::ZERO, t.surface.sunken);
+    match video.thumbnail.as_deref().and_then(|url| app.images.web(url)) {
+        Some(texture) => {
+            let [w, h] = texture.size().map(|v| v as f32);
+            painter.image(texture.id(), rect, super::cover_uv(w, h), NO_TINT);
+        }
+        None => icons::paint(ui, rect, Icon::Video, 24.0, t.text.faint),
+    }
+    let mark = Rect::from_min_size(rect.left_top() + vec2(TILE_BADGE_INSET, TILE_BADGE_INSET), vec2(TILE_BADGE, TILE_BADGE));
+    painter.rect_filled(mark, CornerRadius::same(t.radius.control), t.surface.scrim);
+    let status = match video.status {
+        RemoteStatus::Completed => Icon::Play,
+        RemoteStatus::Generating => Icon::Create,
+        RemoteStatus::Failed | RemoteStatus::Unknown => Icon::Warning,
+    };
+    icons::paint(ui, mark, status, t.size.icon_sm, t.text.on_accent);
+    if in_library {
+        let badge = Rect::from_min_size(rect.left_bottom() + vec2(TILE_BADGE_INSET, -TILE_BADGE_INSET - TILE_BADGE), vec2(TILE_BADGE, TILE_BADGE));
+        painter.rect_filled(badge, CornerRadius::same(t.radius.control), t.surface.scrim);
+        icons::paint(ui, badge, Icon::Check, t.size.icon_sm, t.status.good.fg);
+    }
+    if selected || response.hovered() {
+        let color = if selected { t.accent.solid } else { t.line.dashed };
+        painter.rect_stroke(rect.shrink(1.0), CornerRadius::ZERO, Stroke::new(if selected { 2.0 } else { 1.0 }, color), egui::StrokeKind::Inside);
+    }
+    let prompt = video.prompt.trim();
+    let short: String = prompt.chars().take(60).collect();
+    let name = if short.is_empty() { format!("Cloud video {}", video.id) } else { format!("Video: {short} ({})", video.id) };
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &name));
+    let mut hover = format!("{}\n{}", if prompt.is_empty() { "No prompt" } else { prompt }, video.model);
+    if in_library {
+        hover.push_str("\nAlready in your library");
+    }
+    match video.status {
+        RemoteStatus::Generating => hover.push_str("\nStill being made"),
+        RemoteStatus::Failed | RemoteStatus::Unknown => hover.push_str(&format!("\nFailed: {}", video.error.as_deref().unwrap_or("unknown reason"))),
+        RemoteStatus::Completed => hover.push_str("\nImport it to play it from the library"),
+    }
+    response.on_hover_text(hover)
 }
 
 /// Click, Ctrl+click (toggle) and Shift+click (range) on a cloud picture.
@@ -1331,8 +1517,8 @@ fn finished(app: &mut App, page: &mut LibraryPage, what: PendingKind, answer: &V
         PendingKind::CloudMove { folder } => {
             let moved = answer["moved"].as_u64().unwrap_or(0);
             app.toast(NoticeKind::Success, "Moved", format!("{moved} picture(s)"));
-            app.run(c::CLOUD_FOLDERS, json!({}));
-            if page.cloud.folder == folder {
+            // The folders' counts came with the answer; the listing shown changed.
+            if !page.cloud.videos && page.cloud.folder == folder {
                 app.run(c::CLOUD_IMAGES, json!({"folderId": folder, "page": 1}));
             }
         }

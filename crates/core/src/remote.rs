@@ -320,6 +320,9 @@ pub struct Lora {
     pub featured_image: Option<String>,
     pub strength: Strength,
     pub has_negative_prompt: bool,
+    /// Category names, filled in by the client: the API lists LoRAs per `categoryId` and does
+    /// not name the category on the item.
+    pub categories: Vec<String>,
 }
 
 /// A consistent character for a model.
@@ -333,6 +336,8 @@ pub struct Character {
     pub embed_code: String,
     pub featured_image: Option<String>,
     pub compatible_model_id: RemoteId,
+    /// Category names, filled in by the client (see [`Lora::categories`]).
+    pub categories: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -343,6 +348,41 @@ pub struct Folder {
     pub image_count: u64,
     pub cover_url: Option<String>,
     pub created_at: String,
+}
+
+/// The order `GET /folders` lists folders in (`sortBy` and `orderBy`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum FolderSort {
+    /// Newest first: the API's default.
+    #[default]
+    Newest,
+    Oldest,
+    NameAscending,
+    NameDescending,
+}
+
+impl FolderSort {
+    pub const ALL: [FolderSort; 4] = [FolderSort::Newest, FolderSort::Oldest, FolderSort::NameAscending, FolderSort::NameDescending];
+
+    /// The `sortBy` and `orderBy` query values.
+    pub fn query(self) -> (&'static str, &'static str) {
+        match self {
+            FolderSort::Newest => ("createdAt", "desc"),
+            FolderSort::Oldest => ("createdAt", "asc"),
+            FolderSort::NameAscending => ("name", "asc"),
+            FolderSort::NameDescending => ("name", "desc"),
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FolderSort::Newest => "Newest first",
+            FolderSort::Oldest => "Oldest first",
+            FolderSort::NameAscending => "Name A-Z",
+            FolderSort::NameDescending => "Name Z-A",
+        }
+    }
 }
 
 /// Where a remote image or video is in its life.

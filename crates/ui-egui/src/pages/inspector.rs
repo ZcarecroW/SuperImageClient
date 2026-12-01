@@ -58,7 +58,8 @@ fn body(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
     DRAFTS.with(|drafts| {
         let mut drafts = drafts.borrow_mut();
         let response = widgets::text_field(ui, &mut drafts.title, "Title", f32::INFINITY);
-        if response.lost_focus() && drafts.title.trim() != image.title {
+        // Saved as typed: a click on another picture must not lose it.
+        if response.changed() && drafts.title.trim() != image.title {
             app.run(c::LIBRARY_SET_TITLE, json!({"id": image.id.0, "title": drafts.title.trim()}));
         }
     });
@@ -88,7 +89,7 @@ fn body(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
         let mut drafts = drafts.borrow_mut();
         widgets::section(ui, "Notes", None);
         let response = widgets::text_area(ui, &mut drafts.notes, "Your notes on this picture", 2, egui::Id::unique(("notes", image.id)));
-        if response.lost_focus() && drafts.notes != image.notes {
+        if response.changed() && drafts.notes != image.notes {
             app.run(c::LIBRARY_SET_NOTES, json!({"id": image.id.0, "notes": drafts.notes}));
         }
     });

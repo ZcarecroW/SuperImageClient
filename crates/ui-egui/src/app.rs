@@ -12,8 +12,8 @@ use egui::{Align, Align2, CornerRadius, Frame, Layout, Margin, RichText, Stroke,
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use superimage_automation::{ControlReply, ControlRequest};
+use superimage_core::ImageId;
 use superimage_core::cost::amount;
-use superimage_core::{ImageId, JobState};
 use superimage_engine::commands as c;
 use superimage_engine::{CommandError, NoticeKind, Session, TaskId};
 
@@ -154,6 +154,12 @@ pub enum Dialog {
         ids: Vec<ImageId>,
         cloud: bool,
     },
+    /// Pictures or videos to delete from the Supermachine gallery (the local library keeps its
+    /// copies).
+    ConfirmCloudDelete {
+        ids: Vec<superimage_core::RemoteId>,
+        videos: bool,
+    },
     /// One line of text for a command: `param` gets the text.
     Text {
         title: String,
@@ -218,6 +224,7 @@ pub struct App {
     focused: bool,
     last_account_refresh: Option<Instant>,
     started: bool,
+    frames: FrameStats,
 }
 
 impl App {
@@ -254,6 +261,7 @@ impl App {
             toasts: Vec::new(),
             applied: None,
             control: None,
+            frames: FrameStats::default(),
             focused: true,
             last_account_refresh: None,
             started: false,
@@ -624,9 +632,7 @@ impl App {
         ui.painter().hline(rect.x_range(), rect.top() + 0.5, t.hairline());
         ui.horizontal_centered(|ui| {
             ui.add_space(t.space.pad_panel);
-            let jobs = self.session.jobs();
-            let running = jobs.iter().filter(|job| job.state.is_active()).count();
-            let waiting = jobs.iter().filter(|job| matches!(job.state, JobState::Queued | JobState::Held { .. })).count();
+            let (running, waiting) = self.session.queue_counts();
             let (_, pending_cost) = self.session.queue_summary();
             let queue = if running + waiting == 0 {
                 "Queue empty".to_owned()
@@ -802,6 +808,23 @@ impl App {
                 widgets::toggle(ui, cloud, "Also delete them from the Supermachine gallery");
                 confirm_label = "Delete";
             }
+            Dialog::ConfirmCloudDelete { ids, videos } => {
+                let noun = match (*videos, ids.len()) {
+                    (true, 1) => "this video".to_owned(),
+                    (true, count) => format!("these {count} videos"),
+                    (false, 1) => "this picture".to_owned(),
+                    (false, count) => format!("these {count} pictures"),
+                };
+                title(ui, &format!("Delete {noun} from Supermachine?"));
+                let (it, them, copies) = if ids.len() == 1 { ("It is", "it", "A copy") } else { ("They are", "them", "Copies") };
+                widgets::muted(
+                    ui,
+                    format!(
+                        "{it} removed from your Supermachine gallery for good; supermachine.art will not show {them} either. {copies} already imported into your library on this computer stay."
+                    ),
+                );
+                confirm_label = "Delete from Supermachine";
+            }
             Dialog::Text { title: heading, label, value, .. } => {
                 title(ui, heading);
                 let response = widgets::text_field(ui, value, label, f32::INFINITY);
@@ -843,7 +866,8 @@ impl App {
         let mut outcome = DialogOutcome::Open;
         let footer = vec2(ui.available_width(), t.size.control_md);
         ui.allocate_ui_with_layout(footer, Layout::right_to_left(Align::Center), |ui| {
-            let variant = if matches!(dialog, Dialog::ConfirmDelete { .. }) { Variant::Danger } else { Variant::Primary };
+            let destructive = matches!(dialog, Dialog::ConfirmDelete { .. } | Dialog::ConfirmCloudDelete { .. });
+            let variant = if destructive { Variant::Danger } else { Variant::Primary };
             ui.add_enabled_ui(confirm_enabled, |ui| {
                 if widgets::button_full(ui, None, confirm_label, variant, t.size.dialog_button).clicked() {
                     outcome = DialogOutcome::Confirm;
@@ -854,7 +878,9 @@ impl App {
                 outcome = DialogOutcome::Cancel;
             }
         });
-        if outcome == DialogOutcome::Open && enter && confirm_enabled && !matches!(dialog, Dialog::ConfirmDelete { .. }) {
+        // Enter never confirms a deletion: that takes a click.
+        let destructive = matches!(dialog, Dialog::ConfirmDelete { .. } | Dialog::ConfirmCloudDelete { .. });
+        if outcome == DialogOutcome::Open && enter && confirm_enabled && !destructive {
             outcome = DialogOutcome::Confirm;
         }
         outcome
@@ -875,6 +901,13 @@ impl App {
                 let scope = serde_json::to_value(scope).unwrap_or(Value::Null);
                 if self.run(c::PRESET_SAVE, json!({"name": name, "scope": scope, "description": description})).is_some() {
                     self.toast(NoticeKind::Success, "Preset saved", name);
+                }
+            }
+            Dialog::ConfirmCloudDelete { ids, videos } => {
+                let count = ids.len();
+                if self.run(c::CLOUD_DELETE, json!({"ids": ids, "videos": videos})).is_some() {
+                    let noun = if videos { "video(s)" } else { "picture(s)" };
+                    self.toast(NoticeKind::Info, "Deleting", format!("{count} {noun} are being deleted from Supermachine."));
                 }
             }
             Dialog::ConfirmDelete { ids, cloud } => {
@@ -976,7 +1009,11 @@ enum DialogOutcome {
 }
 
 impl eframe::App for App {
-    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        if let Some(seconds) = frame.info().cpu_usage {
+            self.frames.add(seconds, self.ui.page);
+        }
+        self.frames.pace();
         self.step(ctx);
         if ctx.input(|input| input.viewport().close_requested()) {
             self.session.shutdown();
@@ -994,6 +1031,71 @@ impl eframe::App for App {
 
     fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
         visuals.panel_fill.to_normalized_gamma_f32()
+    }
+}
+
+/// How long frames take: a frame above [`SLOW_FRAME`] is logged (debug level), and with
+/// `SUPERIMAGE_FRAME_STATS` set a summary every few seconds (frames, average and slowest).
+#[derive(Default)]
+struct FrameStats {
+    since: Option<Instant>,
+    count: u32,
+    total: f32,
+    slowest: f32,
+    /// When the last frame started, and how long `pace` slept in it (not work: left out of the
+    /// frame's time).
+    last_start: Option<Instant>,
+    slept: f32,
+}
+
+/// The shortest time between two frames. egui's animations (hover fades, smooth scrolling) ask
+/// for the next frame at once and rely on vsync to wait; where vsync does not hold (a covered
+/// window on Windows, some drivers) they ran at ~1000 frames a second and kept a CPU core busy.
+const MIN_FRAME: Duration = Duration::from_micros(8_333);
+
+/// CPU time of a frame (seconds) that is worth a log line.
+const SLOW_FRAME: f32 = 0.05;
+/// How often the summary is written.
+const FRAME_STATS_EVERY: Duration = Duration::from_secs(5);
+
+impl FrameStats {
+    /// Waits so that frames start at most every [`MIN_FRAME`] (about 120 a second).
+    fn pace(&mut self) {
+        self.slept = 0.0;
+        if let Some(last) = self.last_start {
+            let elapsed = last.elapsed();
+            if elapsed < MIN_FRAME {
+                std::thread::sleep(MIN_FRAME - elapsed);
+                self.slept = (MIN_FRAME - elapsed).as_secs_f32();
+            }
+        }
+        self.last_start = Some(Instant::now());
+    }
+
+    fn add(&mut self, seconds: f32, page: Page) {
+        // The previous frame's time includes the wait in `pace`.
+        let seconds = (seconds - self.slept).max(0.0);
+        if seconds > SLOW_FRAME {
+            log::debug!(target: "superimage::frames", "slow frame on {page:?}: {:.0} ms", seconds * 1000.0);
+        }
+        if std::env::var_os("SUPERIMAGE_FRAME_STATS").is_none() {
+            return;
+        }
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.count += 1;
+        self.total += seconds;
+        self.slowest = self.slowest.max(seconds);
+        if since.elapsed() >= FRAME_STATS_EVERY {
+            log::info!(
+                target: "superimage::frames",
+                "{page:?}: {} frames in {:.1} s, cpu {:.1} ms average, {:.1} ms slowest",
+                self.count,
+                since.elapsed().as_secs_f32(),
+                self.total * 1000.0 / self.count as f32,
+                self.slowest * 1000.0
+            );
+            *self = Self { since: Some(Instant::now()), last_start: self.last_start, slept: self.slept, ..Self::default() };
+        }
     }
 }
 

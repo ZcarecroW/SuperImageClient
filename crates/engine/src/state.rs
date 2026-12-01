@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicBool;
 use serde::Serialize;
 use superimage_claude::StreamEvent;
 use superimage_claude::tasks::{Advice, ChatMessage, Critique, PromptIdea, Rewrite, Storyboard};
-use superimage_core::remote::{Folder, RemoteImage};
+use superimage_core::remote::{Folder, RemoteImage, RemoteVideo};
 use superimage_core::{ClaudeTask, ImageId, RemoteId};
 
 /// What commands act on when they are given no ids. Not undone, not saved.
@@ -105,4 +105,10 @@ pub struct CloudState {
     pub has_next: bool,
     pub total: u64,
     pub error: Option<String>,
+    /// The gallery's videos (`GET /videos`, newest first), listed apart from the images.
+    pub videos: Vec<RemoteVideo>,
+    /// The last video page listed; 0 = not listed yet.
+    pub videos_page: u32,
+    pub videos_has_next: bool,
+    pub videos_total: u64,
 }

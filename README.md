@@ -13,7 +13,7 @@ prompt partner. Windows, macOS and Linux. Written in Rust (egui), no Electron.
 
 **Create**
 - 115+ models: classic credit models (with sizes, steps, guidance, sampler, LoRA styles,
-  consistent characters, image-to-image, ControlNet), premium gem models and video models (their
+  consistent characters, image-to-image), premium gem models and video models (their
   own forms, built from each model's schema).
 - Exact prices before you spend, a confirmation above your threshold, daily and session budgets.
 - **Batch** with `{red|blue|green}` alternatives and `__wildcard__` lists, repeats with new seeds.
@@ -26,7 +26,7 @@ prompt partner. Windows, macOS and Linux. Written in Rust (egui), no Electron.
   prompt, title, tags and notes; ratings, favourites, tags, notes.
 - Family view (image → upscale → edit), compare 2-4 images or before/after with a slider,
   export as ZIP with JSON sidecars or as a contact sheet.
-- Browse your Supermachine cloud gallery and folders, import and organise.
+- Browse your Supermachine cloud gallery, folders and videos; import, organise and delete.
 
 **Tools** — upscale (up to 4×), remove background, face swap, edit by instruction, reimagine
 with Flux, image to prompt; drag & drop and paste anywhere; watch folders that process new

@@ -21,6 +21,8 @@ use superimage_library::{AddOptions, Library};
 
 use crate::events::Event;
 
+/// Job parameter listing the remote ids a chained job's batch held before it was sent.
+const EXISTING_KEY: &str = "chainedExisting";
 /// Largest input image read from disk for a request.
 const MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
 /// Submission attempts for errors worth retrying.
@@ -50,6 +52,18 @@ impl QueueState {
 
     pub fn job_mut(&mut self, id: JobId) -> Option<&mut Job> {
         self.jobs.iter_mut().find(|job| job.id == id)
+    }
+
+    /// Puts `job` right after the job `after` (at the end when that is gone), with a fresh id.
+    pub fn insert_after(&mut self, after: JobId, mut job: Job) -> JobId {
+        self.next_id = self.next_id.max(1);
+        job.id = JobId(self.next_id);
+        self.next_id += 1;
+        let id = job.id;
+        let position = self.jobs.iter().position(|existing| existing.id == after).map_or(self.jobs.len(), |index| index + 1);
+        self.jobs.insert(position, job);
+        self.dirty = true;
+        id
     }
 
     /// Adds a job with a fresh id and returns the id.
@@ -291,6 +305,16 @@ impl Runner {
         match self.send(&job) {
             Ok(submitted) => {
                 let now = now_millis();
+                // A premium task id lets later work on its results continue it (previousTaskId).
+                if let Some(task) = submitted.task_id.as_ref().filter(|task| !task.is_empty()) {
+                    let mut queue = self.shared.queue();
+                    if let Some(stored) = queue.job_mut(job.id)
+                        && let Value::Object(params) = &mut stored.params
+                    {
+                        params.insert("taskId".into(), Value::from(task.clone()));
+                        queue.dirty = true;
+                    }
+                }
                 let interval = if config.poll_now {
                     0
                 } else if job.request.is_video() {
@@ -308,6 +332,9 @@ impl Runner {
                 self.record_spend(&job, &submitted, config);
             }
             Err(error) => {
+                if self.refused_by_model(&job, &error) {
+                    return;
+                }
                 let retry = {
                     let mut queue = self.shared.queue();
                     let attempts = queue.job(job.id).map_or(0, |job| job.attempts) + 1;
@@ -333,6 +360,55 @@ impl Runner {
         }
     }
 
+    /// Handles the two refusals the model listing does not predict (nothing was charged):
+    /// more images than the model renders per request (the job is split and sent again) and a
+    /// listed model the API does not know (the job fails with a clear reason). The session
+    /// learns both. Returns whether the error was one of them.
+    fn refused_by_model(&self, job: &Job, error: &ApiError) -> bool {
+        let ApiError::Invalid { message, .. } = error else { return false };
+        let Some(model) = job.model_id.clone() else { return false };
+        if let Some(max) = max_images_in(message) {
+            let JobRequest::Classic { request, .. } = &job.request else { return false };
+            if request.count <= max {
+                return false;
+            }
+            let mut parts = crate::planning::split_job(job.clone(), max).into_iter();
+            {
+                let mut queue = self.shared.queue();
+                let Some(stored) = queue.job_mut(job.id) else { return true };
+                if stored.state == JobState::Cancelled {
+                    return true;
+                }
+                if let Some(first) = parts.next() {
+                    *stored = Job { id: job.id, state: JobState::Queued, ..first };
+                }
+                let mut after = job.id;
+                for part in parts {
+                    after = queue.insert_after(after, Job { state: JobState::Queued, ..part });
+                }
+                queue.dirty = true;
+            }
+            let _ = self.events.send(Event::ModelLimit { model, max_images: max });
+            let _ = self.events.send(Event::JobChanged);
+            self.shared.wake();
+            return true;
+        }
+        if message.trim().eq_ignore_ascii_case("model not found") {
+            let _ = self.events.send(Event::ModelUnavailable { model });
+            let title = if job.model_title.is_empty() { "This model".to_owned() } else { job.model_title.clone() };
+            self.finish(
+                job,
+                JobState::Failed {
+                    error: format!(
+                        "Supermachine does not offer {title} through its API at the moment (it answers \"model not found\"). Nothing was charged; choose another model."
+                    ),
+                },
+            );
+            return true;
+        }
+        false
+    }
+
     fn record_spend(&self, job: &Job, submitted: &Submitted, config: &RunnerConfig) {
         let cost = job.estimate.cost;
         let event = SpendEvent {
@@ -355,11 +431,31 @@ impl Runner {
         let _ = self.events.send(Event::Spent { cost, credits_left: submitted.credits_remaining, gems_left: submitted.gems_remaining });
     }
 
+    /// The library image this job continues, for `previousBatchId` / `previousTaskId`: the
+    /// batch it came from on Supermachine and the premium task that made it.
+    fn chained_from(&self, job: &Job) -> (Option<RemoteId>, Option<String>) {
+        let Some(parent) = job.parent.and_then(|id| self.library.get(id).ok().flatten()) else { return (None, None) };
+        // Old gallery items carry batch 0: that links to nothing.
+        let batch = parent.batch_id.filter(|batch| !batch.is_empty() && batch.as_str() != "0");
+        let task = parent.params.get("taskId").and_then(Value::as_str).filter(|task| !task.is_empty()).map(str::to_owned);
+        (batch, task)
+    }
+
     /// Sends the job's request, with its input images read and encoded.
     fn send(&self, job: &Job) -> Result<Submitted, ApiError> {
         match &job.request {
             JobRequest::Classic { request, img2img, controlnet } => {
                 let mut request = request.clone();
+                if request.previous_batch_id.is_none() {
+                    request.previous_batch_id = self.chained_from(job).0;
+                }
+                // A chained request adds its pictures to that batch: what is there now is not
+                // this job's result. Without that list the request goes out unchained.
+                if let Some(previous) = request.previous_batch_id.clone()
+                    && !self.remember_existing(job, &previous, false)
+                {
+                    request.previous_batch_id = None;
+                }
                 if let Some(source) = img2img {
                     let strength = request.img2img.as_ref().map_or(0.6, |input| input.strength);
                     request.img2img = Some(Img2Img { image: self.encode(source)?, strength });
@@ -370,8 +466,13 @@ impl Runner {
                 }
                 self.api.generate(&request)
             }
-            JobRequest::Gem { request, .. } => {
+            JobRequest::Gem { request, video } => {
                 let mut request = request.clone();
+                if request.previous_task_id.is_none() {
+                    let (batch, task) = self.chained_from(job);
+                    // As above: the earlier task's batch may get the new results too.
+                    request.previous_task_id = task.filter(|_| batch.as_ref().is_some_and(|batch| self.remember_existing(job, batch, *video)));
+                }
                 let mut values = Map::new();
                 for (name, value) in std::mem::take(&mut request.form_values) {
                     values.insert(name, self.encode_value(value)?);
@@ -388,6 +489,24 @@ impl Runner {
                 self.api.tool(&request)
             }
         }
+    }
+
+    /// Notes in the job which results `batch` holds before a request chained to it is sent, so
+    /// polling leaves them out. Returns false when the batch could not be listed.
+    fn remember_existing(&self, job: &Job, batch: &RemoteId, video: bool) -> bool {
+        let items = if video { self.video_items(batch) } else { self.image_items(batch) };
+        let Ok(items) = items else { return false };
+        let ids: Vec<Value> = items.into_iter().map(|item| Value::from(item.remote_id.0)).collect();
+        let mut queue = self.shared.queue();
+        let Some(stored) = queue.job_mut(job.id) else { return false };
+        if !stored.params.is_object() {
+            stored.params = Value::Object(Map::new());
+        }
+        if let Value::Object(params) = &mut stored.params {
+            params.insert(EXISTING_KEY.into(), Value::Array(ids));
+        }
+        queue.dirty = true;
+        true
     }
 
     /// Replaces image references inside a form value with base64 (lists too).
@@ -421,7 +540,10 @@ impl Runner {
         };
         let items = if job.request.is_video() { self.video_items(&batch_id) } else { self.image_items(&batch_id) };
         let timeout_ms = i64::from(config.generation.timeout_minutes) * 60_000;
-        let items = match items {
+        // A chained job's batch also lists what was in it before (see `remember_existing`).
+        let existing: Vec<&str> =
+            job.params.get(EXISTING_KEY).and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let items = match items.map(|items| items.into_iter().filter(|item| !existing.contains(&item.remote_id.as_str())).collect::<Vec<_>>()) {
             Ok(items) => items,
             Err(error) => {
                 if now - since > timeout_ms {
@@ -461,6 +583,11 @@ impl Runner {
         let mut stored = Vec::new();
         let mut download_error = None;
         for (index, item) in completed.iter().enumerate() {
+            // Already in the library (a download finished before the app closed): no second copy.
+            if let Ok(Some(known)) = self.library.by_remote_id(&item.remote_id) {
+                stored.push(known.id);
+                continue;
+            }
             match self.store(&job, item, index, completed.len(), config) {
                 Ok(id) => stored.push(id),
                 Err(error) => download_error = Some(error),
@@ -655,6 +782,17 @@ pub(crate) fn read_image(library: &Library, api: &dyn Api, image: &ImageRef) -> 
         }
         ImageRef::Url(url) => api.download(url, MAX_INPUT_BYTES),
     }
+}
+
+/// N from the API's "<model> renders at most N images per request".
+pub(crate) fn max_images_in(message: &str) -> Option<u32> {
+    let lower = message.to_lowercase();
+    if !lower.contains("images per request") {
+        return None;
+    }
+    let rest = &lower[lower.find("at most ")? + "at most ".len()..];
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok().filter(|max| *max > 0)
 }
 
 /// The text shown for an API error: its own message, with a hint for size errors.

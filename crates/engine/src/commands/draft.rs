@@ -10,6 +10,9 @@ use superimage_core::{ComposeMode, Draft, ImageRef, ModelKind};
 use super::{CommandSpec, Params, always};
 use crate::{CommandError, Session};
 
+/// Why ControlNet is not sent (see `superimage_core::request::CONTROLNET_AVAILABLE`).
+pub const CONTROLNET_REFUSED: &str = "Supermachine's API does not accept ControlNet requests at the moment (it answers \"no matching generation method\" for every documented kind), so SuperImage Studio does not send them. Use img2img to start from a picture instead.";
+
 pub const UNDO: &str = "edit.undo";
 pub const REDO: &str = "edit.redo";
 pub const DRAFT_SET: &str = "draft.set";
@@ -214,6 +217,9 @@ fn set_image(session: &mut Session, params: &Value) -> Result<Value, CommandErro
                     strength: strength.or(draft.img2img.as_ref().map(|input| input.strength)).unwrap_or(0.6).clamp(0.0, 1.0),
                 });
             }
+            "controlnet" if image.is_some() && !superimage_core::request::CONTROLNET_AVAILABLE => {
+                return Err(CommandError::Failed(CONTROLNET_REFUSED.into()));
+            }
             "controlnet" => {
                 draft.controlnet = image.map(|image| ControlInput {
                     image,
@@ -320,6 +326,7 @@ fn from_image(session: &mut Session, params: &Value) -> Result<Value, CommandErr
     let preset = Preset { scope, draft: stored, ..Preset::default() };
     session.edit("Remix", |workspace| {
         workspace.draft = preset.apply_to(&workspace.draft);
+        workspace.draft.remix_of = Some(id);
         Ok(())
     })?;
     Ok(json!({ "from": id }))

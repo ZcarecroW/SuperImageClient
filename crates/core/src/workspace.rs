@@ -60,9 +60,13 @@ impl Default for Preset {
 impl Preset {
     /// The form after applying this preset to `current`.
     pub fn apply_to(&self, current: &Draft) -> Draft {
+        // A preset is a fresh start: it is nobody's remix (`remix_of` stays only with the
+        // current settings).
         match self.scope {
-            PresetScope::Everything => self.draft.clone(),
-            PresetScope::Settings => Draft { prompt: current.prompt.clone(), negative_prompt: current.negative_prompt.clone(), ..self.draft.clone() },
+            PresetScope::Everything => Draft { remix_of: None, ..self.draft.clone() },
+            PresetScope::Settings => {
+                Draft { prompt: current.prompt.clone(), negative_prompt: current.negative_prompt.clone(), remix_of: None, ..self.draft.clone() }
+            }
             PresetScope::Prompt => {
                 Draft { prompt: self.draft.prompt.clone(), negative_prompt: self.draft.negative_prompt.clone(), ..current.clone() }
             }

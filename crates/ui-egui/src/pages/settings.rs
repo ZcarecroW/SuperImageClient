@@ -305,7 +305,9 @@ fn number_field(app: &mut App, ui: &mut Ui, key: &str, label: &str, value: f64, 
         }
         app.settings.drafts.insert(key.to_owned(), text);
     }
-    if response.lost_focus() {
+    // The typed text lives only while the field has focus (leaving by the rail draws no
+    // "lost focus" frame); otherwise the field shows the setting.
+    if !response.has_focus() {
         app.settings.drafts.remove(key);
     }
     saved
@@ -324,7 +326,9 @@ fn text_setting(app: &mut App, ui: &mut Ui, key: &str, label: &str, value: &str,
             saved = Some(text.trim().to_owned());
         }
     }
-    if response.lost_focus() {
+    // The typed text lives only while the field has focus (leaving by the rail draws no
+    // "lost focus" frame); otherwise the field shows the setting.
+    if !response.has_focus() {
         app.settings.drafts.remove(key);
     }
     saved
@@ -905,7 +909,7 @@ fn model_cell(app: &mut App, ui: &mut Ui, task: ClaudeTask, current: &ClaudeTask
                 save_task(app, task, |task| task.model = name);
             }
         }
-        if response.lost_focus() {
+        if !response.has_focus() {
             app.settings.drafts.remove(&draft_key);
         }
     }

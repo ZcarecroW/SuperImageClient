@@ -60,14 +60,16 @@ fn retype(harness: &mut Harness<'static, App>, label: &str, text: &str) {
     harness.run();
 }
 
-/// Frames until `done` holds (worker threads answer) or five seconds passed.
+/// Frames until `done` holds (worker threads answer) or five seconds passed. Tasks the app
+/// starts on its own finish at any moment and ask for frames, so a frame that does not come to
+/// rest is not a failure here.
 fn until(harness: &mut Harness<'static, App>, done: impl Fn(&App) -> bool) {
     let start = Instant::now();
     while !done(harness.state()) && start.elapsed() < Duration::from_secs(5) {
-        harness.run();
+        let _ = harness.try_run();
         std::thread::sleep(Duration::from_millis(10));
     }
-    harness.run();
+    let _ = harness.try_run();
 }
 
 #[test]

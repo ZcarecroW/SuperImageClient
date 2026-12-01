@@ -36,7 +36,8 @@ fn main() -> ExitCode {
         }
     }
 
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,superimage=info")).init();
+    let launched = std::time::Instant::now();
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,superimage=info")).format_timestamp_millis().init();
 
     // One window per library: a second start brings the running one to the front and ends. Two
     // windows would overwrite each other's settings, form and queue, and fight over the channel.
@@ -61,7 +62,9 @@ fn main() -> ExitCode {
         }
     };
     let data_dir = services.data_dir.clone();
+    log::debug!("startup: services ready after {} ms", launched.elapsed().as_millis());
     let session = Session::open(services);
+    log::debug!("startup: session open after {} ms", launched.elapsed().as_millis());
 
     let icon = eframe::icon_data::from_png_bytes(include_bytes!("../../../assets/app-icon/superimage-256.png")).ok();
     let mut viewport =
@@ -88,6 +91,7 @@ fn main() -> ExitCode {
                 (None, None)
             };
             let app = App::new(cc, session, platform(), requests);
+            log::debug!("startup: window and app ready after {} ms", launched.elapsed().as_millis());
             Ok(Box::new(Hosted { app, _server: server }))
         }),
     );

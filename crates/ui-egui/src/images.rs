@@ -18,6 +18,13 @@ use superimage_library::{Library, Rgba, decode_rgba};
 const WORKERS: usize = 4;
 /// Textures kept before the least recently used are dropped.
 const CAPACITY: usize = 500;
+/// Texture memory kept (RGBA bytes): a full-size preview is 16 MB, a thumbnail ~0.6 MB, so a
+/// count alone could hold gigabytes of previews.
+const BUDGET_BYTES: usize = 256 * 1024 * 1024;
+/// Requests waiting for a decoder. Scrolling fast past thousands of pictures asks for each one
+/// it passes; the oldest of those are not on screen any more and are dropped (asked again if
+/// they come back into view).
+const MAX_PENDING: usize = 192;
 /// Longest side of a full-size preview texture.
 const FULL_SIDE: u32 = 2048;
 /// Longest side of a web image texture (cards, cloud gallery).
@@ -51,6 +58,8 @@ struct Queue {
 
 pub struct ImageCache {
     slots: HashMap<ImageKey, Slot>,
+    /// RGBA bytes of the ready textures.
+    bytes: usize,
     recent: VecDeque<ImageKey>,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     results: Receiver<(ImageKey, Result<ColorImage, String>)>,
@@ -66,7 +75,7 @@ impl ImageCache {
             let queue = queue.clone();
             let _ = std::thread::Builder::new().name(format!("superimage-images-{index}")).spawn(move || worker.run(&queue));
         }
-        Self { slots: HashMap::new(), recent: VecDeque::new(), queue, results }
+        Self { slots: HashMap::new(), bytes: 0, recent: VecDeque::new(), queue, results }
     }
 
     /// The texture, if loaded; otherwise asks for it and returns `None` for now.
@@ -115,26 +124,43 @@ impl ImageCache {
 
     /// Forgets an image (after an edit or delete) so it is loaded again when shown.
     pub fn forget(&mut self, id: ImageId) {
-        self.slots.remove(&ImageKey::Thumb(id));
-        self.slots.remove(&ImageKey::Full(id));
+        self.remove(&ImageKey::Thumb(id));
+        self.remove(&ImageKey::Full(id));
+    }
+
+    /// Texture memory held now (RGBA bytes), for tests and the frame statistics.
+    pub fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    fn remove(&mut self, key: &ImageKey) {
+        if let Some(Slot::Ready(texture)) = self.slots.remove(key) {
+            self.bytes = self.bytes.saturating_sub(texture_bytes(&texture));
+        }
     }
 
     /// Takes finished decodes and turns them into textures. Call once per frame.
     pub fn pump(&mut self, ctx: &egui::Context) {
         while let Ok((key, result)) = self.results.try_recv() {
             let slot = match result {
-                Ok(image) => Slot::Ready(ctx.load_texture(format!("{key:?}"), image, TextureOptions::LINEAR)),
+                Ok(image) => {
+                    let texture = ctx.load_texture(format!("{key:?}"), image, TextureOptions::LINEAR);
+                    self.bytes += texture_bytes(&texture);
+                    Slot::Ready(texture)
+                }
                 Err(error) => {
                     log::debug!("image {key:?} failed: {error}");
                     Slot::Failed
                 }
             };
+            self.remove(&key);
             self.slots.insert(key, slot);
         }
-        while self.slots.len() > CAPACITY {
+        // The least recently shown go first; what was drawn last frame is at the back.
+        while self.slots.len() > CAPACITY || self.bytes > BUDGET_BYTES {
             let Some(oldest) = self.recent.pop_front() else { break };
             if !matches!(self.slots.get(&oldest), Some(Slot::Loading)) {
-                self.slots.remove(&oldest);
+                self.remove(&oldest);
             }
         }
     }
@@ -147,17 +173,29 @@ impl ImageCache {
             self.recent.remove(position);
         }
         self.recent.push_back(key);
-        if self.recent.len() > CAPACITY * 2 {
-            self.recent.pop_front();
+        // A key that falls out of the order is dropped too, or nothing could evict it later.
+        if self.recent.len() > CAPACITY * 2
+            && let Some(oldest) = self.recent.pop_front()
+            && !matches!(self.slots.get(&oldest), Some(Slot::Loading))
+        {
+            self.remove(&oldest);
         }
     }
 
     fn request(&mut self, key: ImageKey, url: Option<String>) {
         self.slots.insert(key, Slot::Loading);
         let (lock, wake) = &*self.queue;
-        if let Ok(mut queue) = lock.lock() {
-            queue.stack.push(Request { key, url });
-            wake.notify_one();
+        let dropped: Vec<ImageKey> = match lock.lock() {
+            Ok(mut queue) => {
+                queue.stack.push(Request { key, url });
+                wake.notify_one();
+                let excess = queue.stack.len().saturating_sub(MAX_PENDING);
+                queue.stack.drain(..excess).map(|request| request.key).collect()
+            }
+            Err(_) => Vec::new(),
+        };
+        for key in dropped {
+            self.slots.remove(&key);
         }
     }
 }
@@ -170,6 +208,11 @@ impl Drop for ImageCache {
             wake.notify_all();
         }
     }
+}
+
+fn texture_bytes(texture: &TextureHandle) -> usize {
+    let [width, height] = texture.size();
+    width * height * 4
 }
 
 fn hash(text: &str) -> u64 {

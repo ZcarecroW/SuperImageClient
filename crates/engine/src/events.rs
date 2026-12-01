@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use serde::Serialize;
 use superimage_claude::StreamEvent;
-use superimage_core::Cost;
+use superimage_core::{Cost, RemoteId};
 
 use crate::tasks::{TaskId, TaskOutput};
 
@@ -34,6 +34,15 @@ pub(crate) enum Event {
     WatchFound {
         folder: String,
         path: PathBuf,
+    },
+    /// The API refused more than `max_images` per request for this model.
+    ModelLimit {
+        model: RemoteId,
+        max_images: u32,
+    },
+    /// The API answered "model not found" for a listed model.
+    ModelUnavailable {
+        model: RemoteId,
     },
 }
 

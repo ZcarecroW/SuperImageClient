@@ -73,6 +73,27 @@ fn selecting_a_model_shows_its_detail_and_use_in_create_switches_the_form() {
 }
 
 #[test]
+fn styles_and_characters_can_be_narrowed_to_a_category() {
+    let mut harness = models(with_images(0));
+    harness.get(By::new().role(Role::ListBoxOption).label("Mock General")).click();
+    settle(&mut harness);
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Use style Line art").is_some(), "the style is listed");
+    assert!(harness.query_by_label("Use character Anna").is_some(), "the character is listed");
+    // The mock files Anna under Female; Male has nobody, so it is not offered as a filter.
+    harness.get(By::new().role(Role::Button).label("Female (1)")).click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Use character Anna").is_some(), "Anna is a Female character");
+    assert!(harness.query_by_label("Male (0)").is_none() && harness.query_by_label_contains("Male (").is_none(), "empty categories are not offered");
+    harness.get(By::new().role(Role::Button).label("Styles (1)")).click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Use style Line art").is_some());
+    harness.get(By::new().role(Role::Button).label("All styles (1)")).click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Use style Line art").is_some());
+}
+
+#[test]
 fn a_showcase_queues_one_job_per_ticked_model() {
     let mut harness = models(with_images(0));
     assert!(harness.query_by_label("Include Mock General in the showcase").is_none(), "check boxes only in showcase mode");

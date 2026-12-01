@@ -7,7 +7,8 @@ use std::sync::Mutex;
 use serde_json::json;
 use superimage_core::RemoteId;
 use superimage_core::remote::{
-    Account, Category, Character, DryRun, Folder, ImagePrompt, Lora, Model, Page, Pagination, RemoteImage, RemoteStatus, RemoteVideo, Submitted,
+    Account, Category, Character, DryRun, Folder, FolderSort, ImagePrompt, Lora, Model, Page, Pagination, RemoteImage, RemoteStatus, RemoteVideo,
+    Submitted,
 };
 use superimage_core::request::{ClassicRequest, GemRequest, ToolKind, ToolRequest};
 
@@ -30,6 +31,8 @@ struct Submission<'a> {
     prompt: &'a str,
     model: &'a str,
     video: bool,
+    /// `previousBatchId`: like the real API, the new pictures join that batch.
+    chain: Option<&'a RemoteId>,
 }
 
 #[derive(Default)]
@@ -55,6 +58,11 @@ struct State {
     polls_needed: u32,
     /// The next batches end as failed with this reason.
     fail_batches: Option<String>,
+    /// Models (by title) that render fewer images per request than asked, as the real API
+    /// answers for Vega.
+    max_count: HashMap<String, u32>,
+    /// Models (by title) the API lists but answers "model not found" for.
+    unavailable: Vec<String>,
 }
 
 /// See the module documentation.
@@ -129,6 +137,36 @@ impl MockApi {
         self.with(|state| state.fail_batches = reason.map(str::to_owned));
     }
 
+    /// `title` refuses requests for more than `max` images, naming the limit like the real API.
+    pub fn set_max_count(&self, title: &str, max: u32) {
+        self.with(|state| state.max_count.insert(title.to_owned(), max));
+    }
+
+    /// `title` stays listed but `/generate` answers "model not found" for it.
+    pub fn set_unavailable(&self, title: &str) {
+        self.with(|state| state.unavailable.push(title.to_owned()));
+    }
+
+    /// A finished video in the gallery (as if made earlier); returns its id.
+    pub fn seed_video(&self, prompt: &str) -> RemoteId {
+        self.with(|state| {
+            let batch_id = RemoteId(format!("batch-{}", state.next));
+            let id = RemoteId(format!("video-{}", state.next));
+            state.next += 1;
+            let image = RemoteImage {
+                id: id.clone(),
+                batch_id: batch_id.clone(),
+                url: Some(format!("https://mock.invalid/{id}.png")),
+                status: RemoteStatus::Completed,
+                prompt: prompt.to_owned(),
+                model: "Mock Video".into(),
+                ..RemoteImage::default()
+            };
+            state.batches.insert(batch_id, Batch { images: vec![image], polls_left: 0, fail: None, video: true });
+            id
+        })
+    }
+
     pub fn set_balance(&self, credits: f64, gems: f64) {
         self.with(|state| {
             state.account.credits = credits;
@@ -146,7 +184,7 @@ impl MockApi {
     }
 
     fn submit(&self, submission: Submission<'_>) -> Result<Submitted, ApiError> {
-        let Submission { kind, detail, count, credits, gems, prompt, model, video } = submission;
+        let Submission { kind, detail, count, credits, gems, prompt, model, video, chain } = submission;
         self.with(|state| {
             Self::require_key(state)?;
             state.calls.push((kind.to_owned(), detail.to_owned()));
@@ -161,7 +199,8 @@ impl MockApi {
             }
             state.account.credits -= credits;
             state.account.gems -= gems;
-            let batch_id = RemoteId(format!("batch-{}", state.next));
+            let chained = chain.filter(|chain| state.batches.contains_key(*chain)).cloned();
+            let batch_id = chained.clone().unwrap_or_else(|| RemoteId(format!("batch-{}", state.next)));
             state.next += 1;
             let mut images = Vec::new();
             for _ in 0..count.max(1) {
@@ -181,16 +220,45 @@ impl MockApi {
                     ..RemoteImage::default()
                 });
             }
-            let batch = Batch { images, polls_left: state.polls_needed, fail: state.fail_batches.clone(), video };
-            state.batches.insert(batch_id.clone(), batch);
+            let task_id = (kind == "gem").then(|| format!("task-{batch_id}"));
+            let polls = state.polls_needed;
+            let fail = state.fail_batches.clone();
+            match chained.as_ref().and_then(|chained| state.batches.get_mut(chained)) {
+                Some(batch) => {
+                    batch.images.extend(images);
+                    batch.polls_left = polls;
+                }
+                None => {
+                    state.batches.insert(batch_id.clone(), Batch { images, polls_left: polls, fail, video });
+                }
+            }
             Ok(Submitted {
                 batch_id,
                 method: "Vanilla/text2img".into(),
                 type_name: "GENERATE".into(),
+                task_id,
                 credits_remaining: Some(state.account.credits),
                 gems_remaining: Some(state.account.gems),
                 ..Submitted::default()
             })
+        })
+    }
+
+    /// The validation answers of the real API for an unusable model or too many images.
+    fn refuse(&self, title: &str, count: u32) -> Result<(), ApiError> {
+        self.with(|state| {
+            if state.unavailable.iter().any(|name| name == title) {
+                state.calls.push(("refused".into(), title.to_owned()));
+                return Err(ApiError::Invalid { message: "model not found".into(), available_resolutions: Vec::new() });
+            }
+            match state.max_count.get(title) {
+                Some(max) if count > *max => {
+                    state.calls.push(("refused".into(), title.to_owned()));
+                    let short = title.split_whitespace().last().unwrap_or(title);
+                    Err(ApiError::Invalid { message: format!("{short} renders at most {max} images per request"), available_resolutions: Vec::new() })
+                }
+                _ => Ok(()),
+            }
         })
     }
 
@@ -251,16 +319,41 @@ impl Api for MockApi {
     fn gem_models(&self) -> Result<Vec<Model>, ApiError> {
         Ok(self.models.iter().filter(|model| model.uses_gems).cloned().collect())
     }
+    /// Like the real endpoint: id, slug, title, price and `inputs`, nothing else.
+    fn gem_model(&self, id: &RemoteId) -> Result<Model, ApiError> {
+        let model = self
+            .models
+            .iter()
+            .find(|model| &model.id == id && model.type_name == "image")
+            .ok_or_else(|| ApiError::NotFound(format!("GEM model with ID {id} not found")))?;
+        self.with(|state| state.calls.push(("gemModel".into(), id.to_string())));
+        Ok(Model {
+            id: model.id.clone(),
+            slug: model.slug.clone(),
+            title: model.title.clone(),
+            gem_price: model.gem_price,
+            inputs: model.schema().map(|schema| schema.inputs).unwrap_or_default(),
+            ..Model::default()
+        })
+    }
     fn model_categories(&self) -> Result<Vec<Category>, ApiError> {
         Ok(vec![Category { id: "c1".into(), name: "Universal".into() }])
     }
-    fn loras(&self, _model_id: &RemoteId) -> Result<Vec<Lora>, ApiError> {
+    /// One style, "Line art", in the category "Styles"; "Environment" is empty.
+    fn loras(&self, _model_id: &RemoteId, category: Option<&RemoteId>) -> Result<Vec<Lora>, ApiError> {
+        if category.is_some_and(|category| category.as_str() != "lc-styles") {
+            return Ok(Vec::new());
+        }
         Ok(vec![Lora { id: "l1".into(), name: "Line art".into(), slug: "line-art".into(), trigger_words: vec!["lineart".into()], ..Lora::default() }])
     }
     fn lora_categories(&self) -> Result<Vec<Category>, ApiError> {
-        Ok(Vec::new())
+        Ok(vec![Category { id: "lc-styles".into(), name: "Styles".into() }, Category { id: "lc-env".into(), name: "Environment".into() }])
     }
-    fn characters(&self, model_id: &RemoteId) -> Result<Vec<Character>, ApiError> {
+    /// One character, Anna, in the category "Female".
+    fn characters(&self, model_id: &RemoteId, category: Option<&RemoteId>) -> Result<Vec<Character>, ApiError> {
+        if category.is_some_and(|category| category.as_str() != "cc-female") {
+            return Ok(Vec::new());
+        }
         Ok(vec![Character {
             id: "ch1".into(),
             name: "Anna".into(),
@@ -270,7 +363,7 @@ impl Api for MockApi {
         }])
     }
     fn character_categories(&self) -> Result<Vec<Category>, ApiError> {
-        Ok(Vec::new())
+        Ok(vec![Category { id: "cc-female".into(), name: "Female".into() }, Category { id: "cc-male".into(), name: "Male".into() }])
     }
     fn generate(&self, request: &ClassicRequest) -> Result<Submitted, ApiError> {
         let model = self
@@ -282,6 +375,10 @@ impl Api for MockApi {
             message: format!("Resolution {}x{} is not supported by \"{}\".", request.width, request.height, model.title),
             available_resolutions: model.config.resolutions.iter().map(|r| format!("{}x{} ({})", r.width, r.height, r.name)).collect(),
         })?;
+        self.refuse(&request.model, request.count)?;
+        if let Some(previous) = &request.previous_batch_id {
+            self.with(|state| state.calls.push(("chain".into(), previous.to_string())));
+        }
         self.submit(Submission {
             kind: "generate",
             detail: &request.model,
@@ -291,9 +388,11 @@ impl Api for MockApi {
             prompt: &request.prompt,
             model: &model.slug,
             video: false,
+            chain: request.previous_batch_id.as_ref(),
         })
     }
     fn dry_run(&self, request: &ClassicRequest) -> Result<DryRun, ApiError> {
+        self.refuse(&request.model, request.count)?;
         let model = self.models.iter().find(|model| model.title == request.model);
         let each = model.and_then(|model| model.resolution(request.width, request.height)).map_or(0.0, |resolution| resolution.credit_cost);
         Ok(DryRun {
@@ -311,6 +410,9 @@ impl Api for MockApi {
         let count = request.form_values.get("numberResults").and_then(serde_json::Value::as_u64).unwrap_or(1) as u32;
         let prompt = request.form_values.get("positivePrompt").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
         let video = model.type_name == "video";
+        if let Some(previous) = &request.previous_task_id {
+            self.with(|state| state.calls.push(("chain".into(), previous.clone())));
+        }
         self.submit(Submission {
             kind: "gem",
             detail: &model.title,
@@ -320,6 +422,7 @@ impl Api for MockApi {
             prompt: &prompt,
             model: &model.slug,
             video,
+            chain: None,
         })
     }
     fn tool(&self, request: &ToolRequest) -> Result<Submitted, ApiError> {
@@ -342,6 +445,7 @@ impl Api for MockApi {
             prompt: "",
             model: "",
             video: false,
+            chain: None,
         })?;
         submitted.tool = Some(name);
         submitted.credits_cost = Some(request.tool.cost());
@@ -373,6 +477,9 @@ impl Api for MockApi {
     fn move_image(&self, id: &RemoteId, folder: Option<&RemoteId>) -> Result<(), ApiError> {
         self.with(|state| {
             state.calls.push(("move".into(), format!("{id}->{}", folder.map_or("0", RemoteId::as_str))));
+            if let Some(target) = folder.and_then(|folder| state.folders.iter_mut().find(|candidate| &candidate.id == folder)) {
+                target.image_count += 1;
+            }
         });
         Ok(())
     }
@@ -383,7 +490,15 @@ impl Api for MockApi {
     fn videos(&self, batch_id: Option<&RemoteId>, _page: u32) -> Result<Page<RemoteVideo>, ApiError> {
         let images = match batch_id {
             Some(batch) => self.poll(batch),
-            None => Vec::new(),
+            // The gallery: every finished video batch.
+            None => self.with(|state| {
+                state
+                    .batches
+                    .values()
+                    .filter(|batch| batch.video && batch.polls_left == 0)
+                    .flat_map(|batch| batch.images.iter().map(|image| RemoteImage { status: RemoteStatus::Completed, ..image.clone() }))
+                    .collect()
+            }),
         };
         Ok(page(
             images
@@ -405,11 +520,31 @@ impl Api for MockApi {
     fn video(&self, id: &RemoteId) -> Result<RemoteVideo, ApiError> {
         Err(ApiError::NotFound(format!("video {id}")))
     }
-    fn delete_video(&self, _id: &RemoteId) -> Result<(), ApiError> {
+    fn delete_video(&self, id: &RemoteId) -> Result<(), ApiError> {
+        self.with(|state| {
+            state.calls.push(("deleteVideo".into(), id.to_string()));
+            for batch in state.batches.values_mut() {
+                batch.images.retain(|image| &image.id != id);
+            }
+        });
         Ok(())
     }
-    fn folders(&self) -> Result<Vec<Folder>, ApiError> {
-        Ok(self.with(|state| state.folders.clone()))
+    fn folders(&self, sort: FolderSort) -> Result<Vec<Folder>, ApiError> {
+        let mut folders = self.with(|state| {
+            state.calls.push(("folders".into(), format!("{sort:?}")));
+            state.folders.clone()
+        });
+        match sort {
+            FolderSort::Newest => folders.reverse(),
+            FolderSort::Oldest => {}
+            // Like the real API: by bytes, capitals first.
+            FolderSort::NameAscending => folders.sort_by(|a, b| a.name.cmp(&b.name)),
+            FolderSort::NameDescending => folders.sort_by(|a, b| b.name.cmp(&a.name)),
+        }
+        Ok(folders)
+    }
+    fn folder(&self, id: &RemoteId) -> Result<Folder, ApiError> {
+        self.with(|state| state.folders.iter().find(|folder| &folder.id == id).cloned()).ok_or_else(|| ApiError::NotFound(format!("folder {id}")))
     }
     fn create_folder(&self, name: &str) -> Result<Folder, ApiError> {
         Ok(self.with(|state| {

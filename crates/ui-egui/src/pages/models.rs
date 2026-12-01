@@ -18,6 +18,9 @@ use crate::theme::{self, Tokens};
 use crate::widgets::{self, Variant};
 
 /// Narrowest a model card is laid out; the grid fits as many columns as this allows.
+/// Characters of a character's description shown under it (some run to pages; the rest is on
+/// hover).
+const DESCRIPTION_CHARS: usize = 160;
 const CARD_MIN_WIDTH: f32 = 210.0;
 /// Height of a card's picture as a share of its width.
 const CARD_IMAGE_ASPECT: f32 = 0.56;
@@ -74,6 +77,12 @@ enum Capability {
 
 impl Capability {
     const ALL: [Capability; 4] = [Capability::Img2img, Capability::Lora, Capability::Character, Capability::ControlNet];
+
+    /// The capabilities the app can use: the API refuses ControlNet requests at the moment, so a
+    /// model that lists it is not shown as offering it.
+    fn offered() -> impl Iterator<Item = Capability> {
+        Self::ALL.into_iter().filter(|capability| *capability != Capability::ControlNet || superimage_core::request::CONTROLNET_AVAILABLE)
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -159,6 +168,9 @@ pub struct ModelsPage {
     note_draft: Option<(RemoteId, String)>,
     /// Styles and characters asked for once per model (a failure offers "Try again").
     requested: HashSet<(RemoteId, Extra)>,
+    /// The category the styles and the characters are narrowed to; `None`: all.
+    style_category: Option<String>,
+    character_category: Option<String>,
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -306,7 +318,7 @@ fn filter_bar(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens) {
             filters.category = category;
         }
         ui.add_space(t.space.inline);
-        for capability in Capability::ALL {
+        for capability in Capability::offered() {
             let on = filters.capabilities.contains(&capability);
             if widgets::chip(ui, capability.label(), on).on_hover_text(capability.explain()).clicked() {
                 if on {
@@ -316,7 +328,7 @@ fn filter_bar(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens) {
                 }
             }
         }
-        widgets::info(ui, "Show only models that can do all the ticked things: start from your picture (img2img), LoRA styles, consistent characters, ControlNet guides.");
+        widgets::info(ui, "Show only models that can do all the ticked things: start from your picture (img2img), LoRA styles, consistent characters.");
         ui.add_space(t.space.inline);
         if widgets::chip(ui, "Starred", filters.starred).on_hover_text("Only the models you starred").clicked() {
             filters.starred = !filters.starred;
@@ -626,7 +638,7 @@ fn card(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, model: &M
         }
     });
     child.horizontal(|ui| {
-        let all: Vec<Capability> = Capability::ALL.into_iter().filter(|capability| capability.of(&model.capabilities)).collect();
+        let all: Vec<Capability> = Capability::offered().filter(|capability| capability.of(&model.capabilities)).collect();
         let gap = ui.spacing().item_spacing.x;
         let mut used = 0.0;
         let mut shown = 0;
@@ -761,6 +773,11 @@ fn detail_body(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, mo
     ui.label(RichText::new(&model.title).family(theme::display()).size(t.font.heading));
     ui.horizontal(|ui| {
         widgets::badge(ui, model.kind().label(), kind_color(t, model));
+        if app.session.catalog().is_unavailable(model) {
+            widgets::badge(ui, "Unavailable", t.status.warn.fg).on_hover_text(
+                "Supermachine answered \"model not found\" when this model was used through its API, although it is listed. Refresh the models to try it again.",
+            );
+        }
         if let Some(price) = price_text(model) {
             icons::show(ui, if model.kind().uses_gems() { Icon::Gems } else { Icon::Credits }, t.size.icon_sm, kind_color(t, model));
             widgets::mono(ui, format!("{price} per picture"));
@@ -782,6 +799,14 @@ fn detail_body(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, mo
         if widgets::icon_text_button(ui, Icon::Copy, "Copy id", Variant::Ghost).on_hover_text("For scripts, the CLI and grid axes").clicked() {
             ui.ctx().copy_text(model.id.0.clone());
             app.toast(NoticeKind::Success, "Copied", format!("The model id {} is on the clipboard.", model.id));
+        }
+        // A premium model can be asked for on its own: its inputs and price as they are now.
+        if model.kind() == ModelKind::GemImage {
+            let busy = app.session.busy(&TaskKind::Model(model.id.clone()));
+            let reload = ui.add_enabled(!busy, |ui: &mut Ui| widgets::icon_button(ui, Icon::Refresh, "Reload this model", t.size.control_md, false));
+            if reload.on_hover_text("Ask Supermachine for this model's current settings and price").clicked() {
+                app.run(c::MODELS_RELOAD, json!({"model": model.id}));
+            }
         }
     });
     if !model.description.trim().is_empty() {
@@ -829,7 +854,7 @@ fn capabilities(ui: &mut Ui, t: &Tokens, model: &Model) {
         "What it can do",
         Some("Extra ways to steer the picture besides the prompt. They show up in the Create form when the model supports them."),
     );
-    let (yes, no): (Vec<Capability>, Vec<Capability>) = Capability::ALL.into_iter().partition(|capability| capability.of(&model.capabilities));
+    let (yes, no): (Vec<Capability>, Vec<Capability>) = Capability::offered().partition(|capability| capability.of(&model.capabilities));
     for capability in &yes {
         ui.horizontal(|ui| {
             icons::show(ui, Icon::Check, t.size.icon_sm, t.status.good.fg);
@@ -1027,7 +1052,9 @@ fn styles(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, model: 
     if loras.is_empty() {
         widgets::faint(ui, "This model has no styles.");
     }
-    for lora in &loras {
+    let names: Vec<Vec<String>> = loras.iter().map(|lora| lora.categories.clone()).collect();
+    category_chips(ui, t, "styles", &names, &mut page.style_category);
+    for lora in loras.iter().filter(|lora| page.style_category.as_ref().is_none_or(|category| lora.categories.contains(category))) {
         ui.add_space(t.space.inline);
         ui.horizontal(|ui| {
             thumb(app, ui, t, lora.featured_image.as_deref());
@@ -1058,15 +1085,27 @@ fn characters(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, mod
     if characters.is_empty() {
         widgets::faint(ui, "This model has no characters.");
     }
-    for character in &characters {
+    let names: Vec<Vec<String>> = characters.iter().map(|character| character.categories.clone()).collect();
+    category_chips(ui, t, "characters", &names, &mut page.character_category);
+    for character in
+        characters.iter().filter(|character| page.character_category.as_ref().is_none_or(|category| character.categories.contains(category)))
+    {
         ui.add_space(t.space.inline);
         ui.horizontal(|ui| {
             thumb(app, ui, t, character.featured_image.as_deref());
             ui.vertical(|ui| {
                 ui.label(RichText::new(&character.name).family(theme::semibold()).size(t.font.label));
                 ui.label(RichText::new(&character.embed_code).family(FontFamily::Monospace).size(t.font.mono).color(t.text.muted));
-                if !character.description.is_empty() {
-                    widgets::faint(ui, &character.description);
+                // Some descriptions run to several paragraphs: the first lines, the rest on hover.
+                let description = character.description.trim();
+                if !description.is_empty() {
+                    let short: String = description.lines().next().unwrap_or_default().chars().take(DESCRIPTION_CHARS).collect();
+                    let cut = short.len() < description.len();
+                    let shown = if cut { format!("{}…", short.trim_end()) } else { short };
+                    let response = widgets::faint(ui, shown);
+                    if cut {
+                        response.on_hover_text(description);
+                    }
                 }
                 if widgets::button(ui, &format!("Use character {}", character.name), Variant::Secondary)
                     .on_hover_text("Switch the Create form to this model with this character")
@@ -1078,6 +1117,37 @@ fn characters(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, mod
             });
         });
     }
+}
+
+/// "All · Female · Male …" over a list of styles or characters: Supermachine's categories, in
+/// the order they first appear, each with how many items it holds. Hidden when no item has one.
+fn category_chips(ui: &mut Ui, t: &Tokens, what: &str, items: &[Vec<String>], chosen: &mut Option<String>) {
+    let mut counts: Vec<(String, usize)> = Vec::new();
+    for name in items.iter().flatten() {
+        match counts.iter_mut().find(|(seen, _)| seen == name) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((name.clone(), 1)),
+        }
+    }
+    if counts.is_empty() {
+        *chosen = None;
+        return;
+    }
+    if chosen.as_ref().is_some_and(|name| !counts.iter().any(|(seen, _)| seen == name)) {
+        *chosen = None;
+    }
+    ui.add_space(t.space.inline);
+    ui.horizontal_wrapped(|ui| {
+        let all = widgets::chip(ui, &format!("All {what} ({})", items.len()), chosen.is_none());
+        if all.clicked() {
+            *chosen = None;
+        }
+        for (name, count) in &counts {
+            if widgets::chip(ui, &format!("{name} ({count})"), chosen.as_deref() == Some(name.as_str())).clicked() {
+                *chosen = Some(name.clone());
+            }
+        }
+    });
 }
 
 fn my_notes(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, model: &Model) {

@@ -15,7 +15,9 @@ use log::{debug, warn};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
 use superimage_core::RemoteId;
-use superimage_core::remote::{Account, Category, Character, DryRun, Folder, ImagePrompt, Lora, Model, Page, RemoteImage, RemoteVideo, Submitted};
+use superimage_core::remote::{
+    Account, Category, Character, DryRun, Folder, FolderSort, ImagePrompt, Lora, Model, Page, RemoteImage, RemoteVideo, Submitted,
+};
 use superimage_core::request::{ClassicRequest, GemRequest, ToolKind, ToolRequest};
 use ureq::Agent;
 use ureq::http::{HeaderMap, Response, StatusCode, Uri};
@@ -323,22 +325,27 @@ impl Api for HttpApi {
         self.all_pages("/models/gems", &[])
     }
 
+    fn gem_model(&self, id: &RemoteId) -> Result<Model, ApiError> {
+        let path = format!("/models/gems/id/{}", segment(id)?);
+        decode_single(&self.call(Method::Get, &path, &[], None)?, &path, &["model", "data"])
+    }
+
     fn model_categories(&self) -> Result<Vec<Category>, ApiError> {
         Ok(self.get::<Page<Category>>("/models/categories", &[])?.items)
     }
 
-    fn loras(&self, model_id: &RemoteId) -> Result<Vec<Lora>, ApiError> {
+    fn loras(&self, model_id: &RemoteId, category: Option<&RemoteId>) -> Result<Vec<Lora>, ApiError> {
         require_id(model_id)?;
-        self.all_pages("/loras", &[("modelId", model_id.0.clone())])
+        self.all_pages("/loras", &listing_query(model_id, category))
     }
 
     fn lora_categories(&self) -> Result<Vec<Category>, ApiError> {
         Ok(self.get::<Page<Category>>("/loras/categories", &[])?.items)
     }
 
-    fn characters(&self, model_id: &RemoteId) -> Result<Vec<Character>, ApiError> {
+    fn characters(&self, model_id: &RemoteId, category: Option<&RemoteId>) -> Result<Vec<Character>, ApiError> {
         require_id(model_id)?;
-        self.all_pages("/characters", &[("modelId", model_id.0.clone())])
+        self.all_pages("/characters", &listing_query(model_id, category))
     }
 
     fn character_categories(&self) -> Result<Vec<Category>, ApiError> {
@@ -447,8 +454,14 @@ impl Api for HttpApi {
         self.call(Method::Delete, &path, &[], None).map(drop)
     }
 
-    fn folders(&self) -> Result<Vec<Folder>, ApiError> {
-        self.all_pages("/folders", &[])
+    fn folders(&self, sort: FolderSort) -> Result<Vec<Folder>, ApiError> {
+        let (by, order) = sort.query();
+        self.all_pages("/folders", &[("sortBy", by.to_owned()), ("orderBy", order.to_owned())])
+    }
+
+    fn folder(&self, id: &RemoteId) -> Result<Folder, ApiError> {
+        let path = format!("/folders/{}", segment(id)?);
+        decode_single(&self.call(Method::Get, &path, &[], None)?, &path, &["folder", "data"])
     }
 
     fn create_folder(&self, name: &str) -> Result<Folder, ApiError> {
@@ -496,6 +509,15 @@ impl Api for HttpApi {
             }
         }
     }
+}
+
+/// `modelId` and, when given, `categoryId` for the LoRA and character listings.
+fn listing_query(model_id: &RemoteId, category: Option<&RemoteId>) -> Vec<(&'static str, String)> {
+    let mut query = vec![("modelId", model_id.0.clone())];
+    if let Some(category) = category.filter(|category| !category.is_empty()) {
+        query.push(("categoryId", category.0.clone()));
+    }
+    query
 }
 
 /// The one agent configuration: errors as answers (to read their JSON and headers), bounded

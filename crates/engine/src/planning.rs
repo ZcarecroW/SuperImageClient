@@ -43,6 +43,10 @@ pub enum PlanError {
     UnknownModel(String),
     #[error("This would queue {0} jobs; at most {MAX_JOBS} can be queued at once.")]
     TooMany(usize),
+    #[error(
+        "Supermachine does not offer {0} through its API at the moment (it answers \"model not found\"). Choose another model, or refresh the models to try it again."
+    )]
+    Unavailable(String),
     #[error("{0}")]
     Other(String),
 }
@@ -161,7 +165,53 @@ pub fn plan(draft: &Draft, context: &PlanContext<'_>) -> Result<Plan, PlanError>
             }
         }
     }
+    let before = plan.jobs.len();
+    plan.jobs = split_by_limit(std::mem::take(&mut plan.jobs), context.catalog);
+    if plan.jobs.len() > before {
+        plan.warnings.push(format!(
+            "{} renders at most {} images per request, so this is sent as several requests.",
+            model.title,
+            context.catalog.max_images(model)
+        ));
+    }
     finish(plan)
+}
+
+/// Splits classic jobs that ask for more images than their model renders per request.
+fn split_by_limit(jobs: Vec<Job>, catalog: &Catalog) -> Vec<Job> {
+    let mut out = Vec::with_capacity(jobs.len());
+    for job in jobs {
+        match job.model_id.as_ref().and_then(|id| catalog.model(id)) {
+            Some(model) if matches!(job.request, JobRequest::Classic { .. }) => out.extend(split_job(job, catalog.max_images(model))),
+            _ => out.push(job),
+        }
+    }
+    out
+}
+
+/// A classic job as jobs of at most `max` images each; any other job comes back as it is. A
+/// fixed seed moves on by the images before each part, so no picture is made twice.
+pub(crate) fn split_job(job: Job, max: u32) -> Vec<Job> {
+    let JobRequest::Classic { request, .. } = &job.request else { return vec![job] };
+    let count = request.count;
+    if max == 0 || count <= max {
+        return vec![job];
+    }
+    let mut parts = Vec::new();
+    let mut done = 0;
+    while done < count {
+        let images = (count - done).min(max);
+        let mut part = job.clone();
+        if let JobRequest::Classic { request, .. } = &mut part.request {
+            request.count = images;
+            request.seed = request.seed.map(|seed| seed.wrapping_add(u64::from(done)));
+        }
+        part.expected = images;
+        part.estimate = job.estimate.scaled(f64::from(images) / f64::from(count));
+        parts.push(part);
+        done += images;
+    }
+    parts
 }
 
 /// One image per model with the same prompt: a quick way to compare models.
@@ -246,13 +296,16 @@ fn job_for(
     grid: Option<GridRef>,
     context: &PlanContext<'_>,
 ) -> Result<Job, PlanError> {
+    if context.catalog.is_unavailable(model) {
+        return Err(PlanError::Unavailable(model.title.clone()));
+    }
     let (request, estimate, expected) = match model.kind() {
         ModelKind::Classic => {
             let mut request = draft.classic_request(model, prompt, seed, None, None)?;
             // Input images travel as references and are read when the job is sent.
             let caps = model.capabilities;
             let img2img = draft.img2img.as_ref().filter(|_| caps.img2img);
-            let controlnet = draft.controlnet.as_ref().filter(|_| caps.controlnet);
+            let controlnet = draft.controlnet.as_ref().filter(|_| caps.controlnet && superimage_core::request::CONTROLNET_AVAILABLE);
             if let Some(input) = img2img {
                 request.img2img = Some(Img2Img { image: String::new(), strength: input.strength.clamp(0.0, 1.0) });
             }
@@ -322,10 +375,15 @@ fn job_for(
         created_at: now_millis(),
         group: group.cloned(),
         grid,
-        parent: draft.img2img.as_ref().and_then(|input| match input.image {
-            ImageRef::Library(id) => Some(id),
-            _ => None,
-        }),
+        // The start image, else the image the form was remixed from.
+        parent: draft
+            .img2img
+            .as_ref()
+            .and_then(|input| match input.image {
+                ImageRef::Library(id) => Some(id),
+                _ => None,
+            })
+            .or(draft.remix_of),
         model_id: Some(model.id.clone()),
         model_title: model.title.clone(),
         params: json!({

@@ -9,7 +9,7 @@ use std::sync::mpsc::Sender;
 use serde::Serialize;
 use serde_json::Value;
 use superimage_claude::tasks::{Advice, Critique, PromptIdea, Rewrite, Storyboard, Tagging};
-use superimage_core::remote::{Account, Category, Character, Folder, Lora, Model, Page, RemoteImage};
+use superimage_core::remote::{Account, Category, Character, Folder, Lora, Model, Page, RemoteImage, RemoteVideo};
 use superimage_core::{ClaudeTask, ImageId, RemoteId};
 
 use crate::events::Event;
@@ -37,18 +37,35 @@ pub(crate) enum TaskOutput {
         videos: Vec<Model>,
         categories: Vec<Category>,
     },
+    /// A model's LoRA styles, each with its categories (and the categories, when asked for).
     Loras {
         model: RemoteId,
         loras: Vec<Lora>,
+        categories: Vec<Category>,
     },
     Characters {
         model: RemoteId,
         characters: Vec<Character>,
+        categories: Vec<Category>,
     },
+    /// A premium image model asked for again (its current inputs and price).
+    ModelReloaded(Box<Model>),
     Folders(Vec<Folder>),
+    /// Pictures moved between folders, and those folders asked for again (their counts).
+    Moved {
+        moved: usize,
+        folders: Vec<Folder>,
+    },
     CloudImages {
         folder: Option<RemoteId>,
         page: Page<RemoteImage>,
+    },
+    CloudVideos(Page<RemoteVideo>),
+    /// Pictures or videos deleted from the gallery.
+    CloudDeleted {
+        ids: Vec<RemoteId>,
+        videos: bool,
+        errors: Vec<String>,
     },
     /// Image to prompt.
     Described {
@@ -89,6 +106,8 @@ pub enum TaskKind {
     Catalog,
     Loras(RemoteId),
     Characters(RemoteId),
+    /// One model asked for again.
+    Model(RemoteId),
     Cloud,
     ImageToPrompt,
     Claude(ClaudeTask),

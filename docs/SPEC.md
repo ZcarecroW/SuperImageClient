@@ -33,9 +33,14 @@ This file records what the app does and why. `docs/architecture.md` says how it 
 - **Model picker** with search, favourites first, recently used, model cards.
 - **Classic form** (credit models): prompt, negative prompt, resolution chips from the model's
   list with credit cost, count 1-4, seed (random/fixed, lock), steps and guidance within the
-  model's range, sampler, LoRA style (`style` + trigger words), character (embed code),
-  img2img (image + strength), ControlNet (image + type), options (tiling, face enhance, prompt
-  enhance), target folder.
+  model's range, sampler (Supermachine's 14), LoRA style (`style` + trigger words), character
+  (embed code), img2img (image + strength), options (tiling, face enhance, prompt enhance),
+  target folder. ControlNet is documented by the API but every request is refused ("no
+  matching generation method"), so it is not offered (`CONTROLNET_AVAILABLE`).
+- **Per-model limits the API does not list**: a model that renders fewer images per request
+  (Vega: 2) has larger requests split into several (seeds continue, no picture twice); the limit
+  is learned from the API's answer and kept with the catalog. A listed model the API answers
+  "model not found" for is marked unavailable until the models are refreshed.
 - **Schema form** (GEM image and video models): a form generated from the model's `inputSchema`
   (text, textarea, number, slider, boolean, dropdown, multi-select, image drop zones), gem cost
   from multipliers.
@@ -66,20 +71,26 @@ This file records what the app does and why. `docs/architecture.md` says how it 
   favourite, tag, date, cloud folder), sort.
 - Ratings (0-5), favourite, tags, title, notes.
 - **Lineage**: parent/child links (image → upscale → edit …) shown as a family strip.
-- **Remix**: load an image's settings into the form; **variations** (same settings, new seeds or
-  small changes).
+- **Remix**: load an image's settings into the form; the results join that image's family and
+  Supermachine links the new batch to the old one (`previousBatchId`, `previousTaskId` for
+  premium models). **Variations** (same settings, new seeds or small changes).
 - **Compare**: 2-4 images side by side, or two with a before/after slider.
 - **Export**: copy image / prompt, save as, export selection as ZIP (images + JSON sidecars),
   contact sheet PNG.
-- **Cloud**: browse the Supermachine gallery and folders, import cloud images into the library,
-  move images between folders, create/rename/delete folders.
+- **Cloud**: browse the Supermachine gallery, its folders (sorted by date or name) and its
+  videos; import pictures and videos into the library; move pictures between folders (only the
+  touched folders are asked for again); create/rename/delete folders; delete pictures and videos
+  from the gallery (asks first). The API lists only the 10 newest pictures outside folders; the
+  app says so.
 
 ### Models
 
 - Browser with cards (featured image, title, categories, capability badges, cost range, credits
   or gems) and filters (type, category, capability, favourites).
 - Detail: description, resolutions with costs, step/guidance ranges, capabilities, input schema
-  (GEM/video), LoRAs and characters (with previews, trigger words, embed codes, "use" buttons).
+  (GEM/video), LoRAs and characters (with previews, trigger words, embed codes, "use" buttons,
+  narrowed by Supermachine's categories). A premium model can be reloaded on its own
+  (`GET /models/gems/id/:id`).
 - Own notes, rating and favourite per model; "last used".
 - **Showcase**: generate one image per selected model from a test prompt to compare models.
 

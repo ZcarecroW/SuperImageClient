@@ -126,6 +126,9 @@ pub struct Draft {
     pub gem_values: Map<String, Value>,
     pub batch: BatchSettings,
     pub grid: GridPlan,
+    /// The library image this form was loaded from (Remix): results become its family, and
+    /// Supermachine links the new batch to that image's (`previousBatchId`).
+    pub remix_of: Option<ImageId>,
 }
 
 impl Default for Draft {
@@ -151,6 +154,7 @@ impl Default for Draft {
             gem_values: Map::new(),
             batch: BatchSettings::default(),
             grid: GridPlan::default(),
+            remix_of: None,
         }
     }
 }

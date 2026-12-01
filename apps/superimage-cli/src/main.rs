@@ -238,12 +238,19 @@ fn cli_exe() -> Option<PathBuf> {
 }
 
 fn open_session(background: bool) -> Result<Session, CliError> {
-    let services = real_services(RealOptions { cli_exe: cli_exe(), background }).map_err(CliError::Setup)?;
-    let mut session = Session::open(services);
+    let session = open_any_session(background)?;
     if !session.has_key() {
         return Err(CliError::Setup("No API key. Run `superimage-cli key` (or set SUPERIMAGE_API_KEY), or add one in the app.".into()));
     }
-    if session.catalog_is_stale() {
+    Ok(session)
+}
+
+/// A session with or without a key: each command says itself when it needs one (local ones,
+/// such as importing into the library, work without).
+fn open_any_session(background: bool) -> Result<Session, CliError> {
+    let services = real_services(RealOptions { cli_exe: cli_exe(), background }).map_err(CliError::Setup)?;
+    let mut session = Session::open(services);
+    if session.has_key() && session.catalog_is_stale() {
         let answer = run(&mut session, c::MODELS_REFRESH, Value::Null)?;
         wait_answer(&mut session, &answer, Duration::from_secs(90))?;
     }
@@ -341,7 +348,7 @@ fn execute(command: Command) -> Result<Option<Value>, CliError> {
             if confirm && let Some(object) = params.as_object_mut() {
                 object.insert("confirm".into(), Value::Bool(true));
             }
-            let mut session = open_session(wait)?;
+            let mut session = open_any_session(wait)?;
             let answer = run(&mut session, &id, params)?;
             if wait { Ok(Some(wait_answer(&mut session, &answer, Duration::from_secs(900))?)) } else { Ok(Some(answer)) }
         }

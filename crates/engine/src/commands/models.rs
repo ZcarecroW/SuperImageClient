@@ -17,6 +17,7 @@ pub const MODELS_GET: &str = "models.get";
 pub const MODELS_SELECT: &str = "models.select";
 pub const MODELS_LORAS: &str = "models.loras";
 pub const MODELS_CHARACTERS: &str = "models.characters";
+pub const MODELS_RELOAD: &str = "models.reload";
 pub const MODELS_SET_NOTE: &str = "models.setNote";
 pub const MODELS_TOGGLE_FAVORITE: &str = "models.toggleFavorite";
 pub const ACCOUNT_REFRESH: &str = "account.refresh";
@@ -63,11 +64,29 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     spec(MODELS_SELECT, "Show model", "Models", "Shows a model in the model browser.", "{model}", select_model),
     CommandSpec {
         enabled: needs_key,
-        ..spec(MODELS_LORAS, "Load LoRA styles", "Models", "Loads the LoRA styles a model supports.", "{model?}", loras)
+        ..spec(MODELS_LORAS, "Load LoRA styles", "Models", "Loads the LoRA styles a model supports, each with its categories.", "{model?}", loras)
     },
     CommandSpec {
         enabled: needs_key,
-        ..spec(MODELS_CHARACTERS, "Load characters", "Models", "Loads the consistent characters a model supports.", "{model?}", characters)
+        ..spec(
+            MODELS_CHARACTERS,
+            "Load characters",
+            "Models",
+            "Loads the consistent characters a model supports, each with its categories.",
+            "{model?}",
+            characters,
+        )
+    },
+    CommandSpec {
+        enabled: needs_key,
+        ..spec(
+            MODELS_RELOAD,
+            "Reload model",
+            "Models",
+            "Asks Supermachine for one premium model again (its current inputs and price); other models reload with the whole list.",
+            "{model?}",
+            reload_model,
+        )
     },
     spec(MODELS_SET_NOTE, "Edit model notes", "Models", "Your own notes and rating (0-5) for a model.", "{model, notes?, rating?}", set_note),
     spec(MODELS_TOGGLE_FAVORITE, "Star model", "Models", "Stars or unstars a model; starred models come first.", "{model}", toggle_favorite),
@@ -151,11 +170,9 @@ pub(crate) fn catalog_loaded(session: &mut Session, images: Vec<Model>, videos: 
     session.catalog.models = models;
     session.catalog.categories = categories;
     session.catalog.fetched_at = now_millis();
-    if let Ok(json) = serde_json::to_string(&session.catalog)
-        && let Err(error) = session.library().cache_put("catalog", &json)
-    {
-        log::warn!("couldn't cache the catalog: {error}");
-    }
+    // A fresh listing is the moment to try models again that were "not found" before.
+    session.catalog.limits.unavailable.clear();
+    session.save_catalog();
     // A fresh form gets a sensible model.
     let missing = session.draft().model_id.as_ref().is_none_or(|id| session.catalog.model(id).is_none());
     if missing && let Some(model) = session.catalog.default_model().cloned() {
@@ -237,8 +254,20 @@ fn loras(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     }
     let api = session.services.api.clone();
     let id = model.id.clone();
+    let known = session.catalog.lora_categories.clone();
     let task = session.start_task(TaskKind::Loras(model.id.clone()), "Loading LoRA styles", move |_| {
-        api.loras(&id).map(|loras| TaskOutput::Loras { model: id, loras }).map_err(|error| error.to_string())
+        let mut loras = api.loras(&id, None).map_err(|error| error.to_string())?;
+        let categories = if known.is_empty() { api.lora_categories().unwrap_or_default() } else { known };
+        // The items do not name their category: list each category once and note it.
+        if !loras.is_empty() {
+            for category in &categories {
+                let Ok(members) = api.loras(&id, Some(&category.id)) else { continue };
+                for lora in loras.iter_mut().filter(|lora| members.iter().any(|member| member.id == lora.id)) {
+                    lora.categories.push(category.name.clone());
+                }
+            }
+        }
+        Ok(TaskOutput::Loras { model: id, loras, categories })
     });
     Ok(json!({ "task": task }))
 }
@@ -250,10 +279,66 @@ fn characters(session: &mut Session, params: &Value) -> Result<Value, CommandErr
     }
     let api = session.services.api.clone();
     let id = model.id.clone();
+    let known = session.catalog.character_categories.clone();
     let task = session.start_task(TaskKind::Characters(model.id.clone()), "Loading characters", move |_| {
-        api.characters(&id).map(|characters| TaskOutput::Characters { model: id, characters }).map_err(|error| error.to_string())
+        let mut characters = api.characters(&id, None).map_err(|error| error.to_string())?;
+        let categories = if known.is_empty() { api.character_categories().unwrap_or_default() } else { known };
+        if !characters.is_empty() {
+            for category in &categories {
+                let Ok(members) = api.characters(&id, Some(&category.id)) else { continue };
+                for character in characters.iter_mut().filter(|character| members.iter().any(|member| member.id == character.id)) {
+                    character.categories.push(category.name.clone());
+                }
+            }
+        }
+        Ok(TaskOutput::Characters { model: id, characters, categories })
     });
     Ok(json!({ "task": task }))
+}
+
+fn reload_model(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let model = model_of(session, &Params::new(MODELS_RELOAD, params))?;
+    if model.kind() != ModelKind::GemImage {
+        // Classic and video models come only with the whole listing.
+        return refresh_models(session, &Value::Null);
+    }
+    let api = session.services.api.clone();
+    let id = model.id.clone();
+    let task = session.start_task(TaskKind::Model(model.id.clone()), "Loading the model again", move |_| {
+        api.gem_model(&id).map(|model| TaskOutput::ModelReloaded(Box::new(model))).map_err(|error| error.to_string())
+    });
+    Ok(json!({ "task": task }))
+}
+
+/// Folds a premium model asked for again into the catalog: its price and inputs (the single
+/// answer carries nothing else).
+pub(crate) fn model_reloaded(session: &mut Session, fresh: Model) -> Value {
+    let Some(model) = session.catalog.models.iter_mut().find(|model| model.id == fresh.id) else {
+        return json!({ "reloaded": false });
+    };
+    if fresh.gem_price.is_some() {
+        model.gem_price = fresh.gem_price;
+    }
+    if !fresh.inputs.is_empty() {
+        match model.input_schema.as_mut() {
+            Some(schema) => {
+                schema.inputs = fresh.inputs;
+                if let Some(price) = fresh.gem_price.filter(|price| *price > 0.0) {
+                    schema.base_cost = Some(price);
+                }
+            }
+            None => model.inputs = fresh.inputs,
+        }
+    }
+    if !fresh.description.is_empty() {
+        model.description = fresh.description;
+    }
+    if fresh.featured_image.is_some() {
+        model.featured_image = fresh.featured_image;
+    }
+    let answer = json!({ "reloaded": true, "model": model.id, "price": model.price_range() });
+    session.save_catalog();
+    answer
 }
 
 fn set_note(session: &mut Session, params: &Value) -> Result<Value, CommandError> {

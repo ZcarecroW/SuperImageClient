@@ -113,6 +113,9 @@ pub struct Session {
     cloud_epoch: u64,
     notices: Vec<Notice>,
     pub(crate) spent_session: Cost,
+    /// Counts recorded spending: `spent` reads the library again only when this or the day moved.
+    pub(crate) spend_revision: u64,
+    spent_today: std::sync::Mutex<Option<SpentKey>>,
     library_revision: u64,
     last_library_check: Option<Instant>,
     latest_library_id: Option<ImageId>,
@@ -153,6 +156,8 @@ impl Session {
             cloud_epoch: 0,
             notices: settings_notice.into_iter().chain(workspace_notice).collect(),
             spent_session: Cost::ZERO,
+            spend_revision: 0,
+            spent_today: std::sync::Mutex::new(None),
             library_revision: 0,
             last_library_check: None,
             latest_library_id: None,
@@ -419,8 +424,20 @@ impl Session {
         if let Ok(Some((json, at))) = self.services.library.cache_get("catalog")
             && let Ok(mut catalog) = serde_json::from_str::<Catalog>(&json)
         {
-            catalog.fetched_at = at;
+            // The catalog is saved again when a limit is learned: its own time is the fetch's.
+            if catalog.fetched_at <= 0 {
+                catalog.fetched_at = at;
+            }
             self.catalog = catalog;
+        }
+    }
+
+    /// Keeps the catalog (with what was learned about its models) for the next start.
+    pub(crate) fn save_catalog(&self) {
+        if let Ok(json) = serde_json::to_string(&self.catalog)
+            && let Err(error) = self.services.library.cache_put("catalog", &json)
+        {
+            log::warn!("couldn't cache the catalog: {error}");
         }
     }
 
@@ -455,6 +472,16 @@ impl Session {
         self.shared.queue().paused
     }
 
+    /// Jobs being sent, generated or downloaded, and jobs waiting (queued or held), counted
+    /// without copying the queue.
+    pub fn queue_counts(&self) -> (usize, usize) {
+        let queue = self.shared.queue();
+        let running = queue.jobs.iter().filter(|job| job.state.is_active()).count();
+        let waiting =
+            queue.jobs.iter().filter(|job| matches!(job.state, superimage_core::JobState::Queued | superimage_core::JobState::Held { .. })).count();
+        (running, waiting)
+    }
+
     /// Unfinished jobs and their estimated cost.
     pub fn queue_summary(&self) -> (usize, Cost) {
         let queue = self.shared.queue();
@@ -484,8 +511,19 @@ impl Session {
     }
 
     /// What has been spent today (this profile, from the library's records) and this session.
+    /// Cheap enough to call every frame: the library is asked once per day, profile and spend.
     pub fn spent(&self) -> Spent {
-        let today = self.services.library.spent_since(start_of_today(), Some(&self.active_profile_id())).unwrap_or(Cost::ZERO);
+        // The library revision moves when another process (the CLI, the MCP server) added results.
+        let key = (start_of_today(), self.spend_revision, self.library_revision, self.active_profile_id());
+        let mut cache = self.spent_today.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let today = match cache.as_ref() {
+            Some((cached, cost)) if *cached == key => *cost,
+            _ => {
+                let cost = self.services.library.spent_since(key.0, Some(&key.3)).unwrap_or(Cost::ZERO);
+                *cache = Some((key, cost));
+                cost
+            }
+        };
         Spent { today, session: self.spent_session }
     }
 
@@ -614,8 +652,17 @@ impl Session {
                     self.notice(Notice { kind: NoticeKind::Error, title: format!("Failed: {label}"), body: error, desktop: true });
                 }
             }
+            Event::ModelLimit { model, max_images } => {
+                self.catalog.limits.max_images.insert(model, max_images);
+                self.save_catalog();
+            }
+            Event::ModelUnavailable { model } => {
+                self.catalog.limits.unavailable.insert(model, now_millis());
+                self.save_catalog();
+            }
             Event::Spent { cost, credits_left, gems_left } => {
                 self.spent_session += cost;
+                self.spend_revision += 1;
                 if let Some(account) = self.account.as_mut() {
                     if let Some(credits) = credits_left {
                         account.credits = credits;
@@ -793,6 +840,10 @@ fn load_workspace(dir: &std::path::Path) -> (Workspace, Option<Notice>) {
 }
 
 /// Unix ms of local midnight today.
+/// What `Session::spent` cached: (start of the day, spend and library revisions, profile) and
+/// the amount.
+type SpentKey = ((i64, u64, u64, String), Cost);
+
 pub fn start_of_today() -> i64 {
     let now = chrono::Local::now();
     now.date_naive()

@@ -98,6 +98,12 @@ impl Estimate {
     pub fn describe(&self) -> String {
         if self.exact { self.cost.describe() } else { format!("≈ {}", self.cost.describe()) }
     }
+
+    /// This estimate for a part of the job (`factor` of its images): a job split in two.
+    pub fn scaled(&self, factor: f64) -> Estimate {
+        let factor = if factor.is_finite() { factor.max(0.0) } else { 1.0 };
+        Estimate { cost: Cost { credits: self.cost.credits * factor, gems: self.cost.gems * factor }, exact: self.exact, note: self.note.clone() }
+    }
 }
 
 impl Add for Estimate {

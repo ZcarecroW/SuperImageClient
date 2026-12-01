@@ -140,7 +140,7 @@ fn listings_follow_every_page_and_stop_at_the_last() {
     };
     let server = serve(vec![page(1, &["a", "b"]), page(2, &["c", "d"]), page(3, &["e"])]);
     let api = api_for(&server);
-    let loras = api.loras(&RemoteId::from("pw77ym1w11a78vp")).unwrap();
+    let loras = api.loras(&RemoteId::from("pw77ym1w11a78vp"), None).unwrap();
     let ids: Vec<&str> = loras.iter().map(|lora| lora.id.as_str()).collect();
     assert_eq!(ids, ["a", "b", "c", "d", "e"]);
     let seen = server.seen();

@@ -3,6 +3,7 @@
 //! The key is read from that file and never printed.
 
 use superimage_api::{Api, ApiConfig, HttpApi, ModelList};
+use superimage_core::remote::{FolderSort, ModelKind};
 
 #[test]
 #[ignore = "talks to the real API; needs SUPERIMAGE_LIVE_KEY_FILE"]
@@ -29,8 +30,27 @@ fn live_free_endpoints_answer_and_decode() {
     assert_eq!(ids.len(), models.len(), "paging returned a model twice");
 
     let with_loras = models.iter().find(|model| model.capabilities.lora).expect("a model with LoRA support");
-    let loras = api.loras(&with_loras.id).expect("GET /loras?modelId=");
-    let folders = api.folders().expect("GET /folders");
+    let loras = api.loras(&with_loras.id, None).expect("GET /loras?modelId=");
+    let categories = api.lora_categories().expect("GET /loras/categories");
+    let mut in_categories = 0;
+    for category in &categories {
+        let members = api.loras(&with_loras.id, Some(&category.id)).expect("GET /loras?modelId=&categoryId=");
+        assert!(members.iter().all(|member| loras.iter().any(|lora| lora.id == member.id)), "a category lists only the model's styles");
+        in_categories += members.len();
+    }
+    let folders = api.folders(FolderSort::NameAscending).expect("GET /folders?sortBy=name");
+    // The API sorts names by their bytes: capitals before small letters ("Zebra" < "apple").
+    let names: Vec<&str> = folders.iter().map(|folder| folder.name.as_str()).collect();
+    assert!(names.windows(2).all(|pair| pair[0] <= pair[1]), "sorted by name: {names:?}");
+    if let Some(first) = folders.first() {
+        let one = api.folder(&first.id).expect("GET /folders/:id");
+        assert_eq!((one.id.clone(), one.image_count), (first.id.clone(), first.image_count));
+    }
+    let premium = models.iter().find(|model| model.kind() == ModelKind::GemImage).expect("a premium model");
+    let fresh = api.gem_model(&premium.id).expect("GET /models/gems/id/:id");
+    assert_eq!(fresh.title, premium.title);
+    assert!(!fresh.inputs.is_empty(), "the single answer carries the inputs");
+    eprintln!("live: {} LoRA categories cover {in_categories} of {} styles", categories.len(), loras.len());
 
     let rates = api.rate_status();
     assert_eq!(rates.reads.limit, 60, "the read budget is reported");

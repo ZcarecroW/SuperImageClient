@@ -201,6 +201,166 @@ fn a_tool_run_on_a_library_image_links_the_result_to_its_parent() {
 }
 
 #[test]
+fn a_model_that_renders_fewer_images_per_request_gets_the_rest_sent_apart_and_the_limit_is_learned() {
+    let mut fixture = fixture();
+    fixture.api.set_max_count("Mock General", 2);
+    let session = &mut fixture.session;
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": "a lighthouse", "width": 512, "height": 512, "count": 4, "seed": 100}));
+    let first = session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    assert_eq!(first["jobs"].as_array().map(Vec::len), Some(1), "nothing is known about the limit yet");
+    run_queue(session);
+    let jobs = session.jobs();
+    let made: usize = jobs.iter().map(|job| if let JobState::Done { images, .. } = &job.state { images.len() } else { 0 }).sum();
+    assert_eq!(made, 4, "all four pictures arrive: {:?}", jobs.iter().map(|job| &job.state).collect::<Vec<_>>());
+    assert!(jobs.iter().all(|job| job.expected <= 2), "no request asks for more than the model renders");
+    let seeds: Vec<Option<u64>> = jobs
+        .iter()
+        .map(|job| match &job.request {
+            superimage_core::JobRequest::Classic { request, .. } => request.seed,
+            _ => None,
+        })
+        .collect();
+    assert_eq!(seeds, [Some(100), Some(102)], "the second part goes on from the first one's seeds");
+    let charged: f64 = jobs.iter().map(|job| job.estimate.cost.credits).sum();
+    assert!((charged - 4.0).abs() < 1e-9, "the parts cost what the whole did");
+    // The next request is split before it is sent.
+    let second = session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    assert_eq!(second["jobs"].as_array().map(Vec::len), Some(2), "{second}");
+    assert!(second["warnings"].to_string().contains("at most 2"), "{second}");
+    let refused = fixture.api.calls().iter().filter(|(kind, _)| kind == "refused").count();
+    assert_eq!(refused, 1, "the API refused only the first, too large request");
+}
+
+#[test]
+fn a_listed_model_the_api_does_not_know_fails_clearly_and_is_offered_again_after_a_refresh() {
+    let mut fixture = fixture();
+    fixture.api.set_unavailable("Mock XL");
+    let session = &mut fixture.session;
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock XL"})).unwrap();
+    draft(session, json!({"prompt": "a lighthouse"}));
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    run_queue(session);
+    let JobState::Failed { error } = &session.jobs()[0].state else { panic!("expected a failure: {:?}", session.jobs()[0].state) };
+    assert!(error.contains("Mock XL") && error.contains("model not found"), "{error}");
+    let refused = session.execute(c::GENERATE_RUN, &Value::Null).unwrap_err();
+    assert!(refused.to_string().contains("does not offer Mock XL"), "{refused}");
+    assert_eq!(session.jobs().len(), 1, "nothing more was queued");
+    session.execute(c::MODELS_REFRESH, &Value::Null).unwrap();
+    settle(session);
+    assert!(session.execute(c::GENERATE_ESTIMATE, &Value::Null).is_ok(), "a fresh model list tries the model again");
+}
+
+#[test]
+fn a_remix_continues_the_batch_it_came_from_on_supermachine_and_joins_its_family() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": "an owl", "width": 512, "height": 512}));
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    run_queue(session);
+    let JobState::Done { images, .. } = session.jobs()[0].state.clone() else { panic!("not done") };
+    let source = session.library().get(images[0]).unwrap().unwrap();
+    let batch = source.batch_id.clone().expect("the result knows its batch");
+    session.execute(c::DRAFT_FROM_IMAGE, &json!({"id": images[0].0})).unwrap();
+    assert_eq!(session.draft().remix_of, Some(images[0]));
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    run_queue(session);
+    assert!(fixture.api.calls().contains(&("chain".to_owned(), batch.to_string())), "{:?}", fixture.api.calls());
+    let session = &mut fixture.session;
+    let JobState::Done { images: remixed, .. } = session.jobs()[1].state.clone() else { panic!("not done") };
+    // Supermachine adds the new picture to the old batch, which then lists both: only the new
+    // one is this job's result, and nothing is stored twice.
+    assert_eq!(remixed.len(), 1, "{remixed:?}");
+    assert_ne!(remixed[0], images[0]);
+    assert_eq!(session.library().search(&LibraryQuery { limit: 50, ..LibraryQuery::default() }).unwrap().total, 2);
+    assert_eq!(session.library().get(remixed[0]).unwrap().unwrap().parent_id, Some(images[0]));
+    session.execute(c::DRAFT_SET, &json!({"remixOf": null})).unwrap();
+    assert_eq!(session.draft().remix_of, None, "the link can be dropped");
+}
+
+#[test]
+fn controlnet_is_refused_with_the_reason_instead_of_being_sent() {
+    let mut fixture = fixture();
+    let image = fixture.dir.join("guide.png");
+    std::fs::write(&image, superimage_api::MOCK_PNG).unwrap();
+    let session = &mut fixture.session;
+    let refused = session
+        .execute(c::GENERATE_REQUEST, &json!({"model": "Mock General", "prompt": "x", "width": 512, "height": 512, "controlnet": {"image": image}}))
+        .unwrap_err();
+    assert!(refused.to_string().contains("ControlNet"), "{refused}");
+    let slot = session.execute(c::DRAFT_SET_IMAGE, &json!({"slot": "controlnet", "image": image})).unwrap_err();
+    assert!(slot.to_string().contains("ControlNet"), "{slot}");
+    assert!(fixture.api.calls().iter().all(|(kind, _)| kind != "generate"), "nothing was sent");
+}
+
+#[test]
+fn cloud_videos_are_listed_imported_and_deleted() {
+    let mut fixture = fixture();
+    let video = fixture.api.seed_video("a waterfall at dawn");
+    let session = &mut fixture.session;
+    session.execute(c::CLOUD_VIDEOS, &json!({"page": 1})).unwrap();
+    settle(session);
+    assert_eq!(session.cloud().videos.iter().map(|listed| listed.id.clone()).collect::<Vec<_>>(), std::slice::from_ref(&video));
+    session.execute(c::CLOUD_IMPORT, &json!({"ids": [video.0]})).unwrap();
+    settle(session);
+    let stored = session.library().by_remote_id(&video).unwrap().expect("the video is in the library");
+    assert_eq!(stored.kind, superimage_core::MediaKind::Video);
+    assert_eq!(stored.prompt, "a waterfall at dawn");
+    session.execute(c::CLOUD_DELETE, &json!({"ids": [video.0], "videos": true})).unwrap();
+    settle(session);
+    assert!(session.cloud().videos.is_empty(), "the deleted video leaves the listing");
+    assert!(fixture.api.calls().contains(&("deleteVideo".to_owned(), video.to_string())));
+    assert!(fixture.session.library().by_remote_id(&video).unwrap().is_some(), "the library keeps its copy");
+}
+
+#[test]
+fn cloud_folders_keep_the_chosen_order_and_a_move_updates_only_the_counts() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    for name in ["beta", "Alpha", "gamma"] {
+        session.execute(c::CLOUD_CREATE_FOLDER, &json!({"name": name})).unwrap();
+        settle(session);
+    }
+    session.execute(c::CLOUD_FOLDERS, &json!({"sort": "nameAscending"})).unwrap();
+    settle(session);
+    let names: Vec<String> = session.cloud().folders.iter().map(|folder| folder.name.clone()).collect();
+    assert_eq!(names, ["Alpha", "beta", "gamma"], "A to Z whatever the case (the API sorts capitals first)");
+    assert_eq!(session.settings().library.cloud_folder_sort, superimage_core::remote::FolderSort::NameAscending, "kept for next time");
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": "an owl", "width": 512, "height": 512}));
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    run_queue(session);
+    let target = session.cloud().folders.iter().find(|folder| folder.name == "gamma").unwrap().id.clone();
+    let JobState::Done { images, .. } = session.jobs()[0].state.clone() else { panic!("not done") };
+    let listings = |api: &MockApi| api.calls().iter().filter(|(kind, _)| kind == "folders").count();
+    let before = listings(&fixture.api);
+    let session = &mut fixture.session;
+    session.execute(c::CLOUD_MOVE, &json!({"ids": [images[0].0], "folderId": target.0})).unwrap();
+    settle(session);
+    assert_eq!(session.cloud().folders.iter().find(|folder| folder.id == target).unwrap().image_count, 1);
+    assert_eq!(listings(&fixture.api), before, "the moved-to folder was asked for alone, not the whole list");
+}
+
+#[test]
+fn styles_and_characters_carry_their_categories_and_a_premium_model_reloads_alone() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    session.execute(c::MODELS_LORAS, &json!({"model": "Mock General"})).unwrap();
+    session.execute(c::MODELS_CHARACTERS, &json!({"model": "Mock General"})).unwrap();
+    settle(session);
+    let general = session.catalog().find("Mock General").unwrap().id.clone();
+    assert_eq!(session.catalog().loras[&general][0].categories, ["Styles"]);
+    assert_eq!(session.catalog().characters[&general][0].categories, ["Female"]);
+    assert_eq!(session.catalog().lora_categories.len(), 2);
+    session.execute(c::MODELS_RELOAD, &json!({"model": "Mock Premium"})).unwrap();
+    settle(session);
+    assert!(fixture.api.calls().iter().any(|(kind, id)| kind == "gemModel" && id == "gem-1"));
+    let premium = fixture.session.catalog().find("Mock Premium").unwrap();
+    assert!(premium.schema().is_some_and(|schema| schema.field("dimensions").is_some()), "the inputs survive the reload");
+}
+
+#[test]
 fn typing_is_one_undo_step_and_undo_restores_the_form() {
     let mut fixture = fixture();
     let session = &mut fixture.session;
@@ -447,4 +607,25 @@ fn no_command_panics_on_hostile_parameters() {
         }
     }
     settle(&mut fixture.session);
+}
+
+/// How long the Library page's reads take on a real library (the folder in
+/// `SUPERIMAGE_PERF_LIBRARY`): `cargo test -p superimage-engine --test it --release -- --ignored --nocapture library_reads`.
+#[test]
+#[ignore = "needs a large library in SUPERIMAGE_PERF_LIBRARY"]
+fn library_reads_on_a_large_library() {
+    let Some(root) = std::env::var_os("SUPERIMAGE_PERF_LIBRARY").map(PathBuf::from) else { return };
+    let library = Library::open(&root, &library_database(&root)).unwrap();
+    for limit in [120, 300, 3000] {
+        let started = Instant::now();
+        let found = library.search(&LibraryQuery { limit, ..LibraryQuery::default() }).unwrap();
+        eprintln!("search {limit}: {} of {} in {:?}", found.images.len(), found.total, started.elapsed());
+    }
+    let started = Instant::now();
+    let _ = library.models_used().unwrap();
+    let _ = library.all_tags().unwrap();
+    eprintln!("facets in {:?}", started.elapsed());
+    let started = Instant::now();
+    let found = library.search(&LibraryQuery { text: "img".into(), limit: 300, ..LibraryQuery::default() }).unwrap();
+    eprintln!("text search: {} in {:?}", found.total, started.elapsed());
 }

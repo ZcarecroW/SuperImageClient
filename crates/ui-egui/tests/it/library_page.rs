@@ -113,6 +113,52 @@ fn the_cloud_tab_lists_a_folder_after_it_was_created() {
     assert!(harness.state().session.cloud().folders.iter().any(|folder| folder.name == "Trips"));
 }
 
+#[test]
+fn cloud_videos_are_listed_apart_and_deleted_only_after_asking() {
+    let (session, api) = super::fixture::with_api();
+    let video = api.seed_video("a waterfall at dawn");
+    let mut harness = harness(session);
+    harness.state_mut().go(Page::Library);
+    harness.run_steps(2);
+    harness.get_by_label("Supermachine cloud").click();
+    settle(&mut harness);
+    harness.get(By::new().role(Role::ListBoxOption).label("Videos")).click();
+    settle(&mut harness);
+    let tile = format!("Video: a waterfall at dawn ({video})");
+    harness.get(By::new().role(Role::ListBoxOption).label(tile.as_str())).click();
+    harness.run_steps(2);
+    harness.get(By::new().role(Role::Button).label("Delete…")).click();
+    harness.run_steps(2);
+    assert!(harness.query_by_label("Delete this video from Supermachine?").is_some(), "it asks first");
+    assert!(!api.calls().iter().any(|(kind, _)| kind == "deleteVideo"), "nothing is deleted before the answer");
+    harness.get(By::new().role(Role::Button).label("Delete from Supermachine")).click();
+    settle(&mut harness);
+    assert!(api.calls().contains(&("deleteVideo".to_owned(), video.to_string())));
+    assert!(harness.query_by_label(tile.as_str()).is_none(), "the video left the listing");
+}
+
+#[test]
+fn the_cloud_folder_order_can_be_chosen_and_is_kept() {
+    let (session, _api) = super::fixture::with_api();
+    let mut harness = harness(session);
+    for name in ["beta", "Alpha"] {
+        harness.state_mut().run(c::CLOUD_CREATE_FOLDER, json!({"name": name}));
+        settle(&mut harness);
+    }
+    harness.state_mut().go(Page::Library);
+    harness.run_steps(2);
+    harness.get_by_label("Supermachine cloud").click();
+    settle(&mut harness);
+    harness.get_by_label("Folder order").focus();
+    harness.key_press(egui::Key::Space);
+    harness.run_steps(2);
+    harness.get_by_label("Name A-Z").click();
+    settle(&mut harness);
+    let names: Vec<String> = harness.state().session.cloud().folders.iter().map(|folder| folder.name.clone()).collect();
+    assert_eq!(names, ["Alpha", "beta"]);
+    assert_eq!(harness.state().session.settings().library.cloud_folder_sort, superimage_core::remote::FolderSort::NameAscending);
+}
+
 // --- Pictures for eyes ------------------------------------------------------------------------------
 
 /// The window rendered offscreen, as `tests/snapshot.rs` does.

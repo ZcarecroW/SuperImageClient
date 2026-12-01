@@ -242,20 +242,38 @@ pub(crate) fn apply_task_output(session: &mut Session, id: TaskId, output: TaskO
         TaskOutput::Account { profile_id, account } => models::account_loaded(session, &profile_id, account),
         TaskOutput::KeyChecked { profile, name, key, account } => return models::key_checked(session, id, profile, name, key, account),
         TaskOutput::Catalog { images, videos, categories } => models::catalog_loaded(session, images, videos, categories),
-        TaskOutput::Loras { model, loras } => {
+        TaskOutput::Loras { model, loras, categories } => {
             let answer = json!({"model": model, "loras": loras});
+            if !categories.is_empty() {
+                session.catalog.lora_categories = categories;
+            }
             session.catalog.loras.insert(model, loras);
             answer
         }
-        TaskOutput::Characters { model, characters } => {
+        TaskOutput::Characters { model, characters, categories } => {
             let answer = json!({"model": model, "characters": characters});
+            if !categories.is_empty() {
+                session.catalog.character_categories = categories;
+            }
             session.catalog.characters.insert(model, characters);
             answer
         }
+        TaskOutput::ModelReloaded(model) => models::model_reloaded(session, *model),
         // A listing cancelled by an account change belongs to the previous account.
-        TaskOutput::Folders(_) | TaskOutput::CloudImages { .. } if cancelled(session, id) => return Err("The account changed meanwhile.".into()),
+        TaskOutput::Folders(_)
+        | TaskOutput::Moved { .. }
+        | TaskOutput::CloudImages { .. }
+        | TaskOutput::CloudVideos(_)
+        | TaskOutput::CloudDeleted { .. }
+            if cancelled(session, id) =>
+        {
+            return Err("The account changed meanwhile.".into());
+        }
         TaskOutput::Folders(folders) => cloud::folders_loaded(session, folders),
+        TaskOutput::Moved { moved, folders } => cloud::moved(session, moved, folders),
         TaskOutput::CloudImages { folder, page } => cloud::images_loaded(session, folder, page),
+        TaskOutput::CloudVideos(page) => cloud::videos_loaded(session, page),
+        TaskOutput::CloudDeleted { ids, videos, errors } => cloud::deleted(session, &ids, videos, errors),
         TaskOutput::Described { text } => generate::described(session, id, text),
         TaskOutput::Done(value) => {
             if value.get("libraryChanged").and_then(Value::as_bool) == Some(true) {

@@ -23,12 +23,23 @@ pub fn temp_dir() -> PathBuf {
 
 /// A session as on the very first start: no account, no key.
 pub fn without_key() -> Session {
-    Session::open(services())
+    Session::open(services(Arc::new(MockApi::new())))
+}
+
+/// A session with an account and the mock catalog, and the mock itself to script the gallery.
+// The snapshot binary shares this file and does not script the mock.
+#[allow(dead_code)]
+pub fn with_api() -> (Session, Arc<MockApi>) {
+    let api = Arc::new(MockApi::new());
+    let mut session = Session::open(services(api.clone()));
+    session.execute(c::PROFILE_ADD, &json!({"name": "Test", "key": "sk-test-123456"})).unwrap();
+    settle(&mut session);
+    (session, api)
 }
 
 /// A session with an account, the mock catalog, and `images` finished generations.
 pub fn with_images(images: usize) -> Session {
-    let mut session = Session::open(services());
+    let mut session = Session::open(services(Arc::new(MockApi::new())));
     session.execute(c::PROFILE_ADD, &json!({"name": "Test", "key": "sk-test-123456"})).unwrap();
     settle(&mut session);
     if images > 0 {
@@ -45,11 +56,11 @@ pub fn with_images(images: usize) -> Session {
     session
 }
 
-fn services() -> Services {
+fn services(api: Arc<MockApi>) -> Services {
     let dir = temp_dir();
     let root = dir.join("library");
     Services {
-        api: Arc::new(MockApi::new()),
+        api,
         library: Arc::new(Library::open(&root, &library_database(&root)).unwrap()),
         claude: Arc::new(MockClaude::default()),
         keys: Arc::new(MemoryKeyStore::default()),

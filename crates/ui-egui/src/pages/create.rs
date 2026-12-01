@@ -26,6 +26,8 @@ const PROMPT_ROOM: f32 = 170.0;
 
 /// Form revision, catalog time, settings revision.
 type EstimateKey = (u64, i64, u64);
+/// The price line and the plan's warnings.
+type PriceLine = (String, Vec<String>);
 
 #[derive(Default)]
 pub struct CreatePage {
@@ -42,7 +44,8 @@ pub struct CreatePage {
     grid_y: Option<String>,
     /// The cost line for the current form, by workspace revision.
     /// The price line and what it was computed from: form revision, catalog time, settings revision.
-    estimate: Option<(EstimateKey, Result<String, String>)>,
+    /// The price line and the plan's warnings (shown on hover), or why there is no plan.
+    estimate: Option<(EstimateKey, Result<PriceLine, String>)>,
     feed: Option<(u64, Vec<LibraryImage>)>,
 }
 
@@ -264,9 +267,16 @@ fn seed_row(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
                 app.create.seed_text = None;
             }
             if let Some(seed) = draft.seed {
+                // The typed text lives only while the field has focus; otherwise the field shows
+                // the form's seed (a remix, undo or script may have changed it).
+                let field = ui.make_persistent_id("seed-field");
+                if !ui.memory(|memory| memory.has_focus(field)) {
+                    app.create.seed_text = None;
+                }
                 let text = app.create.seed_text.get_or_insert_with(|| seed.to_string());
-                let response =
-                    ui.add(egui::TextEdit::singleline(text).desired_width(96.0).font(egui::FontId::monospace(t.font.mono))).labelled_by(label);
+                let response = ui
+                    .add(egui::TextEdit::singleline(text).id(field).desired_width(96.0).font(egui::FontId::monospace(t.font.mono)))
+                    .labelled_by(label);
                 if response.changed()
                     && let Ok(value) = text.trim().parse::<u64>()
                 {
@@ -401,7 +411,7 @@ fn advanced(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model
             });
         }
     }
-    if model.capabilities.controlnet {
+    if model.capabilities.controlnet && superimage_core::request::CONTROLNET_AVAILABLE {
         image_slot(
             app,
             ui,
@@ -742,7 +752,9 @@ fn grid_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
                     let slot = if text_slot == 0 { &mut app.create.grid_x } else { &mut app.create.grid_y };
                     *slot = Some(text_copy);
                 }
-                if response.lost_focus() {
+                // Typed text lives only while the field has focus; otherwise it shows the form
+                // (undo or a script may have changed the values).
+                if !response.has_focus() {
                     let slot = if text_slot == 0 { &mut app.create.grid_x } else { &mut app.create.grid_y };
                     *slot = None;
                 }
@@ -952,6 +964,16 @@ fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
     }
     if app.create.snippets_open {
         snippets_panel(app, ui, t);
+    }
+    if let Some(source) = draft.remix_of {
+        ui.horizontal(|ui| {
+            widgets::faint(ui, format!("Remix of #{source}"))
+                .on_hover_text("The results join this picture's family (Show family), and Supermachine links the new batch to the one it came from.");
+            if widgets::icon_button(ui, Icon::Close, "Stop linking to the remixed picture", t.size.control_sm, false).clicked() {
+                app.run(c::DRAFT_SET, json!({"remixOf": null}));
+            }
+        });
+        ui.add_space(4.0);
     }
     let mut prompt = draft.prompt.clone();
     let response = widgets::text_area(ui, &mut prompt, "Describe the picture… (Ctrl+Enter generates)", 2, egui::Id::unique("prompt"));
@@ -1204,14 +1226,23 @@ fn cost_line(app: &mut App, ui: &mut Ui, t: &Tokens) -> bool {
                 if jobs > 1 {
                     line.push_str(&format!(" · {jobs} jobs"));
                 }
-                Ok(line)
+                let warnings: Vec<String> =
+                    plan["warnings"].as_array().map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+                Ok((line, warnings))
             }
             Err(error) => Err(error.to_string()),
         };
         app.create.estimate = Some((key, line));
     }
+    let mut hover = "Price from the model's list. Supermachine charges when the job is accepted.".to_owned();
     let (text, font, ink) = match app.create.estimate.as_ref().map(|(_, line)| line.clone()) {
-        Some(Ok(line)) => (line, egui::FontId::new(t.font.mono, egui::FontFamily::Monospace), t.text.muted),
+        Some(Ok((line, warnings))) => {
+            for warning in warnings {
+                hover.push_str("\n\n");
+                hover.push_str(&warning);
+            }
+            (line, egui::FontId::new(t.font.mono, egui::FontFamily::Monospace), t.text.muted)
+        }
         Some(Err(error)) => (error, egui::FontId::new(t.font.caption, egui::FontFamily::Proportional), t.status.warn.fg),
         None => return true,
     };
@@ -1220,7 +1251,7 @@ fn cost_line(app: &mut App, ui: &mut Ui, t: &Tokens) -> bool {
         return false;
     }
     if let Some(response) = widgets::fitted(ui, &text, font, ink) {
-        response.on_hover_text("Price from the model's list. Supermachine charges when the job is accepted.");
+        response.on_hover_text(hover);
     }
     true
 }
@@ -1277,6 +1308,7 @@ fn model_picker(app: &mut App, ctx: &egui::Context, t: &Tokens) {
                             })
                             .unwrap_or_default();
                         let selected = current.as_ref() == Some(&model.id);
+                        let price = if app.session.catalog().is_unavailable(model) { "unavailable".to_owned() } else { price };
                         let response = widgets::list_row(ui, None, &format!("{star}{}", model.title), &price, selected);
                         if response.clicked() {
                             chosen = Some(model.id.clone());
