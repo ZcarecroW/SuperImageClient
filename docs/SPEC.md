@@ -145,8 +145,17 @@ call around 2k tokens.
 
 - Command palette (Ctrl+K) over every command, with shortcuts.
 - Drag & drop and paste images anywhere they make sense; copy results to the clipboard.
-- Usage statistics: credits and gems per day, model and tool; budget status.
-- Self-update from GitHub Releases (checksum-verified), opt-out.
+- Usage statistics: credits and gems per day, model and tool; budget status. Charts are
+  egui_plot charts and egui progress bars, not hand-painted ones.
+- Appearance: System (the default), Light or Dark, as three icons in the title bar.
+- The large view zooms around its middle (wheel, Ctrl+wheel, pinch), never towards the pointer,
+  and the arrow keys step through the whole folder or cloud folder it was opened from, loading
+  the next batch near the end.
+- Self-update from GitHub Releases (checksum-verified), opt-out. A pre-release build (an alpha)
+  follows pre-releases, a stable build stable releases only. Automatic by default: a new version
+  downloads in the background and installs when the app closes, or at once with "Restart to
+  update" in the title bar (the app starts again); a restart waits until the queue is empty.
+  Settings → Updates also checks and installs on request.
 
 ## Out of scope (for now)
 

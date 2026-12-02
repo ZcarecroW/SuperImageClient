@@ -699,7 +699,10 @@ fn grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     let rows = results.images.len().div_ceil(columns) + usize::from(more);
     let order: Vec<crate::gallery::Key> = results.images.iter().map(|image| crate::gallery::Key::Local(image.id)).collect();
     let grid = crate::gallery::tile::Grid::new(app, crate::gallery::Source::Local, order, columns);
-    let mut wants_more = false;
+    // The large view asks for the next batch when it nears the end of what is loaded.
+    let more = (results.images.len() as u64) < results.total;
+    app.gallery.more = more;
+    let mut wants_more = std::mem::take(&mut app.gallery.wants_more) && more;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = GAP;
         egui::ScrollArea::vertical().id_salt("library-grid").auto_shrink([false, false]).show_rows(ui, side, rows, |ui, range| {
@@ -1457,7 +1460,9 @@ fn cloud_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     let rows = cloud.images.len().div_ceil(columns) + usize::from(cloud.has_next);
     let order: Vec<crate::gallery::Key> = cloud.images.iter().map(|image| crate::gallery::Key::Cloud(image.id.clone())).collect();
     let grid = crate::gallery::tile::Grid::new(app, crate::gallery::Source::Cloud, order, columns);
-    let mut wants_more = false;
+    // The large view asks for the next page when it nears the end of what is loaded.
+    app.gallery.more = cloud.has_next;
+    let mut wants_more = std::mem::take(&mut app.gallery.wants_more) && cloud.has_next && !busy;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = GAP;
         egui::ScrollArea::vertical().id_salt("cloud-grid").auto_shrink([false, false]).show_rows(ui, side, rows, |ui, range| {

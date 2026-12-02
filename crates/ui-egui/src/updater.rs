@@ -1,11 +1,18 @@
 //! The self-updater: looks for a newer GitHub release once per run (when the user allows it and
-//! the last look is older than [`CHECK_INTERVAL_SECS`]), and on request downloads this platform's
-//! file, checks it against the release's checksum list and starts the installation.
+//! the last look is older than [`CHECK_INTERVAL_SECS`]), downloads this platform's file, checks it
+//! against the release's checksum list and installs it. A pre-release build (an alpha) is offered
+//! pre-releases too; a stable build only stable releases.
+//!
+//! Automatic (Settings → Updates, on by default): the download runs in the background, and the
+//! update installs when the app closes, or at once with "Restart to update" in the title bar. On
+//! request ("Download and install"): the same, restarting at once. A restart never cuts off paid
+//! work: it waits until the queue is empty.
 //!
 //! Network and file work runs on worker threads; [`tick`] (every frame, from `App::step`) picks up
 //! what they report. Installing differs per system:
-//! - Windows: the MSI opens in the Windows Installer (per-user, no administrator rights), and the
-//!   app closes so its files can be replaced.
+//! - Windows: after the app has exited, a hidden PowerShell runs the MSI with the Windows
+//!   Installer's progress bar only (`/passive`; per-user, no administrator rights) and, for a
+//!   restart, starts the app again.
 //! - macOS: the disk image opens; the user drags the app to Applications.
 //! - Linux AppImage: the new file replaces the running one (`$APPIMAGE`); a restart finishes it.
 //!   Other Linux installs (and systems without a published build) get the release page.
@@ -47,6 +54,12 @@ pub enum UpdateState {
     },
     Available(Release),
     Downloading(Release),
+    /// Downloaded and verified (Windows): installs when the app closes, or now with
+    /// [`restart_to_update`].
+    Pending {
+        release: Release,
+        path: PathBuf,
+    },
     /// Downloaded and verified; `note` says what happens next.
     Ready {
         release: Release,
@@ -77,6 +90,10 @@ pub struct Updater {
     considered: bool,
     /// The running check started on its own (it toasts what it finds; failures stay quiet).
     automatic: bool,
+    /// The running download was asked for ("Download and install"): restart when it is ready.
+    asked: bool,
+    /// The installer was started (for a restart or at closing); never twice.
+    launched: bool,
     inbox: Option<Receiver<Message>>,
 }
 
@@ -99,6 +116,20 @@ impl Updater {
     /// A check or a download is running.
     pub fn busy(&self) -> bool {
         matches!(self.state, UpdateState::Checking | UpdateState::Downloading(_))
+    }
+
+    /// Puts the updater in `state` (tests and offscreen renders: they never touch the network).
+    #[doc(hidden)]
+    pub fn set_state(&mut self, state: UpdateState) {
+        self.state = state;
+    }
+
+    /// The version waiting to be installed (downloaded and verified), if any.
+    pub fn pending(&self) -> Option<&str> {
+        match &self.state {
+            UpdateState::Pending { release, .. } => Some(&release.version),
+            _ => None,
+        }
     }
 }
 
@@ -183,7 +214,7 @@ pub fn tick(app: &mut App, ctx: &egui::Context) {
     };
     app.updater.inbox = None;
     match message {
-        Message::Checked(result) => checked(app, result),
+        Message::Checked(result) => checked(app, ctx, result),
         Message::Downloaded(Ok(downloaded)) => install(app, ctx, downloaded),
         Message::Downloaded(Err(error)) => app.updater.state = UpdateState::Failed(error),
     }
@@ -201,7 +232,8 @@ fn start_check(app: &mut App, ctx: &egui::Context, automatic: bool) {
     let (sender, receiver) = std::sync::mpsc::channel();
     let repaint = ctx.clone();
     let spawned = std::thread::Builder::new().name("superimage-update-check".into()).spawn(move || {
-        let result = updates::latest_release(crate::REPOSITORY, &user_agent()).map_err(|error| error.to_string());
+        let result =
+            updates::latest_release(crate::REPOSITORY, &user_agent(), updates::is_prerelease(CURRENT_VERSION)).map_err(|error| error.to_string());
         let _ = sender.send(Message::Checked(result));
         repaint.request_repaint();
     });
@@ -215,7 +247,7 @@ fn start_check(app: &mut App, ctx: &egui::Context, automatic: bool) {
     }
 }
 
-fn checked(app: &mut App, result: Result<Option<Release>, String>) {
+fn checked(app: &mut App, ctx: &egui::Context, result: Result<Option<Release>, String>) {
     let automatic = app.updater.automatic;
     // Only an answer counts as a check: offline at the start, the next start tries again.
     if result.is_ok() {
@@ -223,8 +255,10 @@ fn checked(app: &mut App, result: Result<Option<Release>, String>) {
     }
     match result {
         Ok(Some(release)) if updates::is_newer(CURRENT_VERSION, &release.tag) => {
-            let skipped = app.session.settings().updates.skipped_version.clone();
-            if automatic && worth_offering(CURRENT_VERSION, &release.tag, &skipped) {
+            let settings = app.session.settings().updates.clone();
+            let offer = automatic && worth_offering(CURRENT_VERSION, &release.tag, &settings.skipped_version);
+            let quietly = offer && settings.auto_install && app.platform.desktop && plan_for(&release) == Install::Msi;
+            if offer && !quietly {
                 app.toast(
                     NoticeKind::Info,
                     format!("Version {} is available", release.version),
@@ -232,6 +266,9 @@ fn checked(app: &mut App, result: Result<Option<Release>, String>) {
                 );
             }
             app.updater.state = UpdateState::Available(release);
+            if quietly {
+                start_download(app, ctx, false);
+            }
         }
         Ok(release) => app.updater.state = UpdateState::UpToDate { latest: release.map(|release| release.version) },
         Err(error) => app.updater.state = UpdateState::Failed(format!("Couldn't check for updates: {error}")),
@@ -260,9 +297,14 @@ pub fn open_release_page(app: &mut App, release: &Release) {
     }
 }
 
-/// "Download and install": fetches this platform's file of the available release, or opens the
-/// release page where there is no automatic way.
+/// "Download and install": fetches this platform's file of the available release and installs it
+/// (on Windows by restarting once the queue is empty), or opens the release page where there is
+/// no automatic way.
 pub fn download(app: &mut App, ctx: &egui::Context) {
+    start_download(app, ctx, true);
+}
+
+fn start_download(app: &mut App, ctx: &egui::Context, asked: bool) {
     let UpdateState::Available(release) = &app.updater.state else { return };
     let release = release.clone();
     let install = plan_for(&release);
@@ -285,6 +327,7 @@ pub fn download(app: &mut App, ctx: &egui::Context) {
         Ok(_) => {
             app.updater.state = UpdateState::Downloading(release);
             app.updater.inbox = Some(receiver);
+            app.updater.asked = asked;
         }
         Err(error) => app.updater.state = UpdateState::Failed(format!("Couldn't start the download: {error}")),
     }
@@ -330,18 +373,18 @@ fn install(app: &mut App, ctx: &egui::Context, downloaded: Downloaded) {
     let Downloaded { release, path, install } = downloaded;
     let version = release.version.clone();
     match install {
-        Install::Msi => match start_msi(&path) {
-            Ok(()) => {
-                app.updater.state = UpdateState::Ready {
-                    release,
-                    path,
-                    note: "The installer is open. SuperImage Studio closes so its files can be replaced.".into(),
-                };
-                app.toast(NoticeKind::Info, format!("Installing version {version}"), "Follow the installer, then start SuperImage Studio again.");
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        Install::Msi => {
+            app.updater.state = UpdateState::Pending { release, path };
+            if app.updater.asked {
+                restart_to_update(app, ctx);
+            } else {
+                app.toast(
+                    NoticeKind::Info,
+                    format!("Version {version} is ready"),
+                    "It installs when you close SuperImage Studio, or now with Restart to update in the title bar.",
+                );
             }
-            Err(error) => app.updater.state = UpdateState::Failed(error),
-        },
+        }
         Install::Dmg => {
             if app.platform.desktop
                 && let Err(error) = superimage_platform::open_path(&path)
@@ -363,16 +406,85 @@ fn install(app: &mut App, ctx: &egui::Context, downloaded: Downloaded) {
     }
 }
 
-/// Starts the Windows Installer on the package (interactive; the package installs per user).
-fn start_msi(path: &Path) -> Result<(), String> {
-    let mut command = std::process::Command::new("msiexec");
-    command.arg("/i").arg(path);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(CREATE_NO_WINDOW);
+/// "Restart to update": installs the waiting update and starts the app again. Waits while the
+/// queue has jobs (they may be paid and running).
+pub fn restart_to_update(app: &mut App, ctx: &egui::Context) {
+    let UpdateState::Pending { release, path } = app.updater.state.clone() else { return };
+    let (running, waiting) = app.session.queue_counts();
+    if running + waiting > 0 {
+        app.toast(
+            NoticeKind::Info,
+            format!("Version {} waits for the queue", release.version),
+            "Jobs are still in the queue. Restart to update once it is empty, or close the app later: the update installs then.",
+        );
+        return;
     }
-    command.spawn().map(drop).map_err(|error| format!("Couldn't start the installer for {}: {error}", path.display()))
+    if !app.platform.desktop {
+        return;
+    }
+    match launch_installer(&path, true) {
+        Ok(()) => {
+            app.updater.launched = true;
+            app.updater.state =
+                UpdateState::Ready { release, path, note: "Installing: SuperImage Studio closes and starts again with the new version.".into() };
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+        Err(error) => app.updater.state = UpdateState::Failed(error),
+    }
+}
+
+/// The window is closing: a waiting update installs now (without starting the app again).
+pub fn on_close(app: &mut App) {
+    if app.updater.launched || !app.platform.desktop {
+        return;
+    }
+    if let UpdateState::Pending { path, .. } = &app.updater.state {
+        app.updater.launched = true;
+        if let Err(error) = launch_installer(path, false) {
+            log::warn!("{error}");
+        }
+    }
+}
+
+/// The PowerShell script that waits for process `pid` to exit, runs the MSI at `msi` with the
+/// progress bar only, and, when `exe` is given and the installation succeeded, starts it. Paths
+/// go in single quotes (a quote in them doubled); `Start-Process` does not quote list elements,
+/// so the MSI's path carries its own double quotes (Windows paths cannot contain them).
+pub fn installer_script(pid: u32, msi: &Path, exe: Option<&Path>) -> String {
+    let quoted = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "''"));
+    let msi_argument = format!("'\"{}\"'", msi.display().to_string().replace('\'', "''"));
+    let mut script = format!(
+        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; $setup = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', {msi_argument}, '/passive', '/norestart') -Wait -PassThru;"
+    );
+    if let Some(exe) = exe {
+        // 0: installed; 3010: installed, a Windows restart finishes it.
+        script.push_str(&format!(" if ($setup.ExitCode -eq 0 -or $setup.ExitCode -eq 3010) {{ Start-Process -FilePath {} }}", quoted(exe)));
+    }
+    script
+}
+
+#[cfg(windows)]
+fn launch_installer(msi: &Path, restart: bool) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    /// Leaves a job object the app may run in, so closing the app does not end the installer.
+    const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    let exe = if restart { Some(std::env::current_exe().map_err(|error| format!("Couldn't find the app to start again: {error}"))?) } else { None };
+    let script = installer_script(std::process::id(), msi, exe.as_deref());
+    let spawn = |flags: u32| {
+        std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+            .creation_flags(flags)
+            .spawn()
+    };
+    spawn(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
+        .or_else(|_| spawn(CREATE_NO_WINDOW))
+        .map(drop)
+        .map_err(|error| format!("Couldn't start the installer for {}: {error}", msi.display()))
+}
+
+#[cfg(not(windows))]
+fn launch_installer(msi: &Path, _restart: bool) -> Result<(), String> {
+    Err(format!("{} installs with the Windows Installer only.", msi.display()))
 }
 
 #[cfg(test)]
@@ -424,6 +536,18 @@ mod tests {
         assert_eq!(install_method("linux", true), Install::AppImage);
         assert_eq!(install_method("linux", false), Install::ReleasePage);
         assert_eq!(install_method("freebsd", true), Install::ReleasePage);
+    }
+
+    #[test]
+    fn the_installer_waits_for_the_app_and_quotes_paths_with_spaces_and_apostrophes() {
+        let msi = Path::new(r"C:\Users\O'Brien\App Data\superimage-0.2.0-windows-x64.msi");
+        let exe = Path::new(r"C:\Program Files\SuperImage Studio\superimage.exe");
+        let script = installer_script(4242, msi, Some(exe));
+        assert!(script.starts_with("Wait-Process -Id 4242"), "first the app exits: {script}");
+        assert!(script.contains(r#"'"C:\Users\O''Brien\App Data\superimage-0.2.0-windows-x64.msi"'"#), "one argument, quote doubled: {script}");
+        assert!(script.contains("'/passive'") && script.contains("-Wait"), "{script}");
+        assert!(script.ends_with(r"Start-Process -FilePath 'C:\Program Files\SuperImage Studio\superimage.exe' }"), "then the app again: {script}");
+        assert!(!installer_script(1, msi, None).contains("superimage.exe'"), "closing installs without starting the app again");
     }
 
     #[test]

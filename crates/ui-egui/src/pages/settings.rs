@@ -1352,6 +1352,12 @@ fn updates(app: &mut App, ui: &mut Ui, t: &Tokens) {
     if let Some(on) = switch(ui, settings.check_on_start, "Look for a new version when the app starts", Some(help)) {
         patch(app, json!({"updates": {"checkOnStart": on}}));
     }
+    let auto_help = "A new version downloads in the background and is checked against its release's checksums. It installs when you close the app, or at once with Restart to update in the title bar; the app starts again by itself. A restart waits until the queue is empty.";
+    let auto =
+        ui.add_enabled_ui(settings.check_on_start, |ui| switch(ui, settings.auto_install, "Install updates automatically", Some(auto_help))).inner;
+    if let Some(on) = auto {
+        patch(app, json!({"updates": {"autoInstall": on}}));
+    }
     ui.add_space(t.space.item);
     fact(ui, "This version", updater::CURRENT_VERSION);
     let last = if settings.last_check > 0 { super::when(settings.last_check.saturating_mul(1000)) } else { "never".to_owned() };
@@ -1383,6 +1389,18 @@ fn updates(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 widgets::progress(ui, None, t.size.thumb / 2.0);
                 widgets::muted(ui, format!("Downloading and checking version {}…", release.version));
             });
+        }
+        UpdateState::Pending { release, .. } => {
+            banner(
+                ui,
+                &t.status.good,
+                Icon::Check,
+                &format!("Version {} is downloaded and checked. It installs when you close the app.", release.version),
+            );
+            ui.add_space(t.space.stack);
+            if widgets::icon_text_button(ui, Icon::Refresh, "Restart to update", Variant::Primary).clicked() {
+                updater::restart_to_update(app, &ui.ctx().clone());
+            }
         }
         UpdateState::Ready { release, path, note } => {
             banner(ui, &t.status.good, Icon::Check, &format!("Version {}: {note}", release.version));
@@ -1434,7 +1452,7 @@ fn available(app: &mut App, ui: &mut Ui, t: &Tokens, release: &superimage_api::u
         ui.add_space(t.space.stack);
         let plan = updater::plan_for(release);
         let what = match plan {
-            Install::Msi => "Downloads the installer, checks it, starts it and closes the app so it can be replaced.",
+            Install::Msi => "Downloads the installer, checks it, and restarts the app with the new version (once the queue is empty).",
             Install::Dmg => "Downloads the disk image, checks it and opens it; you drag the app to Applications.",
             Install::AppImage => "Downloads the new AppImage, checks it and puts it in place of this one; a restart finishes.",
             Install::ReleasePage => "There is no automatic update for this system; the release page has the downloads.",

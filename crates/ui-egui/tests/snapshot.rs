@@ -297,6 +297,14 @@ fn window_states() {
             render_state(Page::Settings, Appearance::Dark, size, ppp, 0, &dir.join(format!("settings-claude-{name}.png")), |app| {
                 app.settings.open(superimage_ui_egui::pages::settings::Section::Claude);
             });
+            // A downloaded update: "Restart to update" in the title bar and in Settings → Updates.
+            render_state(Page::Settings, Appearance::Dark, size, ppp, 0, &dir.join(format!("settings-update-{name}.png")), |app| {
+                let release =
+                    superimage_api::updates::Release { tag: "v0.1.0-alpha.2".into(), version: "0.1.0-alpha.2".into(), ..Default::default() };
+                let path = std::env::temp_dir().join("superimage-0.1.0-alpha.2-windows-x64.msi");
+                app.updater.set_state(superimage_ui_egui::updater::UpdateState::Pending { release, path });
+                app.settings.open(superimage_ui_egui::pages::settings::Section::Updates);
+            });
         }
     }
     // Settings → Library with the cache.

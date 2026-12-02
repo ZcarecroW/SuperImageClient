@@ -10,9 +10,11 @@ use superimage_ui_egui::app::Page;
 use super::fixture;
 use super::settle;
 
-/// The accessible name of the one chart (an image) whose name contains `part`.
+/// The accessible name of the one chart (an image, or the budget's meter) whose name contains
+/// `part`.
 fn chart(harness: &Harness<'static, App>, part: &str) -> String {
-    harness.get(By::new().role(Role::Image).label_contains(part)).accesskit_node().label().unwrap_or_default()
+    let chart = harness.query(By::new().role(Role::Image).label_contains(part));
+    chart.unwrap_or_else(|| harness.get(By::new().role(Role::ProgressIndicator).label_contains(part))).accesskit_node().label().unwrap_or_default()
 }
 
 /// The number written before " in all" in a chart's summary ("…, 1,234 in all, …").
@@ -49,21 +51,22 @@ fn the_usage_page_shows_the_credits_the_generation_spent() {
 }
 
 #[test]
-fn the_budget_ring_shows_todays_share_of_the_daily_limit() {
+fn the_budget_meter_shows_todays_share_of_the_daily_limit() {
     let mut harness = usage_page();
     let spent = harness.state().session.spent().today.credits;
     let limit = harness.state().session.settings().budget.daily_credits.expect("the fixture sets a daily limit");
     assert!(spent > 0.0 && spent < limit, "the fixture spends part of the limit today");
-    let ring = chart(&harness, "Budget ring");
-    assert!(ring.contains(&format!("({:.0} %)", spent / limit * 100.0)), "{ring}");
-    assert!(ring.contains("resets at midnight"), "{ring}");
+    let meter = chart(&harness, "Budget meter");
+    assert!(meter.contains(&format!("({:.0} %)", spent / limit * 100.0)), "{meter}");
+    assert!(meter.contains("resets at midnight"), "{meter}");
 
-    // Without limits the ring is empty and offers to set one.
+    // Without limits there is no meter, and the card offers to set one.
     harness
         .state_mut()
         .run(superimage_engine::commands::SETTINGS_UPDATE, serde_json::json!({"patch": {"budget": {"dailyCredits": null, "dailyGems": null}}}));
     settle(&mut harness);
-    assert!(chart(&harness, "Budget ring").contains("no spending limit"));
+    assert!(harness.query(By::new().label_contains("Budget meter")).is_none());
+    harness.get_by_label("No spending limit set");
     harness.get_by_label("Set a spending limit in Settings → Costs").click();
     settle(&mut harness);
     assert_eq!(harness.state().ui.page, Page::Settings, "the button opens the settings");

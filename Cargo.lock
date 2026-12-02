@@ -4780,7 +4780,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "superimage"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "eframe",
  "egui",
@@ -4797,7 +4797,7 @@ dependencies = [
 
 [[package]]
 name = "superimage-api"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "base64",
  "log",
@@ -4812,7 +4812,7 @@ dependencies = [
 
 [[package]]
 name = "superimage-automation"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "base64",
  "log",
@@ -4826,7 +4826,7 @@ dependencies = [
 
 [[package]]
 name = "superimage-claude"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "log",
  "serde",
@@ -4837,7 +4837,7 @@ dependencies = [
 
 [[package]]
 name = "superimage-cli"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "clap",
  "env_logger",
@@ -4853,7 +4853,7 @@ dependencies = [
 
 [[package]]
 name = "superimage-core"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -4862,7 +4862,7 @@ dependencies = [
 
 [[package]]
 name = "superimage-engine"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "base64",
  "chrono",
@@ -4881,7 +4881,7 @@ dependencies = [
 
 [[package]]
 name = "superimage-library"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "chrono",
  "image",
@@ -4897,7 +4897,7 @@ dependencies = [
 
 [[package]]
 name = "superimage-platform"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "apple-native-keyring-store",
  "arboard",
@@ -4925,7 +4925,7 @@ dependencies = [
 
 [[package]]
 name = "superimage-ui-egui"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "chrono",
  "eframe",
@@ -6607,7 +6607,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "resvg",
  "serde_json",

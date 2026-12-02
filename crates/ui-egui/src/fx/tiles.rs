@@ -42,6 +42,9 @@ pub struct TileLook {
     pub loaded: f32,
     /// Skeleton animation phase 0..1 (see [`skeleton_phase`]).
     pub phase: f32,
+    /// How far the caption sits above its usual place, for a row of buttons the page draws
+    /// along the tile's bottom edge (the scrim grows by as much).
+    pub caption_lift: f32,
 }
 
 /// The bottom scrim under captions: black 0 → `fx.scrim` with an eased ramp (no hard edge).
@@ -69,14 +72,15 @@ pub fn paint_tile(painter: &Painter, rect: Rect, image: Option<(TextureId, Vec2)
     }
     // Caption on a scrim along the bottom 45 %.
     if let Some(galley) = caption {
-        let scrim_rect = Rect::from_min_max(pos2(rect.left(), rect.bottom() - rect.height() * 0.45), rect.max);
+        let scrim_rect =
+            Rect::from_min_max(pos2(rect.left(), rect.bottom() - (rect.height() * 0.45 + look.caption_lift).min(rect.height())), rect.max);
         let bottom = CornerRadius { nw: 0, ne: 0, sw: fx.radius.card, se: fx.radius.card };
         let mut scrim = linear_gradient_mesh(painter.ctx(), scrim_rect, bottom, &scrim_gradient(fx), 2);
         for v in &mut scrim.vertices {
             v.color = fade(v.color, 0.75 + 0.25 * look.hover);
         }
         painter.add(scrim);
-        let pos = pos2(rect.left() + 10.0, rect.bottom() - 9.0 - galley.size().y);
+        let pos = pos2(rect.left() + 10.0, rect.bottom() - 9.0 - look.caption_lift - galley.size().y);
         painter.galley_with_override_text_color(pos, galley, fx.ink_on_color);
     }
     // Inner hairline keeps light images from bleeding into a light page.
@@ -130,7 +134,7 @@ pub fn image_tile(
     // Show the badge on hover too, so multi-select is discoverable.
     let check = check.or((hover > 0.5).then_some(false));
     let phase = if loaded < 1.0 { skeleton_phase(ui, fx) } else { 0.0 };
-    let look = TileLook { hover, selected, check, focus: response.has_focus(), loaded, phase };
+    let look = TileLook { hover, selected, check, focus: response.has_focus(), loaded, phase, caption_lift: 0.0 };
     paint_tile(ui.painter(), rect, image, caption, look, fx);
     response.widget_info(|| WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, name));
     response

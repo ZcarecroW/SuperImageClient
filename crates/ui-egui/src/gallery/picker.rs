@@ -543,7 +543,7 @@ fn tile(app: &mut App, ui: &mut Ui, t: &Tokens, item: &Item, side: f32, selected
                 side - CAPTION_INSET,
             )
         });
-        let look = TileLook { hover, selected, check: None, focus: response.has_focus(), loaded, phase };
+        let look = TileLook { hover, selected, check: None, focus: response.has_focus(), loaded, phase, caption_lift: 0.0 };
         // Inside the tile, so the grid's clip keeps the whole ring (see `tile::paint_ringed`).
         crate::gallery::tile::paint_ringed(ui, rect, response.id, image, caption, look);
         if !item.ready() {

@@ -892,8 +892,9 @@ fn cards(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens) {
         }
         return;
     }
-    // Room around the grid for a card's lift, shadow and selection ring.
-    let ring = RING_GAP + FOCUS;
+    // Room around the grid for a card's selection ring, also while the card is lifted (the top
+    // row's ring was cut off), plus a pixel for the ring's soft edge.
+    let ring = RING_GAP + FOCUS + CARD_LIFT + 1.0;
     let width = ui.available_width() - 2.0 * ring;
     let columns = ((width + CARD_GAP) / (CARD_MIN_WIDTH + CARD_GAP)).floor().max(1.0) as usize;
     let card_width = ((width - CARD_GAP * (columns as f32 - 1.0)) / columns as f32).floor().max(1.0);
@@ -990,7 +991,8 @@ fn card(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens, model: &M
     }
     page.card_rects.push((slot, selected));
     let fx = &t.fx;
-    let hovered = response.hovered() || response.has_focus();
+    // Also while the pointer rests on the star or the check box over the picture.
+    let hovered = widgets::pointer_over(ui, &response) || response.has_focus();
     let hover = ui.ctx().animate_bool_with_time_and_easing(
         response.id.with("hover"),
         hovered,

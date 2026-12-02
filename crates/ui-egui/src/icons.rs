@@ -76,6 +76,7 @@ icons! {
     Grid => "grid-view",
     Sun => "sun",
     Moon => "moon",
+    Monitor => "pc-monitor",
     Command => "command",
     Cloud => "cloud",
     Credits => "coins",

@@ -201,6 +201,11 @@ pub struct State {
     pub waiting: Vec<actions::Waiting>,
     /// The order of the grid on screen (the large view steps through it).
     pub order: Vec<Key>,
+    /// The grid on screen has more pictures than it has loaded (its "Load more"). Cleared by
+    /// every new grid, set by the pages that load in batches.
+    pub more: bool,
+    /// The large view is near the end of what is loaded: the grid's page loads the next batch.
+    pub wants_more: bool,
     /// Pictures being dragged out of the window.
     pub drag: drag::DragOut,
 }

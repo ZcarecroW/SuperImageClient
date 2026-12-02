@@ -68,7 +68,8 @@ fn live_free_endpoints_answer_and_decode() {
 #[ignore = "talks to api.github.com"]
 fn live_github_latest_release_reads() {
     // Any public repository with releases will do; rust-lang/rust tags them without a "v".
-    let release = superimage_api::updates::latest_release("rust-lang/rust", "SuperImageStudio-tests").expect("GitHub answers").expect("a release");
+    let release =
+        superimage_api::updates::latest_release("rust-lang/rust", "SuperImageStudio-tests", false).expect("GitHub answers").expect("a release");
     assert!(!release.prerelease);
     assert!(release.html_url.starts_with("https://github.com/rust-lang/rust/releases/"), "{}", release.html_url);
     assert!(superimage_api::updates::is_newer("0.0.1", &release.tag), "tag {} is a version", release.tag);

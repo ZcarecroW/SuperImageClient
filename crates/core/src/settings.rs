@@ -448,6 +448,9 @@ fn same_folder(a: &str, b: &str) -> bool {
 #[serde(default, rename_all = "camelCase")]
 pub struct UpdateSettings {
     pub check_on_start: bool,
+    /// Download a new version found by the automatic check in the background and install it when
+    /// the app closes (or with "Restart to update").
+    pub auto_install: bool,
     /// Unix seconds of the last check.
     pub last_check: i64,
     /// A version the user chose to skip.
@@ -456,7 +459,7 @@ pub struct UpdateSettings {
 
 impl Default for UpdateSettings {
     fn default() -> Self {
-        Self { check_on_start: true, last_check: 0, skipped_version: String::new() }
+        Self { check_on_start: true, auto_install: true, last_check: 0, skipped_version: String::new() }
     }
 }
 

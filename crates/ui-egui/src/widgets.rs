@@ -50,6 +50,15 @@ pub fn button(ui: &mut Ui, label: &str, variant: Variant) -> Response {
     button_full(ui, None, label, variant, 0.0)
 }
 
+/// Whether the pointer is over `response`'s widget, also while it rests on a smaller control
+/// drawn on top of it (the quick buttons on a tile, the actions in a row). `hovered()` turns
+/// false there, so controls shown only while their parent is hovered would vanish under the
+/// pointer, flicker, and never take a click. False while something else is being dragged and
+/// under a window or popup on another layer.
+pub fn pointer_over(ui: &Ui, response: &Response) -> bool {
+    response.hovered() || (ui.ctx().dragged_id().is_none() && ui.rect_contains_pointer(response.rect))
+}
+
 /// "1 picture", "3 pictures": a count with its noun in the right number, so messages never
 /// read "picture(s)".
 pub fn count<N>(n: N, one: &str, many: &str) -> String

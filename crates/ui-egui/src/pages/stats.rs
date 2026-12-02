@@ -2,35 +2,36 @@
 //! the budget limits are, and what Claude cost this session.
 //!
 //! - Four stat cards (credits, images, today, balance) with tabular figures and a faint glow.
-//! - Budget (a ring for the main limit, meters for the others, the reset and a projection),
-//!   this month (cumulative spending with a dashed projection to the month's end) and the share
-//!   of spending (a donut by model or kind).
+//! - Budget (a meter per limit, the reset and a projection), this month (cumulative spending
+//!   with a dashed projection to the month's end) and the share of spending (bars by model or
+//!   kind).
 //! - Spending per day (per week on a year), stacked by model, with legend chips.
 //! - Top models (credits, images or cost per image) and Claude's costs by feature.
 //!
 //! Cards sit side by side while each keeps [`CARD_MIN`] points and stack otherwise, so the page
-//! scrolls at the minimum window and no chart overflows its card. The plots are egui_plot 0.39
-//! dashboard charts (no pan, no zoom; see the egui-plot skill, `references/dashboard.md`); the
-//! ring and the donut are painted. Plots are invisible to screen readers, so each chart names
-//! itself with a one-sentence summary and has a "Show the numbers" table twin.
+//! scrolls at the minimum window and no chart overflows its card. Every chart is an established
+//! part, not a painted one: egui_plot 0.39 dashboard charts (its `BarChart`, `Line` with fill and
+//! gradient, `Points`, `Span`, `HLine`; no pan, no zoom; see the egui-plot skill,
+//! `references/dashboard.md`) and egui's `ProgressBar` for the limit meters. Plots are invisible
+//! to screen readers, so each chart names itself with a one-sentence summary and has a "Show the
+//! numbers" table twin.
 //!
 //! The numbers come from `stats.usage` (asked again only when the range, the library, the
 //! session's spending or the day changes) and from the session (balance, budget, Claude).
 
 use std::collections::{BTreeSet, HashMap};
-use std::f32::consts::{FRAC_PI_2, TAU};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, Timelike};
-use egui::epaint::{BandPoint, BandShape, PathShape, PathStroke, RectShape};
+use egui::epaint::RectShape;
 use egui::{
-    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Mesh, PopupAnchor, Pos2, Rect, Response, RichText, Sense, Shape,
-    Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
+    Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, PopupAnchor, Rect, Response, RichText, Sense, Stroke,
+    StrokeKind, Ui, UiBuilder, WidgetInfo, pos2, vec2,
 };
 use egui_plot::{
-    Axis, AxisHints, GridInput, GridMark, HLine, HoverPosition, Line, LineStyle, Plot, PlotBounds, PlotGeometry, PlotItem, PlotItemBase, PlotPoint,
-    PlotPoints, PlotTransform, Points, Span, Text,
+    Axis, AxisHints, Bar, BarChart, GridInput, GridMark, HLine, HoverPosition, Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints, Points,
+    Span, Text,
 };
 use serde_json::{Value, json};
 use superimage_core::ToolKind;
@@ -40,7 +41,7 @@ use superimage_engine::commands as c;
 
 use crate::app::{App, Page};
 use crate::fx::depth::{cached_texture, radial_glow_image};
-use crate::fx::foundations::{OklabStops, fade, mix_oklab, recolor, tessellator};
+use crate::fx::foundations::{OklabStops, fade, mix_oklab};
 use crate::fx::gradients::{LinearGradient, conic_border, linear_gradient_mesh};
 use crate::fx::typography::paint_tabular;
 use crate::icons::Icon;
@@ -92,7 +93,7 @@ const SPARK_HEIGHT: f32 = 30.0;
 const SPARK_LINE: f32 = 1.5;
 const SPARK_DOT: f32 = 2.5;
 /// Opacity of the area under a sparkline, dark and light.
-const SPARK_AREA: [f32; 2] = [0.34, 0.2];
+const SPARK_AREA: [f32; 2] = [0.22, 0.14];
 /// Height of a thin meter.
 const METER_HEIGHT: f32 = 4.0;
 /// A legend swatch and the rounding of its corners.
@@ -110,25 +111,8 @@ const SHEEN_END: f32 = 0.4;
 const RIM_BRIGHT: f32 = 0.6;
 const RIM_LIGHT: f32 = 315.0;
 
-/// The budget ring: its size, the thickness of its band and of the 75 / 90 % notches, the glow
-/// under the arc (width as a multiple of the band, opacity).
-const RING: f32 = 128.0;
-const RING_BAND: f32 = 12.0;
-const RING_NOTCH: f32 = 2.0;
-const RING_GLOW: (f32, f32) = (2.0, 0.14);
-/// Dashes of the empty ring.
-const RING_DASHES: usize = 36;
-/// Room the budget text needs beside the ring.
-const BUDGET_TEXT_MIN: f32 = 210.0;
-
-/// The donut: its size and the thickness of its ring, as a share of the size.
-const DONUT: f32 = 148.0;
-const DONUT_BAND: f32 = 0.16;
-/// The gap between slices, in points along the ring, and how much a hovered slice grows.
-const DONUT_GAP: f32 = 1.5;
-const DONUT_GROW: f32 = 3.0;
-/// Room the donut's legend needs beside it.
-const LEGEND_MIN: f32 = 150.0;
+/// Height of the main limit's meter (the other limits get a thin one).
+const MAIN_METER_HEIGHT: f32 = 10.0;
 
 /// Heights of the per-day and the month chart.
 const PER_DAY_HEIGHT: f32 = 220.0;
@@ -141,8 +125,7 @@ const BAR_ROWS: usize = 8;
 /// Thickness of a horizontal bar as a share of its row; width of a day's bar as a share of the day.
 const BAR_THICKNESS: f64 = 0.62;
 const BAR_SHARE: f64 = 0.72;
-/// Rounding of a bar's free end, and the gap between stacked segments.
-const BAR_RADIUS: f32 = 4.0;
+/// The hairline in the card's colour that parts bars and stacked segments.
 const STACK_GAP: f32 = 1.0;
 /// Room left of the value axis.
 const Y_GUTTER: f32 = 44.0;
@@ -172,7 +155,7 @@ const LIMIT_LABEL_LIFT: f64 = 0.012;
 /// Washes of the 75-90 %, 90-100 % and over-100 % zones, relative to their tint.
 const ZONE_WASH: [f32; 3] = [0.08, 0.16, 0.1];
 /// Opacity of the area under the month's line, dark and light.
-const MONTH_AREA: [f32; 2] = [0.32, 0.2];
+const MONTH_AREA: [f32; 2] = [0.16, 0.1];
 /// Width of the zero line and the grid's hairlines.
 const HAIRLINE: f32 = 1.0;
 /// Distance of a tooltip from the pointer.
@@ -957,19 +940,14 @@ fn swatch(ui: &mut Ui, color: Color32) {
     ui.painter().rect_filled(rect, CornerRadius::same(SWATCH_RADIUS), color);
 }
 
-/// A thin meter of `share` (0..1 and more) with notches at 75 and 90 %.
-fn meter(ui: &mut Ui, t: &Tokens, share: f64, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), METER_HEIGHT), Sense::hover());
-    let radius = CornerRadius::same((METER_HEIGHT / 2.0) as u8);
-    let painter = ui.painter();
-    painter.rect_filled(rect, radius, t.line.control_edge);
-    let filled = Rect::from_min_size(rect.min, vec2(rect.width() * share.clamp(0.0, 1.0) as f32, rect.height()));
-    if filled.width() > 0.5 {
-        painter.rect_filled(filled, radius, color);
-    }
-    for mark in [WARN, ALERT] {
-        painter.vline(rect.left() + rect.width() * mark as f32, rect.y_range(), Stroke::new(RING_NOTCH, t.surface.raised));
-    }
+/// A limit's meter: egui's own progress bar in the limit's colour.
+fn meter(ui: &mut Ui, share: f64, color: Color32, height: f32) -> Response {
+    ui.add(
+        egui::ProgressBar::new(share.clamp(0.0, 1.0) as f32)
+            .desired_height(height)
+            .fill(color)
+            .corner_radius(CornerRadius::same((height / 2.0).round() as u8)),
+    )
 }
 
 /// A "Show the numbers" table: a text column, then numbers right-aligned in the mono face.
@@ -1180,44 +1158,62 @@ fn stat_card(ui: &mut Ui, t: &Tokens, stat: &Stat) {
     detail(ui, t, &stat.detail);
     if let Some(values) = &stat.spark {
         ui.add_space(t.space.tight);
-        sparkline(ui, t, values);
+        sparkline(ui, t, values, stat.title);
     }
     if let Some((share, color)) = stat.meter {
         ui.add_space(t.space.stack);
-        meter(ui, t, share, color);
+        meter(ui, share, color, METER_HEIGHT);
     }
 }
 
-/// A small area chart along the bottom of a stat card, in the brand colours.
-fn sparkline(ui: &mut Ui, t: &Tokens, values: &[f64]) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), SPARK_HEIGHT), Sense::hover());
-    let painter = ui.painter();
+/// A small area chart along the bottom of a stat card: an egui_plot line coloured along the
+/// brand gradient, a faint fill under it and a dot on the last value. `id` tells the cards'
+/// plots apart.
+fn sparkline(ui: &mut Ui, t: &Tokens, values: &[f64], id: &str) {
     let max = values.iter().copied().fold(0.0, f64::max);
+    let width = ui.available_width();
     if values.len() < 2 || max <= 0.0 {
-        painter.hline(rect.x_range(), rect.bottom() - 0.5, t.hairline());
+        let (rect, _) = ui.allocate_exact_size(vec2(width, SPARK_HEIGHT), Sense::hover());
+        ui.painter().hline(rect.x_range(), rect.bottom() - 0.5, t.hairline());
         return;
     }
-    let step = rect.width() / (values.len() - 1) as f32;
-    let points: Vec<Pos2> = values
-        .iter()
-        .enumerate()
-        .map(|(i, value)| pos2(rect.left() + step * i as f32, rect.bottom() - rect.height() * (value / max) as f32))
-        .collect();
     let fx = &t.fx;
-    let band = BandShape::filled(points.iter().map(|point| BandPoint::new(point.x, point.y..=rect.bottom())).collect(), Color32::WHITE);
-    let mut mesh = Mesh::default();
-    tessellator(ui.ctx()).tessellate_band(&band, &mut mesh);
-    let top = fade(fx.brand[1], if fx.dark { SPARK_AREA[0] } else { SPARK_AREA[1] });
-    let stops = OklabStops::new(&[(0.0, top), (1.0, fade(top, 0.0))]);
-    recolor(&mut mesh, |pos| stops.sample((pos.y - rect.top()) / rect.height().max(1.0)));
-    painter.add(mesh);
-    let line = OklabStops::new(&fx.brand_stops());
-    let left = rect.left();
-    let span = rect.width().max(1.0);
-    painter.add(PathShape::line(points.clone(), PathStroke::new_uv(SPARK_LINE, move |_, pos| line.sample((pos.x - left) / span))));
-    if let Some(end) = points.last() {
-        painter.circle_filled(*end, SPARK_DOT, fx.brand[2]);
-    }
+    let last = (values.len() - 1) as f64;
+    let stops = OklabStops::new(&fx.brand_stops());
+    let along = move |point: PlotPoint| stops.sample((point.x / last) as f32);
+    let points: Vec<[f64; 2]> = values.iter().enumerate().map(|(i, value)| [i as f64, *value]).collect();
+    let end = points[points.len() - 1];
+    // Room for the end dot inside the plot, which clips to its rectangle.
+    let pad_x = last * f64::from(SPARK_DOT + 1.0) / f64::from(width.max(1.0));
+    let pad_y = max * f64::from(SPARK_DOT + 1.0) / f64::from(SPARK_HEIGHT);
+    let fill = if fx.dark { SPARK_AREA[0] } else { SPARK_AREA[1] };
+    Plot::new(("usage-spark", id))
+        .height(SPARK_HEIGHT)
+        .width(width)
+        .show_axes(false)
+        .show_grid(false)
+        .show_background(false)
+        .allow_drag(false)
+        .allow_zoom(false)
+        .allow_scroll(false)
+        .allow_boxed_zoom(false)
+        .allow_double_click_reset(false)
+        .allow_axis_zoom_drag(false)
+        .show_x(false)
+        .show_y(false)
+        .sense(Sense::hover())
+        .show(ui, |plot_ui| {
+            plot_ui.set_plot_bounds(PlotBounds::from_min_max([0.0, 0.0], [last + pad_x, max + pad_y]));
+            plot_ui.line(
+                Line::new("", PlotPoints::from(points))
+                    .width(SPARK_LINE)
+                    .fill(0.0)
+                    .fill_alpha(fill)
+                    .gradient_color(Arc::new(along), true)
+                    .allow_hover(false),
+            );
+            plot_ui.points(Points::new("", vec![end]).radius(SPARK_DOT).color(fx.brand[2]).allow_hover(false));
+        });
 }
 
 // --- Budget --------------------------------------------------------------------------------------
@@ -1331,7 +1327,7 @@ fn budget_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
                 t,
                 &format!("{} of {}", figure(main.used), figure(main.limit)),
                 1.0,
-                None,
+                Some((&percent(share), color)),
                 &format!("{}: {} of {} {} used", main.name, figure(main.used), figure(main.limit), main.unit),
             );
             ui.label(
@@ -1348,7 +1344,7 @@ fn budget_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
             });
         };
         let summary = format!(
-            "Budget ring: {} of {} {} used ({}), {}. {}.",
+            "Budget meter: {} of {} {} used ({}), {}. {}.",
             figure(main.used),
             figure(main.limit),
             main.name.to_lowercase(),
@@ -1356,17 +1352,10 @@ fn budget_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
             main.resets(today).to_lowercase(),
             pace
         );
-        if ui.available_width() >= RING + t.space.section + BUDGET_TEXT_MIN {
-            ui.horizontal(|ui| {
-                ring(ui, t, Some(share), color, &percent(share), "used", &summary);
-                ui.add_space(t.space.section);
-                ui.vertical(text);
-            });
-        } else {
-            ring(ui, t, Some(share), color, &percent(share), "used", &summary);
-            ui.add_space(t.space.item);
-            text(ui);
-        }
+        text(ui);
+        ui.add_space(t.space.item);
+        let main_meter = meter(ui, share, color, MAIN_METER_HEIGHT);
+        main_meter.widget_info(|| WidgetInfo::labeled(egui::Role::ProgressIndicator, true, &summary));
         for limit in limits.iter().skip(1) {
             ui.add_space(t.space.item);
             ui.horizontal(|ui| {
@@ -1375,7 +1364,7 @@ fn budget_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
                     widgets::mono(ui, format!("{} of {} {}", figure(limit.used), figure(limit.limit), limit.unit));
                 });
             });
-            meter(ui, t, limit.share(), level_color(t, limit.share()));
+            meter(ui, limit.share(), level_color(t, limit.share()), METER_HEIGHT);
         }
     }
     ui.add_space(t.space.item);
@@ -1389,7 +1378,7 @@ fn open_costs(app: &mut App) {
     app.go(Page::Settings);
 }
 
-/// No limit is set: an empty ring and a way to set one.
+/// No limit is set: what a limit does and a way to set one.
 fn budget_empty(app: &mut App, ui: &mut Ui, t: &Tokens) {
     ui.add_space(t.space.stack);
     let spent = app.session.spent().today;
@@ -1406,90 +1395,21 @@ fn budget_empty(app: &mut App, ui: &mut Ui, t: &Tokens) {
         ui.add_space(t.space.stack);
         clicked = widgets::named(widgets::button(ui, "Set a limit", Variant::Secondary), "Set a spending limit in Settings → Costs").clicked();
     };
-    let summary = "Budget ring: no spending limit is set.";
-    if ui.available_width() >= RING + t.space.section + BUDGET_TEXT_MIN {
-        ui.horizontal(|ui| {
-            ring(ui, t, None, t.text.faint, "—", "no limit", summary);
-            ui.add_space(t.space.section);
-            ui.vertical(text);
-        });
-    } else {
-        ring(ui, t, None, t.text.faint, "—", "no limit", summary);
-        ui.add_space(t.space.item);
-        text(ui);
-    }
+    text(ui);
     if clicked {
         open_costs(app);
     }
-}
-
-/// The budget ring: the share of the limit as an arc from 12 o'clock, notches at 75 and 90 %, the
-/// share in the middle. `None` draws an empty, dashed ring.
-fn ring(ui: &mut Ui, t: &Tokens, share: Option<f64>, color: Color32, big: &str, small: &str, summary: &str) {
-    let (rect, response) = ui.allocate_exact_size(vec2(RING, RING), Sense::hover());
-    let painter = ui.painter();
-    let center = rect.center();
-    // The arc's glow is the widest stroke: it ends on the ring's square, never in the card's
-    // padding.
-    let radius = RING / 2.0 - RING_BAND * RING_GLOW.0 / 2.0;
-    match share {
-        Some(share) => {
-            painter.circle_stroke(center, radius, Stroke::new(RING_BAND, t.line.control_edge));
-            // Notches at 75 and 90 % in the open track; the arc covers the ones it has passed.
-            for mark in [WARN, ALERT] {
-                let angle = mark as f32 * TAU - FRAC_PI_2;
-                let direction = vec2(angle.cos(), angle.sin());
-                let reach = RING_BAND / 2.0 + 1.0;
-                painter.line_segment(
-                    [center + direction * (radius - reach), center + direction * (radius + reach)],
-                    Stroke::new(RING_NOTCH, t.surface.raised),
-                );
-            }
-            let sweep = share.clamp(0.0, 1.0) as f32 * TAU;
-            if sweep > 0.0 {
-                let points = arc(center, radius, 0.0, sweep);
-                painter.add(Shape::line(points.clone(), Stroke::new(RING_BAND * RING_GLOW.0, fade(color, RING_GLOW.1))));
-                if let (Some(first), Some(last)) = (points.first().copied(), points.last().copied()) {
-                    painter.add(Shape::line(points, Stroke::new(RING_BAND, color)));
-                    if sweep < TAU {
-                        painter.circle_filled(first, RING_BAND / 2.0, color);
-                        painter.circle_filled(last, RING_BAND / 2.0, color);
-                    }
-                }
-            }
-        }
-        None => {
-            let step = TAU / RING_DASHES as f32;
-            for dash in 0..RING_DASHES {
-                let start = step * dash as f32;
-                painter.add(Shape::line(arc(center, radius, start, start + step * 0.55), Stroke::new(RING_BAND / 3.0, t.line.control_edge)));
-            }
-        }
-    }
-    painter.text(center - vec2(0.0, 1.0), Align2::CENTER_BOTTOM, big, FontId::new(t.font.display, theme::display()), t.text.normal);
-    painter.text(center + vec2(0.0, 2.0), Align2::CENTER_TOP, small, FontId::new(t.font.caption, FontFamily::Proportional), t.text.faint);
-    let summary = summary.to_owned();
-    response.widget_info(|| WidgetInfo::labeled(egui::Role::Image, true, &summary));
-}
-
-/// Points along a circle from angle `a0` to `a1` (radians, 0 at 12 o'clock, clockwise), about
-/// one every 2 degrees so the stroke stays round.
-fn arc(center: Pos2, radius: f32, a0: f32, a1: f32) -> Vec<Pos2> {
-    let steps = (((a1 - a0) / 0.035).ceil() as usize).max(2);
-    (0..=steps)
-        .map(|i| {
-            let angle = a0 + (a1 - a0) * i as f32 / steps as f32 - FRAC_PI_2;
-            pos2(center.x + radius * angle.cos(), center.y + radius * angle.sin())
-        })
-        .collect()
 }
 
 // --- This month ----------------------------------------------------------------------------------
 
 fn month_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     let month = &usage.month;
-    let numbers = card_title(ui, t, &mut app.stats.numbers, Card::Month, "This month", MONTH_HELP, true);
     let spent = month.spent();
+    // Nothing spent and no limit to draw: a sentence, like the other empty cards, not an empty
+    // chart with fractional ticks.
+    let anything = spent > 0.0 || month.limit.is_some_and(|limit| limit > 0.0);
+    let numbers = card_title(ui, t, &mut app.stats.numbers, Card::Month, "This month", MONTH_HELP, anything);
     let projected = month.projected(day_fraction(Local::now().time()));
     let since = month.first.format("%b %-d");
     let line = match projected {
@@ -1499,6 +1419,10 @@ fn month_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     big_value(ui, t, &figure(spent), 1.0, None, &format!("This month: {} credits since {since}", figure(spent)));
     detail(ui, t, &line);
     ui.add_space(t.space.stack);
+    if !anything {
+        widgets::muted(ui, format!("Nothing was spent since {since}. Generated images add up here day by day."));
+        return;
+    }
     if numbers {
         let mut sum = 0.0;
         // Summed oldest first, listed newest first. (A reversed zip over `iter_days` panics: its
@@ -1576,9 +1500,6 @@ fn month_chart(ui: &mut Ui, t: &Tokens, month: &Month, projected: Option<f64>) {
                 );
             }
             if let Some(today) = points.last().copied() {
-                if points.len() >= 2 {
-                    plot_ui.add(GradientArea::new(points.clone(), color, if t.fx.dark { MONTH_AREA[0] } else { MONTH_AREA[1] }));
-                }
                 if let Some(projected) = projected.filter(|_| today.x < x1) {
                     let ahead = limit.map_or(ct.muted, |limit| level_color(t, projected / limit));
                     let end = PlotPoint::new(x1, projected);
@@ -1590,7 +1511,8 @@ fn month_chart(ui: &mut Ui, t: &Tokens, month: &Month, projected: Option<f64>) {
                     );
                     plot_ui.points(Points::new("", vec![[end.x, end.y]]).radius(PROJECTION_DOT).color(ahead).allow_hover(false));
                 }
-                plot_ui.line(Line::new("Spent", PlotPoints::Owned(points.clone())).color(color).width(LINE_WIDTH));
+                let area = if t.fx.dark { MONTH_AREA[0] } else { MONTH_AREA[1] };
+                plot_ui.line(Line::new("Spent", PlotPoints::Owned(points.clone())).color(color).width(LINE_WIDTH).fill(0.0).fill_alpha(area));
                 plot_ui.points(Points::new("", vec![[today.x, today.y]]).radius(TODAY_HALO).color(ct.card).allow_hover(false));
                 plot_ui.points(Points::new("", vec![[today.x, today.y]]).radius(TODAY_DOT).color(color).allow_hover(false));
             }
@@ -1610,7 +1532,7 @@ fn month_chart(ui: &mut Ui, t: &Tokens, month: &Month, projected: Option<f64>) {
 
 // --- Share ---------------------------------------------------------------------------------------
 
-/// One slice of the donut.
+/// One part of the share of spending.
 struct Slice {
     label: String,
     value: f64,
@@ -1670,96 +1592,15 @@ fn share_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
         table(ui, t, "usage-share-numbers", &[first, amount, "Share"], &rows);
         return;
     }
-    let beside = ui.available_width() >= DONUT + t.space.section + LEGEND_MIN;
-    let legend = |ui: &mut Ui, hovered: Option<usize>| {
-        ui.spacing_mut().item_spacing.y = t.space.tight;
-        for (i, slice) in slices.iter().enumerate() {
-            legend_row(ui, t, slice, slice.value / total, hovered == Some(i));
-        }
-    };
-    if beside {
-        ui.horizontal(|ui| {
-            let hovered = donut(ui, t, &slices, unit.name());
-            ui.add_space(t.space.section);
-            ui.vertical(|ui| legend(ui, hovered));
-        });
-    } else {
-        let hovered = donut(ui, t, &slices, unit.name());
-        ui.add_space(t.space.item);
-        legend(ui, hovered);
-    }
-}
-
-/// One line of the donut's legend: a swatch, the label (cut to fit) and the share.
-fn legend_row(ui: &mut Ui, t: &Tokens, slice: &Slice, share: f64, lit: bool) {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), t.size.control_sm), Sense::hover());
-    let painter = ui.painter();
-    let dot = Rect::from_center_size(pos2(rect.left() + SWATCH / 2.0, rect.center().y), vec2(SWATCH, SWATCH));
-    painter.rect_filled(dot, CornerRadius::same(SWATCH_RADIUS), slice.color);
-    let ink = if lit { t.text.normal } else { t.text.muted };
-    let number = painter.layout_no_wrap(percent(share), FontId::new(t.font.mono, FontFamily::Monospace), t.text.normal);
-    let room = rect.width() - SWATCH - t.space.stack - number.size().x - t.space.item;
-    let family = if lit { theme::semibold() } else { FontFamily::Proportional };
-    let label = widgets::elided(ui, &slice.label, FontId::new(t.font.label, family), ink, room);
-    let cut =
-        label.size().x + 0.5 < ui.painter().layout_no_wrap(slice.label.clone(), FontId::new(t.font.label, FontFamily::Proportional), ink).size().x;
-    painter.galley(pos2(dot.right() + t.space.stack, rect.center().y - label.size().y / 2.0), label, ink);
-    painter.galley(pos2(rect.right() - number.size().x, rect.center().y - number.size().y / 2.0), number, t.text.normal);
-    let name = format!("{}: {}", slice.label, percent(share));
-    response.widget_info(|| WidgetInfo::labeled(egui::Role::Label, true, &name));
-    if cut {
-        let _ = response.on_hover_text(&slice.label);
-    }
-}
-
-/// A donut (egui_plot has no pie): one thick, anti-aliased arc per slice with a small gap, the
-/// total or the hovered share in the hole, and a tooltip per slice. Returns the hovered slice.
-fn donut(ui: &mut Ui, t: &Tokens, slices: &[Slice], unit: &str) -> Option<usize> {
-    let (rect, response) = ui.allocate_exact_size(vec2(DONUT, DONUT), Sense::hover());
-    let thickness = DONUT * DONUT_BAND;
-    let outer = DONUT / 2.0 - DONUT_GROW;
-    let mid = outer - thickness / 2.0;
-    let center = rect.center();
-    let total: f64 = slices.iter().map(|slice| slice.value.max(0.0)).sum();
-    let hovered = response.hover_pos().and_then(|pointer| {
-        let offset = pointer - center;
-        let distance = offset.length();
-        if total <= 0.0 || distance < outer - thickness - 2.0 || distance > outer + DONUT_GROW {
-            return None;
-        }
-        let angle = (offset.y.atan2(offset.x) + FRAC_PI_2).rem_euclid(TAU);
-        let mut start = 0.0;
-        slices.iter().position(|slice| {
-            let sweep = (slice.value.max(0.0) / total) as f32 * TAU;
-            let hit = (start..start + sweep).contains(&angle);
-            start += sweep;
-            hit
-        })
-    });
-    let painter = ui.painter();
-    if total <= 0.0 {
-        painter.circle_stroke(center, mid, Stroke::new(thickness, t.line.divider));
-    } else {
-        let gap = if slices.len() > 1 { DONUT_GAP / mid } else { 0.0 };
-        let mut start = 0.0;
-        for (i, slice) in slices.iter().enumerate() {
-            let sweep = (slice.value.max(0.0) / total) as f32 * TAU;
-            if sweep > gap {
-                let grow = if hovered == Some(i) { DONUT_GROW } else { 0.0 };
-                let points = arc(center, mid + grow / 2.0, start + gap / 2.0, start + sweep - gap / 2.0);
-                painter.add(Shape::line(points, Stroke::new(thickness + grow, slice.color)));
-            }
-            start += sweep;
-        }
-    }
-    let (big, small) = match hovered.and_then(|i| slices.get(i)) {
-        Some(slice) => (percent(slice.value / total), slice.label.clone()),
-        None => (compact(total), unit.to_owned()),
-    };
-    let small = widgets::elided(ui, &small, FontId::new(t.font.caption, FontFamily::Proportional), t.text.faint, 2.0 * (mid - thickness / 2.0) - 8.0);
-    painter.text(center - vec2(0.0, 1.0), Align2::CENTER_BOTTOM, big, FontId::new(t.font.display, theme::display()), t.text.normal);
-    painter.galley(center + vec2(-small.size().x / 2.0, 2.0), small, t.text.faint);
-    if let Some(slice) = hovered.and_then(|i| slices.get(i)) {
+    let rows: Vec<HBar> = slices
+        .iter()
+        .map(|slice| HBar { label: slice.label.clone(), value: slice.value, color: slice.color, text: percent(slice.value / total) })
+        .collect();
+    let what = format!("share of {} {}", figure(total), unit.name());
+    if let Some((response, index)) = hbars(ui, t, "usage-share", &rows, &what)
+        && let Some(slice) = slices.get(index)
+    {
+        let unit = unit.name();
         tooltip(ui, &response, |ui| {
             ui.label(RichText::new(&slice.label).family(theme::semibold()).size(t.font.label).color(t.text.normal));
             ui.label(
@@ -1770,10 +1611,6 @@ fn donut(ui: &mut Ui, t: &Tokens, slices: &[Slice], unit: &str) -> Option<usize>
             );
         });
     }
-    let parts: Vec<String> = slices.iter().map(|slice| format!("{} {}", slice.label, percent(slice.value / total.max(f64::MIN_POSITIVE)))).collect();
-    let summary = format!("Donut chart: share of {} {unit}. {}.", figure(total), parts.join(", "));
-    response.widget_info(|| WidgetInfo::labeled(egui::Role::Image, true, &summary));
-    hovered
 }
 
 fn tooltip(ui: &Ui, response: &Response, add: impl FnOnce(&mut Ui)) {
@@ -1862,26 +1699,17 @@ fn per_day_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
 fn per_day_chart(ui: &mut Ui, t: &Tokens, usage: &Usage, unit: Unit, hidden: &BTreeSet<String>) {
     let ct = ChartTheme::new(t);
     let shown = |series: usize| usage.series.get(series).is_some_and(|series| !hidden.contains(&series.label));
-    let count = usage.series.len();
     let mut segments = Vec::new();
     let mut max_total: f64 = 0.0;
     for bucket in &usage.buckets {
         let values = bucket.values(unit);
-        let top = (0..count).rev().find(|series| shown(*series) && values.get(*series).copied().unwrap_or(0.0) > 0.0);
         let mut base = 0.0;
         for (series, value) in values.iter().enumerate() {
             if !shown(series) || *value <= 0.0 {
                 continue;
             }
             let color = usage.series.get(series).map_or(ct.muted, |series| series_color(series.color));
-            segments.push(Segment {
-                at: bucket.center(),
-                thickness: bucket.days() * BAR_SHARE,
-                from: base,
-                to: base + value,
-                round: Some(series) == top,
-                color,
-            });
+            segments.push(Segment { at: bucket.center(), thickness: bucket.days() * BAR_SHARE, from: base, to: base + value, color });
             base += value;
         }
         max_total = max_total.max(base);
@@ -1905,7 +1733,7 @@ fn per_day_chart(ui: &mut Ui, t: &Tokens, usage: &Usage, unit: Unit, hidden: &BT
         if let Some(bucket) = hovered.and_then(|i| usage.buckets.get(i)) {
             plot_ui.span(Span::new("", day_x(bucket.start) - 0.5..=day_x(bucket.end) + 0.5).fill(ct.hover).border_width(0.0));
         }
-        plot_ui.add(RoundedBars::new("usage-per-day-bars", segments, false));
+        plot_ui.bar_chart(bar_chart("usage-per-day-bars", &segments, false, ct.card));
         plot_ui.hline(HLine::new("", 0.0).color(ct.axis).width(HAIRLINE));
         hovered
     });
@@ -2213,7 +2041,7 @@ fn hbars(ui: &mut Ui, t: &Tokens, id: &str, rows: &[HBar], what: &str) -> Option
         .iter()
         .enumerate()
         .filter(|(_, row)| row.value > 0.0)
-        .map(|(i, row)| Segment { at: y_of(i), thickness: BAR_THICKNESS, from: 0.0, to: row.value, round: true, color: row.color })
+        .map(|(i, row)| Segment { at: y_of(i), thickness: BAR_THICKNESS, from: 0.0, to: row.value, color: row.color })
         .collect();
     let y_axis = AxisHints::new_y()
         .formatter(move |mark, _| {
@@ -2245,7 +2073,7 @@ fn hbars(ui: &mut Ui, t: &Tokens, id: &str, rows: &[HBar], what: &str) -> Option
         if let Some(i) = hovered {
             plot_ui.span(Span::new("", y_of(i) - 0.5..=y_of(i) + 0.5).axis(Axis::Y).fill(ct.hover).border_width(0.0));
         }
-        plot_ui.add(RoundedBars::new(id, segments, true));
+        plot_ui.bar_chart(bar_chart(id, &segments, true, ct.card));
         for (i, row) in rows.iter().enumerate() {
             let text = RichText::new(&row.text).font(ct.tick.clone());
             plot_ui.text(Text::new("", PlotPoint::new(row.value + nudge, y_of(i)), text).color(ct.muted).anchor(Align2::LEFT_CENTER));
@@ -2284,156 +2112,24 @@ struct Segment {
     thickness: f64,
     from: f64,
     to: f64,
-    /// Round the free end (the topmost part of a stack).
-    round: bool,
     color: Color32,
 }
 
-/// Bars with a rounded free end (egui_plot's `BarChart` draws square corners), vertical or
-/// horizontal, with a hairline gap between stacked parts.
-struct RoundedBars {
-    base: PlotItemBase,
-    segments: Vec<Segment>,
-    horizontal: bool,
-}
-
-impl RoundedBars {
-    fn new(name: &str, segments: Vec<Segment>, horizontal: bool) -> Self {
-        Self { base: PlotItemBase::new(name.to_owned()), segments, horizontal }
-    }
-
-    fn rect(&self, segment: &Segment, transform: &PlotTransform) -> Rect {
-        let half = segment.thickness / 2.0;
-        let (a, b) = if self.horizontal {
-            (PlotPoint::new(segment.from, segment.at - half), PlotPoint::new(segment.to, segment.at + half))
-        } else {
-            (PlotPoint::new(segment.at - half, segment.from), PlotPoint::new(segment.at + half, segment.to))
-        };
-        let mut rect = transform.rect_from_values(&a, &b);
-        if segment.from > 0.0 {
-            if self.horizontal {
-                rect.min.x += STACK_GAP;
-            } else {
-                rect.max.y -= STACK_GAP;
-            }
-        }
-        rect
-    }
-}
-
-impl PlotItem for RoundedBars {
-    fn shapes(&self, _ui: &Ui, transform: &PlotTransform, shapes: &mut Vec<Shape>) {
-        for segment in &self.segments {
-            let rect = self.rect(segment, transform);
-            if rect.width() <= 0.0 || rect.height() <= 0.0 {
-                continue;
-            }
-            let (across, along) = if self.horizontal { (rect.height(), rect.width()) } else { (rect.width(), rect.height()) };
-            let r = if segment.round { BAR_RADIUS.min(across / 2.0).min(along) as u8 } else { 0 };
-            let corners = if self.horizontal { CornerRadius { nw: 0, ne: r, sw: 0, se: r } } else { CornerRadius { nw: r, ne: r, sw: 0, se: 0 } };
-            shapes.push(Shape::Rect(RectShape::filled(rect, corners, segment.color)));
-        }
-    }
-
-    fn initialize(&mut self, _x_range: RangeInclusive<f64>) {}
-
-    fn color(&self) -> Color32 {
-        self.segments.first().map_or(Color32::TRANSPARENT, |segment| segment.color)
-    }
-
-    fn geometry(&self) -> PlotGeometry<'_> {
-        // The page finds the hovered bar itself (a column or a row); no built-in hover.
-        PlotGeometry::None
-    }
-
-    fn bounds(&self) -> PlotBounds {
-        let mut bounds = PlotBounds::NOTHING;
-        for segment in &self.segments {
-            let half = segment.thickness / 2.0;
-            let (a, b) = if self.horizontal {
-                (PlotPoint::new(segment.from, segment.at - half), PlotPoint::new(segment.to, segment.at + half))
-            } else {
-                (PlotPoint::new(segment.at - half, segment.from), PlotPoint::new(segment.at + half, segment.to))
-            };
-            bounds.extend_with(&a);
-            bounds.extend_with(&b);
-        }
-        bounds
-    }
-
-    fn base(&self) -> &PlotItemBase {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut PlotItemBase {
-        &mut self.base
-    }
-}
-
-/// The area under a line, fading from `color` at the line to transparent at zero (`Line::fill`
-/// has one flat alpha only).
-struct GradientArea {
-    base: PlotItemBase,
-    points: Vec<PlotPoint>,
-    color: Color32,
-    /// Opacity right under the line.
-    strength: f32,
-}
-
-impl GradientArea {
-    fn new(points: Vec<PlotPoint>, color: Color32, strength: f32) -> Self {
-        Self { base: PlotItemBase::new(String::new()), points, color, strength }
-    }
-}
-
-impl PlotItem for GradientArea {
-    fn shapes(&self, _ui: &Ui, transform: &PlotTransform, shapes: &mut Vec<Shape>) {
-        if self.points.len() < 2 {
-            return;
-        }
-        let top = fade(self.color, self.strength);
-        let bottom = fade(self.color, 0.0);
-        let base_y = transform.position_from_point_y(0.0);
-        let mut mesh = Mesh::default();
-        for (i, point) in self.points.iter().enumerate() {
-            let pos = transform.position_from_point(point);
-            mesh.colored_vertex(pos, top);
-            mesh.colored_vertex(pos2(pos.x, base_y), bottom);
-            if i > 0 {
-                let n = (2 * i) as u32;
-                mesh.add_triangle(n - 2, n - 1, n);
-                mesh.add_triangle(n - 1, n, n + 1);
-            }
-        }
-        shapes.push(Shape::mesh(mesh));
-    }
-
-    fn initialize(&mut self, _x_range: RangeInclusive<f64>) {}
-
-    fn color(&self) -> Color32 {
-        self.color
-    }
-
-    fn geometry(&self) -> PlotGeometry<'_> {
-        PlotGeometry::None
-    }
-
-    fn bounds(&self) -> PlotBounds {
-        let mut bounds = PlotBounds::NOTHING;
-        for point in &self.points {
-            bounds.extend_with(point);
-        }
-        bounds.extend_with_y(0.0);
-        bounds
-    }
-
-    fn base(&self) -> &PlotItemBase {
-        &self.base
-    }
-
-    fn base_mut(&mut self) -> &mut PlotItemBase {
-        &mut self.base
-    }
+/// Segments as egui_plot's own bar chart, vertical or horizontal. A hairline in the card's colour
+/// (`edge`) parts stacked segments. No built-in hover: the page finds the hovered bar itself.
+fn bar_chart(name: &str, segments: &[Segment], horizontal: bool, edge: Color32) -> BarChart {
+    let bars: Vec<Bar> = segments
+        .iter()
+        .map(|segment| {
+            Bar::new(segment.at, segment.to - segment.from)
+                .base_offset(segment.from)
+                .width(segment.thickness)
+                .fill(segment.color)
+                .stroke(Stroke::new(STACK_GAP, edge))
+        })
+        .collect();
+    let chart = BarChart::new(name, bars).allow_hover(false);
+    if horizontal { chart.horizontal() } else { chart }
 }
 
 #[cfg(test)]

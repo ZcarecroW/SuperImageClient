@@ -289,3 +289,53 @@ fn fields_show_what_the_form_holds_after_a_change_from_elsewhere() {
     harness.run_steps(2);
     assert_eq!(harness.get(seed).accesskit_node().value().as_deref(), Some("222"));
 }
+
+#[test]
+fn the_title_bar_offers_system_light_and_dark_as_three_buttons_with_the_one_in_effect_marked() {
+    use egui_kittest::kittest::NodeT as _;
+    use superimage_ui_egui::theme::Appearance;
+    let mut harness = harness(with_images(0));
+    let names =
+        [("Appearance: like the system", Appearance::System), ("Appearance: light", Appearance::Light), ("Appearance: dark", Appearance::Dark)];
+    for (name, appearance) in [names[1], names[2], names[0]] {
+        harness.get_by_label(name).click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.appearance, appearance, "{name}");
+        for (other, _) in names {
+            // egui reports a selected button as toggled on (a pressed toggle button).
+            let marked = harness.get_by_label(other).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+            assert_eq!(marked, other == name, "only {name} is marked, {other} is {marked}");
+        }
+    }
+}
+
+#[test]
+fn a_downloaded_update_offers_a_restart_in_the_title_bar_that_waits_for_the_queue() {
+    use superimage_api::updates::Release;
+    use superimage_ui_egui::updater::UpdateState;
+    let mut harness = harness(with_images(0));
+    assert!(harness.query_by_label_contains("Restart to update").is_none(), "nothing waits: no button");
+    let release = Release { tag: "v9.0.0".into(), version: "9.0.0".into(), ..Release::default() };
+    harness.state_mut().updater.set_state(UpdateState::Pending { release, path: std::env::temp_dir().join("superimage-9.0.0-windows-x64.msi") });
+    // A job waits in the queue (the runner is not stepped).
+    harness.state_mut().run(c::DRAFT_SET_MODEL, json!({"model": "Mock General"}));
+    harness.state_mut().run(c::DRAFT_SET, json!({"prompt": "a fox", "width": 512, "height": 512, "count": 1}));
+    harness.state_mut().run(c::GENERATE_RUN, json!({}));
+    harness.run_steps(2);
+    harness.get_by_label("Restart to update to version 9.0.0").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().updater.pending(), Some("9.0.0"), "the restart waits while jobs are queued");
+    assert!(harness.query_by_label_contains("waits for the queue").is_some(), "and says why");
+}
+
+#[test]
+fn installing_updates_automatically_is_a_setting_that_needs_the_check() {
+    let mut harness = harness(with_images(0));
+    harness.state_mut().settings.open(superimage_ui_egui::pages::settings::Section::Updates);
+    harness.state_mut().go(Page::Settings);
+    harness.run_steps(3);
+    assert!(harness.state().session.settings().updates.auto_install, "on by default");
+    harness.get_by_label("Install updates automatically").click();
+    harness.run_steps(2);
+    assert!(!harness.state().session.settings().updates.auto_install);
+}

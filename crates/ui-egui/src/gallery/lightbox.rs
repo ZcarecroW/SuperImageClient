@@ -1,8 +1,10 @@
 //! The large view: one picture over the page (below the title bar, so the window can still be
-//! moved and closed), on a blurred copy of itself. The wheel zooms around the cursor, dragging
-//! pans, a double-click toggles fit and 100 %, arrows step through the grid it was opened from,
-//! a filmstrip shows the neighbours, and a panel on the right holds the details and actions.
-//! Compare mode shows two pictures side by side or over each other with a slider.
+//! moved and closed), on a blurred copy of itself. The wheel zooms around the middle of the view
+//! (the picture never slides towards the pointer), dragging pans, a double-click toggles fit and
+//! 100 %, arrows step through the grid it was opened from (loading that grid's next batch near
+//! the end, so a whole folder can be browsed), a filmstrip shows the neighbours, and a panel on
+//! the right holds the details and actions. Compare mode shows two pictures side by side or over
+//! each other with a slider.
 //!
 //! Adapted from the `egui-visual-effects` skill's lightbox recipe (`fx::lightbox`): pictures load
 //! as they are shown instead of being handed over ready.
@@ -10,7 +12,7 @@
 use std::collections::HashMap;
 
 use egui::{
-    Area, Color32, Context, CornerRadius, Id, Key as EguiKey, Order, Pos2, Rect, Scene, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    Area, Color32, Context, CornerRadius, Id, Key as EguiKey, Order, Pos2, Rangef, Rect, Sense, Stroke, StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
 };
 use superimage_engine::NoticeKind;
 
@@ -32,6 +34,12 @@ const BAR_HEIGHT: f32 = 48.0;
 const THUMB: f32 = 52.0;
 /// Gap between filmstrip thumbnails.
 const THUMB_GAP: f32 = 8.0;
+/// How far the view zooms out and in: points on screen per picture pixel.
+const ZOOM: Rangef = Rangef { min: 0.02, max: 32.0 };
+/// Corner radius of the picture, in picture pixels (it scales with the zoom, like the picture).
+const PICTURE_RADIUS: f32 = 4.0;
+/// When the view is this close to the end of what the grid has loaded, the grid loads more.
+const PRELOAD: usize = 6;
 
 /// How two pictures are compared.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,11 +65,31 @@ pub struct Open {
     zoom: Option<(Rect, Rect, f64)>,
     /// Pictures looked up so far (the library and the cloud listing are not read every frame).
     items: HashMap<Key, Item>,
+    /// Opened on the grid on screen: the order grows with it as the grid loads more.
+    follows_grid: bool,
+    /// The right arrow was pressed on the last loaded picture while more were coming.
+    next_when_loaded: bool,
 }
 
 impl Open {
     fn new(order: Vec<Key>, index: usize) -> Self {
-        Self { order, index, compare: None, divider: 0.5, scene_rect: Rect::NOTHING, fit: true, zoom: None, items: HashMap::new() }
+        Self {
+            order,
+            index,
+            compare: None,
+            divider: 0.5,
+            scene_rect: Rect::NOTHING,
+            fit: true,
+            zoom: None,
+            items: HashMap::new(),
+            follows_grid: false,
+            next_when_loaded: false,
+        }
+    }
+
+    /// The part of the picture on screen, in its pixels (its centre is the middle of the view).
+    pub fn shown_part(&self) -> Rect {
+        self.scene_rect
     }
 
     fn current(&self) -> Option<&Key> {
@@ -101,8 +129,29 @@ impl Open {
 /// Opens the large view on `start`, stepping through `order`.
 pub fn open(app: &mut App, order: Vec<Key>, start: Key) {
     let index = order.iter().position(|key| *key == start).unwrap_or(0);
+    let follows_grid = !order.is_empty() && order == app.gallery.order;
     let order = if order.is_empty() { vec![start] } else { order };
-    app.gallery.lightbox = Some(Open::new(order, index));
+    let mut open = Open::new(order, index);
+    open.follows_grid = follows_grid;
+    app.gallery.lightbox = Some(open);
+}
+
+/// Keeps a large view opened on the grid in step with it: takes what the grid loaded since, and
+/// asks the grid for its next batch near the end.
+fn follow_grid(app: &mut App, open: &mut Open) {
+    if !open.follows_grid || open.compare.is_some() {
+        return;
+    }
+    let grid = &app.gallery.order;
+    if grid.len() > open.order.len() && grid.starts_with(&open.order) {
+        open.order.clone_from(grid);
+        if std::mem::take(&mut open.next_when_loaded) {
+            open.go(open.index + 1);
+        }
+    }
+    if app.gallery.more && open.index + PRELOAD >= open.order.len() {
+        app.gallery.wants_more = true;
+    }
 }
 
 /// Opens the large view comparing `a` and `b` (slider first: it shows small differences best).
@@ -124,11 +173,20 @@ pub fn show(app: &mut App, ctx: &Context) {
     if escape && app.dialog.is_none() {
         return; // closed
     }
-    if !typing && app.dialog.is_none() && open.compare.is_none() && open.order.len() > 1 && (left || right) {
-        let count = open.order.len() as isize;
-        let next = (open.index as isize + if left { -1 } else { 1 }).rem_euclid(count) as usize;
-        open.go(next);
+    if !typing && app.dialog.is_none() && open.compare.is_none() && (left || right) {
+        let last = open.order.len().saturating_sub(1);
+        if right && open.index == last && open.follows_grid && app.gallery.more {
+            // More are coming: step on once they are loaded instead of wrapping to the first.
+            open.next_when_loaded = true;
+            app.gallery.wants_more = true;
+        } else if open.order.len() > 1 {
+            let count = open.order.len() as isize;
+            let next = (open.index as isize + if left { -1 } else { 1 }).rem_euclid(count) as usize;
+            open.next_when_loaded = false;
+            open.go(next);
+        }
     }
+    follow_grid(app, &mut open);
     let Some(key) = open.current().cloned() else { return };
     let Some(item) = open.item(app, &key) else {
         app.toast(NoticeKind::Info, "Gone", "That picture is no longer there.");
@@ -186,6 +244,31 @@ pub fn show(app: &mut App, ctx: &Context) {
     }
 }
 
+/// Points on screen per picture pixel while `scene` (a part of the picture, in its pixels) is
+/// fitted into `viewer`, and where the picture's origin lands. The part is centred in the view.
+fn placement(scene: Rect, viewer: Rect) -> (f32, Pos2) {
+    let scale = ZOOM.clamp((viewer.size() / scene.size()).min_elem());
+    (scale, viewer.center() - scene.center().to_vec2() * scale)
+}
+
+/// Mouse-wheel, Ctrl+wheel and pinch zoom, always around the middle of the view: the part shown
+/// keeps its centre and only its size changes. Returns whether it zoomed.
+fn wheel_zoom(ui: &Ui, open: &mut Open, viewer: Rect) -> bool {
+    if !ui.rect_contains_pointer(viewer) || !open.scene_rect.is_positive() {
+        return false;
+    }
+    let speed = ui.ctx().options(|options| options.input_options.scroll_zoom_speed);
+    let (pinch, scroll) = ui.input(|input| (input.zoom_delta(), input.smooth_scroll_delta.x + input.smooth_scroll_delta.y));
+    let wanted = pinch + scroll * speed;
+    if wanted == 1.0 || wanted <= 0.0 {
+        return false;
+    }
+    let (scale, _) = placement(open.scene_rect, viewer);
+    let factor = wanted.clamp(ZOOM.min / scale, ZOOM.max / scale);
+    open.scene_rect = Rect::from_center_size(open.scene_rect.center(), open.scene_rect.size() / factor);
+    true
+}
+
 fn viewer_view(app: &mut App, ui: &mut Ui, open: &mut Open, viewer: Rect, item: &Item, stage: &FxTokens) {
     let ctx = ui.ctx().clone();
     let (w, h) = item.size();
@@ -202,38 +285,31 @@ fn viewer_view(app: &mut App, ui: &mut Ui, open: &mut Open, viewer: Rect, item: 
             ctx.request_repaint();
         }
     }
-    let texture = item.full(app);
-    let mut child = ui.new_child(UiBuilder::new().max_rect(viewer));
-    child.set_clip_rect(viewer);
-    let image_rect = Rect::from_min_size(Pos2::ZERO, size);
-    let response = Scene::new()
-        .zoom_range(0.02..=32.0)
-        .max_inner_size(size)
-        .scroll_zooms(true)
-        .show(&mut child, &mut open.scene_rect, |ui| {
-            match &texture {
-                Some(texture) => {
-                    let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
-                    ui.painter().add(rounded_image(image_rect, CornerRadius::same(4), texture.id(), uv, Color32::WHITE));
-                }
-                None => paint_skeleton(ui.painter(), image_rect, CornerRadius::same(4), SkeletonStyle::Pulse, skeleton_phase(ui, stage), stage),
-            }
-            ui.allocate_rect(image_rect, Sense::hover());
-        })
-        .response;
-    if response.dragged() || ctx.input(|input| input.smooth_scroll_delta != Vec2::ZERO && response.contains_pointer()) {
+    let response = ui.interact(viewer, Id::unique("gallery-lightbox-viewer"), Sense::click_and_drag());
+    if response.dragged() {
+        let (scale, _) = placement(open.scene_rect, viewer);
+        open.scene_rect = open.scene_rect.translate(-response.drag_delta() / scale);
+    }
+    if response.dragged() || wheel_zoom(ui, open, viewer) {
         open.fit = false;
         open.zoom = None;
     }
     if response.double_clicked() {
-        let target = if open.fit {
-            let at = response.interact_pointer_pos().unwrap_or(image_rect.center());
-            Rect::from_center_size(at, viewer.size() * ctx.pixels_per_point())
-        } else {
-            Open::fit_rect(size)
-        };
+        let target =
+            if open.fit { Rect::from_center_size(open.scene_rect.center(), viewer.size() * ctx.pixels_per_point()) } else { Open::fit_rect(size) };
         open.fit = !open.fit;
         open.zoom_to(&ctx, target, stage);
+    }
+    let (scale, origin) = placement(open.scene_rect, viewer);
+    let shown = Rect::from_min_size(origin, size * scale);
+    let painter = ui.painter_at(viewer);
+    let radius = CornerRadius::same((PICTURE_RADIUS * scale).round().clamp(0.0, f32::from(u8::MAX)) as u8);
+    match item.full(app) {
+        Some(texture) => {
+            let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
+            painter.add(rounded_image(shown, radius, texture.id(), uv, Color32::WHITE));
+        }
+        None => paint_skeleton(&painter, shown, radius, SkeletonStyle::Pulse, skeleton_phase(ui, stage), stage),
     }
     let name = item.spoken();
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &name));

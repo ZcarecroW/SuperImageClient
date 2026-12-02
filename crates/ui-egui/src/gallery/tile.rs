@@ -20,6 +20,7 @@ use crate::fx::tiles::{SkeletonStyle, TileLook, paint_skeleton, paint_tile, skel
 use crate::fx::typography::{TypeScale, layout};
 use crate::icons::{self, Icon};
 use crate::theme::Tokens;
+use crate::widgets::pointer_over;
 
 /// Side of a quick-action button on a hovered tile.
 const QUICK: f32 = 26.0;
@@ -54,6 +55,7 @@ impl Grid {
     /// The grid on screen; its order becomes the one the large view steps through.
     pub fn new(app: &mut App, source: Source, order: Vec<Key>, columns: usize) -> Self {
         app.gallery.order.clone_from(&order);
+        app.gallery.more = false;
         Self { picks: picks(app, source), source, order, columns: columns.max(1) }
     }
 
@@ -73,7 +75,7 @@ pub fn tile(app: &mut App, ui: &mut Ui, item: &Item, side: f32, grid: &Grid) -> 
     let mut shown = rect;
     if ui.is_rect_visible(rect) {
         let m = &fx.motion;
-        let hover_on = response.hovered() || response.has_focus();
+        let hover_on = pointer_over(ui, &response) || response.has_focus();
         let hover = ui.ctx().animate_bool_with_time_and_easing(
             response.id.with("hover"),
             hover_on,
@@ -88,7 +90,9 @@ pub fn tile(app: &mut App, ui: &mut Ui, item: &Item, side: f32, grid: &Grid) -> 
             .then(|| layout(ui.painter(), &item.name(), TypeScale::COMPACT.caption, fade(fx.ink_on_color, hover), side - 20.0));
         let several = grid.picks.selected.len() > 1;
         let check = (several || hover > 0.5).then_some(selected);
-        let look = TileLook { hover, selected, check, focus: response.has_focus(), loaded, phase };
+        // The quick buttons take the bottom edge: the name goes on the line above them.
+        let caption_lift = if side >= QUICK_MIN_SIDE && item.ready() { QUICK + QUICK_GAP } else { 0.0 };
+        let look = TileLook { hover, selected, check, focus: response.has_focus(), loaded, phase, caption_lift };
         shown = paint_ringed(ui, rect, response.id, image, caption, look);
         ui.ctx().data_mut(|data| data.insert_temp(response.id.with("picture"), shown));
         marks(ui, &t, item, shown);
@@ -97,7 +101,7 @@ pub fn tile(app: &mut App, ui: &mut Ui, item: &Item, side: f32, grid: &Grid) -> 
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &name));
     // Quick actions over a hovered tile (they win over the tile's own click).
     let mut acted = false;
-    if response.hovered() && side >= QUICK_MIN_SIDE && item.ready() {
+    if pointer_over(ui, &response) && side >= QUICK_MIN_SIDE && item.ready() {
         acted = quick_actions(app, ui, item, shown, grid, response.id);
     }
     // The check badge toggles, like Ctrl+click.

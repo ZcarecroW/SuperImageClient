@@ -30,6 +30,8 @@ const STORAGE_KEY: &str = "ui";
 const TOAST_SECONDS: f64 = 5.0;
 /// Most toasts shown at once.
 const MAX_TOASTS: usize = 4;
+/// Room between the appearance switch's pill and its three buttons.
+const APPEARANCE_PAD: f32 = 2.0;
 /// How often the balance is refreshed while the window is open.
 const ACCOUNT_REFRESH: Duration = Duration::from_secs(300);
 
@@ -661,13 +663,15 @@ impl App {
                     ui.add_space(t.space.item);
                 }
                 let side = t.size.control_md;
-                let (icon, label) = match self.ui.appearance {
-                    Appearance::System => (Icon::Sun, "Appearance: like the system. Click for light"),
-                    Appearance::Light => (Icon::Sun, "Appearance: light. Click for dark"),
-                    Appearance::Dark => (Icon::Moon, "Appearance: dark. Click to follow the system"),
-                };
-                if widgets::icon_button(ui, icon, label, side, false).clicked() {
-                    self.ui.appearance = self.ui.appearance.next();
+                self.appearance_switch(ui, t);
+                ui.add_space(t.space.item);
+                if let Some(version) = self.updater.pending().map(str::to_owned) {
+                    let label = format!("Restart to update to version {version}");
+                    let response = widgets::named(widgets::icon_text_button(ui, Icon::Refresh, "Restart to update", Variant::Primary), &label);
+                    if response.on_hover_text(format!("{label}. Without a restart it installs when you close the app.")).clicked() {
+                        crate::updater::restart_to_update(self, &ui.ctx().clone());
+                    }
+                    ui.add_space(t.space.item);
                 }
                 if widgets::icon_button(ui, Icon::Chat, "Chat with Claude (Ctrl+J)", side, self.ui.show_chat).clicked() {
                     self.ui.show_chat = !self.ui.show_chat;
@@ -678,6 +682,35 @@ impl App {
                 ui.add_space(t.space.section);
                 self.balance(ui, t);
             });
+        });
+    }
+
+    /// System, Light and Dark as three icons side by side in one pill, the one in effect lit.
+    fn appearance_switch(&mut self, ui: &mut Ui, t: &Tokens) {
+        const CHOICES: [(Appearance, Icon, &str); 3] = [
+            (Appearance::System, Icon::Monitor, "Appearance: like the system"),
+            (Appearance::Light, Icon::Sun, "Appearance: light"),
+            (Appearance::Dark, Icon::Moon, "Appearance: dark"),
+        ];
+        let side = t.size.control_sm;
+        let pad = APPEARANCE_PAD;
+        let size = vec2(side * CHOICES.len() as f32 + 2.0 * pad, side + 2.0 * pad);
+        ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+            let rect = ui.max_rect();
+            ui.painter().rect(
+                rect,
+                CornerRadius::same(t.radius.control.saturating_add(pad as u8)),
+                t.surface.sunken,
+                t.hairline(),
+                egui::StrokeKind::Inside,
+            );
+            ui.spacing_mut().item_spacing.x = 0.0;
+            ui.add_space(pad);
+            for (appearance, icon, label) in CHOICES {
+                if widgets::icon_button(ui, icon, label, side, self.ui.appearance == appearance).clicked() {
+                    self.ui.appearance = appearance;
+                }
+            }
         });
     }
 
@@ -1206,6 +1239,7 @@ impl eframe::App for App {
         self.step(ctx);
         if ctx.input(|input| input.viewport().close_requested()) {
             self.session.shutdown();
+            crate::updater::on_close(self);
         }
     }
 

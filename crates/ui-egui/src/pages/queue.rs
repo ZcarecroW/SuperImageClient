@@ -1040,7 +1040,7 @@ fn row_layout(t: &Tokens, rect: Rect, style: &RowStyle) -> RowLayout {
 /// The row's background: hover and selection, animated.
 fn paint_row(ui: &Ui, t: &Tokens, response: &egui::Response, selected: bool) {
     let rect = response.rect;
-    let hovered = response.hovered() || response.has_focus();
+    let hovered = widgets::pointer_over(ui, response) || response.has_focus();
     let m = &t.fx.motion;
     let hover =
         ui.ctx().animate_bool_with_time_and_easing(response.id.with("hover"), hovered, if hovered { m.hover_in } else { m.hover_out }, ease_standard);

@@ -23,6 +23,8 @@ pub const CHECKSUMS_FILE: &str = "SHA256SUMS.txt";
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 /// The largest release description read (GitHub's own limit on a release body is 125 000 chars).
 const MAX_RELEASE_JSON: u64 = 4 * 1024 * 1024;
+/// How many of the newest releases a pre-release build looks through.
+const RECENT_RELEASES: u32 = 20;
 /// The largest checksum list read; a real one is a few hundred bytes.
 const MAX_SUMS_BYTES: u64 = 1024 * 1024;
 /// The largest installer accepted when the release does not state the asset's size.
@@ -76,16 +78,56 @@ struct GithubAsset {
     size: u64,
 }
 
-/// The newest published release of `repo` (`owner/name`), or `None` when it has none.
-/// Drafts and pre-releases are never offered.
-pub fn latest_release(repo: &str, user_agent: &str) -> Result<Option<Release>, ApiError> {
+/// The newest published release of `repo` (`owner/name`), or `None` when it has none. Drafts
+/// are never offered. Pre-releases only with `prereleases` (a pre-release build, such as an
+/// alpha, follows its channel; a stable build sees stable releases only): GitHub's "latest"
+/// leaves them out, so then the newest of the recent releases is taken by version.
+pub fn latest_release(repo: &str, user_agent: &str, prereleases: bool) -> Result<Option<Release>, ApiError> {
     if !is_repo_name(repo) {
         return Err(invalid(format!("\"{repo}\" is not a GitHub repository name (owner/name).")));
     }
-    let agent = build_agent(user_agent, CHECK_TIMEOUT);
+    if prereleases {
+        let url = format!("https://api.github.com/repos/{repo}/releases?per_page={RECENT_RELEASES}");
+        let Some(bytes) = get_github(&url, user_agent)? else { return Ok(None) };
+        let releases: Vec<GithubRelease> = serde_json::from_slice(&bytes).map_err(|error| ApiError::Decode(format!("GitHub releases: {error}")))?;
+        return Ok(newest(releases, true));
+    }
     let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+    // 404: no published release yet (drafts and pre-releases do not count as "latest").
+    let Some(bytes) = get_github(&url, user_agent)? else { return Ok(None) };
+    let release: GithubRelease = serde_json::from_slice(&bytes).map_err(|error| ApiError::Decode(format!("GitHub release: {error}")))?;
+    Ok(newest(vec![release], false))
+}
+
+/// The newest of `releases` by version: no drafts, no tags that are not versions, and
+/// pre-releases only when `prereleases`.
+fn newest(releases: Vec<GithubRelease>, prereleases: bool) -> Option<Release> {
+    releases
+        .into_iter()
+        .filter(|release| !release.draft && (prereleases || !release.prerelease))
+        .filter_map(|release| {
+            let tag = release.tag_name.trim().to_owned();
+            let version = semver::Version::parse(strip_v(&tag)).ok()?;
+            Some((version, tag, release))
+        })
+        .max_by(|a, b| a.0.cmp_precedence(&b.0))
+        .map(|(_, tag, release)| Release {
+            version: strip_v(&tag).to_owned(),
+            tag,
+            name: release.name.unwrap_or_default(),
+            notes: release.body.unwrap_or_default(),
+            html_url: release.html_url,
+            published_at: release.published_at.unwrap_or_default(),
+            prerelease: release.prerelease,
+            assets: release.assets.into_iter().map(|asset| Asset { name: asset.name, url: asset.browser_download_url, size: asset.size }).collect(),
+        })
+}
+
+/// GETs a GitHub API document; `None` on 404. Rate limits become [`ApiError::RateLimited`].
+fn get_github(url: &str, user_agent: &str) -> Result<Option<Vec<u8>>, ApiError> {
+    let agent = build_agent(user_agent, CHECK_TIMEOUT);
     let mut response = agent
-        .get(&url)
+        .get(url)
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .call()
@@ -93,7 +135,6 @@ pub fn latest_release(repo: &str, user_agent: &str) -> Result<Option<Release>, A
     let status = response.status().as_u16();
     debug!("GET {url} -> {status}");
     if status == 404 {
-        // No published release yet (drafts and pre-releases do not count as "latest").
         return Ok(None);
     }
     if !response.status().is_success() {
@@ -113,22 +154,12 @@ pub fn latest_release(repo: &str, user_agent: &str) -> Result<Option<Release>, A
             other => other,
         });
     }
-    let bytes = response.body_mut().with_config().limit(MAX_RELEASE_JSON).read_to_vec().map_err(transport_error)?;
-    let release: GithubRelease = serde_json::from_slice(&bytes).map_err(|error| ApiError::Decode(format!("GitHub release: {error}")))?;
-    if release.draft || release.prerelease || release.tag_name.trim().is_empty() {
-        return Ok(None);
-    }
-    let tag = release.tag_name.trim().to_owned();
-    Ok(Some(Release {
-        version: strip_v(&tag).to_owned(),
-        tag,
-        name: release.name.unwrap_or_default(),
-        notes: release.body.unwrap_or_default(),
-        html_url: release.html_url,
-        published_at: release.published_at.unwrap_or_default(),
-        prerelease: release.prerelease,
-        assets: release.assets.into_iter().map(|asset| Asset { name: asset.name, url: asset.browser_download_url, size: asset.size }).collect(),
-    }))
+    response.body_mut().with_config().limit(MAX_RELEASE_JSON).read_to_vec().map(Some).map_err(transport_error)
+}
+
+/// Whether `version` is a pre-release (`0.2.0-alpha.1`): such a build is offered pre-releases.
+pub fn is_prerelease(version: &str) -> bool {
+    semver::Version::parse(strip_v(version)).is_ok_and(|version| !version.pre.is_empty())
 }
 
 /// Whether `candidate_tag` (`v1.3.0` or `1.3.0`) is a newer version than `current`. Build
@@ -342,4 +373,38 @@ fn invalid(message: String) -> ApiError {
 
 fn local_error(dir: &Path, error: &std::io::Error) -> ApiError {
     invalid(format!("Could not save the update in {}: {error}.", dir.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(tags: &[(&str, bool, bool)]) -> Vec<GithubRelease> {
+        let json: Vec<serde_json::Value> = tags
+            .iter()
+            .map(|(tag, prerelease, draft)| serde_json::json!({"tag_name": tag, "prerelease": prerelease, "draft": draft, "html_url": format!("https://github.com/o/r/releases/tag/{tag}")}))
+            .collect();
+        serde_json::from_value(serde_json::Value::Array(json)).unwrap()
+    }
+
+    #[test]
+    fn an_alpha_build_follows_the_newest_release_and_a_stable_build_only_stable_ones() {
+        // GitHub lists by date, not by version: a fix for an older line can come last.
+        let releases = || {
+            listed(&[
+                ("v0.1.0-alpha.2", true, false),
+                ("v0.2.0-alpha.1", true, true),
+                ("v0.1.0-alpha.10", true, false),
+                ("v0.0.9", false, false),
+                ("nightly", true, false),
+            ])
+        };
+        let pick = |prereleases| newest(releases(), prereleases).map(|release| release.tag);
+        assert_eq!(pick(true).as_deref(), Some("v0.1.0-alpha.10"), "by version (alpha.10 after alpha.2), never a draft or a non-version");
+        assert_eq!(pick(false).as_deref(), Some("v0.0.9"), "a stable build is offered no pre-release");
+        let with_stable = listed(&[("v0.1.0-alpha.10", true, false), ("v0.1.0", false, false)]);
+        assert_eq!(newest(with_stable, true).map(|release| release.version).as_deref(), Some("0.1.0"), "the release beats its pre-releases");
+        assert!(is_prerelease("0.1.0-alpha.1") && is_prerelease("v1.0.0-rc.2"));
+        assert!(!is_prerelease("0.1.0") && !is_prerelease("not a version"));
+    }
 }

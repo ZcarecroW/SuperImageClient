@@ -273,3 +273,119 @@ fn library_states_for_eyes() {
     harness.query_all(By::new().role(Role::ListBoxOption).label_contains("lighthouse")).next().unwrap().click();
     shot(&mut harness, "library-cloud.png");
 }
+
+/// Moves the mouse to `pos` and clicks there with real pointer events, frame by frame, the way
+/// a mouse does. (An accessibility click skips hovering, so it cannot catch controls that only
+/// exist while their parent is hovered.)
+fn mouse_click(harness: &mut Harness<'static, App>, pos: egui::Pos2) {
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    harness.input_mut().events.push(egui::Event::PointerMoved(pos));
+    harness.run_steps(3);
+    harness.input_mut().events.push(button(true));
+    harness.run_steps(1);
+    harness.input_mut().events.push(button(false));
+    harness.run_steps(2);
+}
+
+#[test]
+fn a_hovered_pictures_quick_buttons_stay_under_the_mouse_and_take_its_click() {
+    let mut harness = library(3);
+    let tile = harness.query_all(By::new().role(Role::ListBoxOption)).next().unwrap().rect();
+    harness.input_mut().events.push(egui::Event::PointerMoved(tile.center()));
+    harness.run_steps(3);
+    let view_large = By::new().role(Role::Button).label_contains("View large");
+    let button = harness.get(view_large.clone()).rect();
+    // On the button the tile itself is no longer hovered: the buttons must stay all the same.
+    harness.input_mut().events.push(egui::Event::PointerMoved(button.center()));
+    for frame in 0..4 {
+        harness.run_steps(1);
+        assert!(harness.query(view_large.clone()).is_some(), "the quick buttons vanished under the mouse in frame {frame}");
+    }
+    assert!(harness.state().gallery.lightbox.is_none());
+    mouse_click(&mut harness, button.center());
+    assert!(harness.state().gallery.lightbox.is_some(), "clicking the quick button opened the large view");
+}
+
+/// Imports picture files into the library and waits until they are in.
+fn import(harness: &mut Harness<'static, App>, paths: Vec<String>) {
+    let want = paths.len() as u64;
+    harness.state_mut().run(c::LIBRARY_IMPORT, json!({"paths": paths}));
+    let start = std::time::Instant::now();
+    while harness.state().session.library().search(&LibraryQuery::default()).unwrap().total < want && start.elapsed() < Duration::from_secs(30) {
+        harness.state_mut().session.pump();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    harness.run_steps(4);
+}
+
+/// Opens the large view on the first picture with the keyboard.
+fn open_large_view(harness: &mut Harness<'static, App>) -> egui::Rect {
+    harness.query_all(By::new().role(Role::ListBoxOption)).next().unwrap().click();
+    harness.run_steps(2);
+    harness.key_press(egui::Key::Space);
+    harness.run_steps(3);
+    // The view is the largest picture on screen (the details panel shows one too).
+    harness.query_all(By::new().role(Role::Image)).map(|node| node.rect()).max_by(|a, b| a.area().total_cmp(&b.area())).unwrap()
+}
+
+#[test]
+fn the_wheel_zooms_the_large_view_around_its_middle_wherever_the_mouse_is() {
+    let mut harness = library(0);
+    let path = super::fixture::temp_dir().join("wide.png");
+    image::RgbaImage::from_pixel(640, 480, image::Rgba([90, 120, 160, 255])).save(&path).unwrap();
+    import(&mut harness, vec![path.display().to_string()]);
+    let viewer = open_large_view(&mut harness);
+    let shown = |harness: &Harness<'static, App>| harness.state().gallery.lightbox.as_ref().unwrap().shown_part();
+    let before = shown(&harness);
+    // Far from the middle, in the top-left corner of the view.
+    let corner = viewer.left_top() + egui::vec2(40.0, 40.0);
+    let wheel = |delta: f32, modifiers| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, delta),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers,
+    };
+    harness.input_mut().events.push(egui::Event::PointerMoved(corner));
+    harness.input_mut().events.push(wheel(3.0, egui::Modifiers::NONE));
+    harness.run_steps(20);
+    let zoomed = shown(&harness);
+    assert!(zoomed.width() < before.width() * 0.9, "the wheel zoomed in: {before:?} → {zoomed:?}");
+    assert!((zoomed.center() - before.center()).length() < 0.5, "around the middle, not the mouse: {before:?} → {zoomed:?}");
+    harness.input_mut().events.push(wheel(-2.0, egui::Modifiers::COMMAND));
+    harness.run_steps(20);
+    let out = shown(&harness);
+    assert!(out.width() > zoomed.width(), "Ctrl+wheel down zoomed out again");
+    assert!((out.center() - before.center()).length() < 0.5, "also around the middle: {before:?} → {out:?}");
+}
+
+#[test]
+fn the_large_view_steps_on_past_the_loaded_batch_through_the_whole_library() {
+    // One more picture than the page loads at a time (300), plus one.
+    let dir = super::fixture::temp_dir().join("many");
+    std::fs::create_dir_all(&dir).unwrap();
+    let total = 302_u32;
+    let paths: Vec<String> = (0..total)
+        .map(|i| {
+            let path = dir.join(format!("p{i}.png"));
+            let pixel = image::Rgba([(i % 256) as u8, (i / 256) as u8, 7, 255]);
+            image::RgbaImage::from_pixel(2, 2, pixel).save(&path).unwrap();
+            path.display().to_string()
+        })
+        .collect();
+    let mut harness = library(0);
+    import(&mut harness, paths);
+    let loaded = harness.state().gallery.order.clone();
+    assert!(loaded.len() < total as usize, "the grid loads a batch, not everything: {}", loaded.len());
+    // Open on a picture a few before the end of the batch.
+    let near_end = loaded[loaded.len() - 3].clone();
+    superimage_ui_egui::gallery::lightbox::open(harness.state_mut(), loaded.clone(), near_end);
+    harness.run_steps(4);
+    let order = harness.state().gallery.lightbox.as_ref().unwrap().order.len();
+    assert_eq!(order, total as usize, "nearing the end loaded the rest into the large view");
+    for _ in 0..3 {
+        harness.key_press(egui::Key::ArrowRight);
+        harness.run_steps(1);
+    }
+    assert_eq!(harness.state().gallery.lightbox.as_ref().unwrap().index, loaded.len(), "stepped past the first batch");
+}
