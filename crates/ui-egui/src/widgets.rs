@@ -5,6 +5,9 @@ use std::ops::RangeInclusive;
 
 use egui::{Align2, Color32, CornerRadius, FontFamily, FontId, Rect, Response, RichText, Sense, Stroke, Ui, pos2, vec2};
 
+use crate::fx::depth::paint_shadows;
+use crate::fx::foundations::fade;
+use crate::fx::gradients::{ButtonLook, button_look, crescent, paint_gradient_button};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
 
@@ -24,7 +27,7 @@ const ICON_GAP: f32 = 7.0;
 /// How loud a push button is. At most one primary per surface.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Variant {
-    /// The one loud button: an inverted (white) block.
+    /// The one loud button: the brand gradient with a bevel and a soft coloured glow.
     Primary,
     /// Blue: a strong action that is not the surface's main one (Generate in a toolbar).
     Accent,
@@ -42,53 +45,19 @@ fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: CornerRadius, to
     }
 }
 
-fn colors(tokens: &Tokens, variant: Variant, hovered: bool, pressed: bool, enabled: bool) -> (Color32, Color32, Color32) {
-    if !enabled {
-        let fill = if matches!(variant, Variant::Ghost) { Color32::TRANSPARENT } else { tokens.state.wash };
-        return (fill, Color32::TRANSPARENT, tokens.text.disabled);
-    }
-    match variant {
-        Variant::Primary => {
-            (if hovered { tokens.accent.inverted_hover } else { tokens.accent.inverted }, Color32::TRANSPARENT, tokens.text.on_inverted)
-        }
-        Variant::Accent => {
-            let fill = if pressed {
-                tokens.accent.strong_pressed
-            } else if hovered {
-                tokens.accent.strong_hover
-            } else {
-                tokens.accent.strong
-            };
-            (fill, Color32::TRANSPARENT, tokens.text.on_accent)
-        }
-        Variant::Secondary => {
-            let fill = if pressed {
-                tokens.state.pressed
-            } else if hovered {
-                tokens.state.hover
-            } else {
-                tokens.surface.control
-            };
-            (fill, tokens.line.control_edge, tokens.text.normal)
-        }
-        Variant::Ghost => (
-            if pressed {
-                tokens.state.pressed
-            } else if hovered {
-                tokens.state.hover
-            } else {
-                Color32::TRANSPARENT
-            },
-            Color32::TRANSPARENT,
-            tokens.text.normal,
-        ),
-        Variant::Danger => (if hovered { tokens.status.bad.border } else { tokens.status.bad.bg }, tokens.status.bad.border, tokens.status.bad.fg),
-    }
-}
-
 /// A push button as wide as its label (and icon).
 pub fn button(ui: &mut Ui, label: &str, variant: Variant) -> Response {
     button_full(ui, None, label, variant, 0.0)
+}
+
+/// "1 picture", "3 pictures": a count with its noun in the right number, so messages never
+/// read "picture(s)".
+pub fn count<N>(n: N, one: &str, many: &str) -> String
+where
+    N: Copy + std::fmt::Display + TryInto<i128>,
+{
+    let single = n.try_into().ok() == Some(1);
+    format!("{n} {}", if single { one } else { many })
 }
 
 /// Gives a button a fuller accessible name than its visible label: "Rename…" on every account
@@ -105,6 +74,7 @@ pub fn icon_text_button(ui: &mut Ui, icon: Icon, label: &str, variant: Variant) 
 }
 
 /// A push button at least `least_width` wide (a dialog's footer buttons, a full-width action).
+/// Hover and press animate (fx motion tokens); a pressed button sinks to 97 %.
 pub fn button_full(ui: &mut Ui, icon: Option<Icon>, label: &str, variant: Variant, least_width: f32) -> Response {
     let tokens = Tokens::get(ui.ctx());
     let enabled = ui.is_enabled();
@@ -113,21 +83,92 @@ pub fn button_full(ui: &mut Ui, icon: Option<Icon>, label: &str, variant: Varian
     let icon_room = if icon.is_some() { tokens.size.icon_sm + ICON_GAP } else { 0.0 };
     let size = vec2((galley.size().x + icon_room + 2.0 * BUTTON_PAD).max(least_width), tokens.size.control_md);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let (hovered, pressed) = (response.hovered(), response.is_pointer_button_down_on());
-    let (fill, edge, ink) = colors(&tokens, variant, hovered, pressed, enabled);
-    let radius = CornerRadius::same(tokens.radius.control);
-    ui.painter().rect(rect, radius, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
-    let content = galley.size().x + icon_room;
-    let mut x = rect.center().x - content / 2.0;
-    if let Some(icon) = icon {
-        let icon_rect = Rect::from_center_size(pos2(x + tokens.size.icon_sm / 2.0, rect.center().y), vec2(tokens.size.icon_sm, tokens.size.icon_sm));
-        icons::paint(ui, icon_rect, icon, tokens.size.icon_sm, ink);
-        x += icon_room;
-    }
-    ui.painter().galley_with_override_text_color(pos2(x, rect.center().y - galley.size().y / 2.0), galley, ink);
-    focus_ring(ui, &response, rect, radius, &tokens);
+    let look = button_look(ui, &response, &tokens.fx);
+    let scale = 1.0 - (1.0 - tokens.fx.motion.press_scale) * look.press;
+    let center = rect.center().to_vec2();
+    let transform = egui::emath::TSTransform::from_translation(center)
+        * egui::emath::TSTransform::from_scaling(scale)
+        * egui::emath::TSTransform::from_translation(-center);
+    crate::fx::motion::paint_transformed(ui, transform, |ui| {
+        let ink = paint_button_body(ui, rect, variant, look, &tokens);
+        let content = galley.size().x + icon_room;
+        let mut x = rect.center().x - content / 2.0;
+        if let Some(icon) = icon {
+            let icon_rect =
+                Rect::from_center_size(pos2(x + tokens.size.icon_sm / 2.0, rect.center().y), vec2(tokens.size.icon_sm, tokens.size.icon_sm));
+            icons::paint(ui, icon_rect, icon, tokens.size.icon_sm, ink);
+            x += icon_room;
+        }
+        let text_pos = pos2(x, rect.center().y - galley.size().y / 2.0);
+        if variant == Variant::Primary && enabled {
+            // A soft text shadow keeps white text crisp on the lighter end of the gradient.
+            ui.painter().galley_with_override_text_color(text_pos + vec2(0.0, 1.0), galley.clone(), fade(Color32::BLACK, 0.25));
+        }
+        ui.painter().galley_with_override_text_color(text_pos, galley, ink);
+    });
+    focus_ring(ui, &response, rect, CornerRadius::same(tokens.radius.control), &tokens);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     response
+}
+
+/// The width [`button_full`] takes for `label` (after an icon when `icon`), before its least
+/// width: to decide what fits a row before drawing.
+pub fn button_width(ui: &Ui, icon: bool, label: &str) -> f32 {
+    let tokens = Tokens::get(ui.ctx());
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::new(tokens.font.label, theme::semibold()), tokens.text.normal);
+    let icon_room = if icon { tokens.size.icon_sm + ICON_GAP } else { 0.0 };
+    galley.size().x + icon_room + 2.0 * BUTTON_PAD
+}
+
+/// Paints a push button's surface for `variant` and returns the colour of its label.
+fn paint_button_body(ui: &Ui, rect: Rect, variant: Variant, look: ButtonLook, tokens: &Tokens) -> Color32 {
+    let fx = &tokens.fx;
+    let radius = CornerRadius::same(tokens.radius.control);
+    let painter = ui.painter();
+    if !look.enabled {
+        let fill = if matches!(variant, Variant::Ghost) { Color32::TRANSPARENT } else { tokens.state.wash };
+        painter.rect(
+            rect,
+            radius,
+            fill,
+            Stroke::new(1.0, if matches!(variant, Variant::Ghost) { Color32::TRANSPARENT } else { tokens.line.divider }),
+            egui::StrokeKind::Inside,
+        );
+        return tokens.text.disabled;
+    }
+    match variant {
+        Variant::Primary => {
+            // Background only: the label is painted by the caller (with its icon).
+            let empty = painter.layout_no_wrap(String::new(), FontId::new(tokens.font.label, theme::semibold()), Color32::WHITE);
+            paint_gradient_button(painter, rect, empty, ButtonLook { focus: false, ..look }, fx);
+            fx.ink_on_color
+        }
+        Variant::Accent => {
+            let fill =
+                tokens.accent.strong.lerp_to_gamma(tokens.accent.strong_hover, look.hover).lerp_to_gamma(tokens.accent.strong_pressed, look.press);
+            paint_shadows(painter, rect, radius, &[fx.bevel.drop]);
+            painter.rect_filled(rect, radius, fill);
+            painter.add(crescent(rect.shrink(0.5), radius, 1.0, true, fade(Color32::WHITE, 0.18 * (1.0 - look.press))));
+            tokens.text.on_accent
+        }
+        Variant::Secondary => {
+            let fill = tokens.surface.control.lerp_to_gamma(fx.control_hover, look.hover).lerp_to_gamma(tokens.state.pressed, 0.5 * look.press);
+            paint_shadows(painter, rect, radius, &[fx.bevel.drop]);
+            painter.rect(rect, radius, fill, Stroke::new(1.0, tokens.line.control_edge), egui::StrokeKind::Inside);
+            painter.add(crescent(rect.shrink(1.0), radius, 1.0, true, fade(fx.bevel.top_highlight, 1.0 - look.press)));
+            tokens.text.normal
+        }
+        Variant::Ghost => {
+            let fill = fade(tokens.state.hover, look.hover).lerp_to_gamma(tokens.state.pressed, look.press);
+            painter.rect_filled(rect, radius, fill);
+            tokens.text.normal
+        }
+        Variant::Danger => {
+            let fill = tokens.status.bad.bg.lerp_to_gamma(tokens.status.bad.border, 0.35 * look.hover + 0.3 * look.press);
+            painter.rect(rect, radius, fill, Stroke::new(1.0, tokens.status.bad.border), egui::StrokeKind::Inside);
+            tokens.status.bad.fg
+        }
+    }
 }
 
 /// A square button that shows only an icon. `label` names it for assistive technology and the
@@ -136,15 +177,8 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, side: f32, on: bool) ->
     let tokens = Tokens::get(ui.ctx());
     let enabled = ui.is_enabled();
     let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
-    let fill = if on {
-        tokens.accent.soft
-    } else if response.is_pointer_button_down_on() && enabled {
-        tokens.state.pressed
-    } else if response.hovered() && enabled {
-        tokens.state.hover
-    } else {
-        Color32::TRANSPARENT
-    };
+    let look = button_look(ui, &response, &tokens.fx);
+    let fill = if on { tokens.accent.soft } else { fade(tokens.state.hover, look.hover).lerp_to_gamma(tokens.state.pressed, look.press) };
     let ink = if !enabled {
         tokens.text.disabled
     } else if on || response.hovered() {
@@ -176,13 +210,13 @@ pub fn info(ui: &mut Ui, text: &str) -> Response {
     })
 }
 
-/// Text in capitals with letter spacing, in the label face (section labels, small headings).
+/// A small section or field label: the text face, semibold, muted, as written (sentence case).
+/// Capitals with letter spacing are kept for status badges only (see [`badge`]).
 pub fn hud(ui: &mut Ui, text: &str) -> Response {
     let tokens = Tokens::get(ui.ctx());
-    let job = hud_job(text, &tokens, tokens.text.faint);
-    let galley = ui.painter().layout_job(job);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), FontId::new(tokens.font.label, theme::semibold()), tokens.text.muted);
     let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
-    ui.painter().galley(rect.min, galley, tokens.text.faint);
+    ui.painter().galley(rect.min, galley, tokens.text.muted);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, text));
     response
 }
@@ -199,7 +233,7 @@ fn hud_job(text: &str, tokens: &Tokens, color: Color32) -> egui::text::LayoutJob
     job
 }
 
-/// A section heading: capitalised label, optional "i", and a hairline below.
+/// A section heading: a small semibold label and an optional "i".
 pub fn section(ui: &mut Ui, title: &str, help: Option<&str>) {
     let tokens = Tokens::get(ui.ctx());
     ui.add_space(tokens.space.stack);
@@ -210,6 +244,66 @@ pub fn section(ui: &mut Ui, title: &str, help: Option<&str>) {
         }
     });
     ui.add_space(tokens.space.tight);
+}
+
+/// A section heading with controls after it on the same row (a copy button, "Use"), spaced
+/// like [`section`]. Calling `section` inside `ui.horizontal` turns its space above into space
+/// to the left, so its label would sit further in than the labels around it.
+pub fn section_with(ui: &mut Ui, title: &str, help: Option<&str>, trailing: impl FnOnce(&mut Ui)) {
+    let tokens = Tokens::get(ui.ctx());
+    ui.add_space(tokens.space.stack);
+    ui.horizontal(|ui| {
+        hud(ui, title);
+        if let Some(help) = help {
+            info(ui, help);
+        }
+        trailing(ui);
+    });
+    ui.add_space(tokens.space.tight);
+}
+
+/// Lays out `groups` groups of controls in as few rows as fit. A group never breaks: it moves to
+/// the next row whole when the rest of the current one is too narrow, so a hint stays beside its
+/// control and a row of buttons never falls into steps (`horizontal_wrapped` wraps widget by
+/// widget, and a zero-sized allocation there starts a new row half a control lower).
+/// `add(ui, n)` draws group `n`, centred on its row. Rows are planned from the groups' widths in
+/// the previous frame; the first frame puts every group on one row.
+pub fn flow(ui: &mut Ui, id_salt: impl egui::AsIdSalt, groups: usize, mut add: impl FnMut(&mut Ui, usize)) {
+    let id = ui.make_persistent_id(id_salt);
+    let widths: Vec<f32> = ui.ctx().data(|data| data.get_temp(id)).unwrap_or_default();
+    let room = ui.available_width();
+    let gap = ui.spacing().item_spacing.x;
+    let mut rows: Vec<Vec<usize>> = Vec::new();
+    let mut used = 0.0;
+    for group in 0..groups {
+        let width = widths.get(group).copied().unwrap_or(0.0);
+        match rows.last_mut() {
+            Some(row) if used + gap + width <= room => {
+                row.push(group);
+                used += gap + width;
+            }
+            _ => {
+                rows.push(vec![group]);
+                used = width;
+            }
+        }
+    }
+    // Each group is measured at its natural width: fields and dropdowns shrink to the room they
+    // are given, and a squeezed width would look as if it fitted.
+    let wide = room.max(ui.ctx().content_rect().width());
+    let height = ui.spacing().interact_size.y;
+    let mut measured = vec![0.0; groups];
+    for row in rows {
+        ui.horizontal(|ui| {
+            for group in row {
+                let rect = Rect::from_min_size(ui.cursor().min, vec2(wide, height));
+                let builder = egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center));
+                let placed = ui.scope_builder(builder, |ui| add(ui, group));
+                measured[group] = placed.response.rect.width();
+            }
+        });
+    }
+    ui.ctx().data_mut(|data| data.insert_temp(id, measured));
 }
 
 /// A row: label (with optional "i") on the left, content on the right of a fixed column.
@@ -236,7 +330,7 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
     let tokens = Tokens::get(ui.ctx());
     let font = FontId::new(tokens.font.label, FontFamily::Proportional);
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, tokens.text.normal);
-    let size = vec2(galley.size().x + 20.0, tokens.size.control_sm);
+    let size = vec2(galley.size().x + CHIP_PAD, tokens.size.control_sm);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
     let fill = if selected {
@@ -246,7 +340,7 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
     } else {
         Color32::TRANSPARENT
     };
-    let edge = if selected { tokens.text.muted } else { tokens.line.divider };
+    let edge = if selected { tokens.accent.solid.gamma_multiply(0.55) } else { tokens.line.control_edge };
     let radius = CornerRadius::same(tokens.radius.control);
     ui.painter().rect(rect, radius, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
     let ink = if !enabled {
@@ -259,6 +353,57 @@ pub fn chip(ui: &mut Ui, label: &str, selected: bool) -> Response {
     ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
     focus_ring(ui, &response, rect, radius, &tokens);
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, enabled, selected, label));
+    response
+}
+
+/// Room a chip's label takes around it, both sides together.
+const CHIP_PAD: f32 = 20.0;
+
+/// The width [`chip`] takes for `label`, to decide what fits before drawing.
+pub fn chip_width(ui: &Ui, label: &str) -> f32 {
+    let tokens = Tokens::get(ui.ctx());
+    ui.painter().layout_no_wrap(label.to_owned(), FontId::new(tokens.font.label, FontFamily::Proportional), tokens.text.normal).size().x + CHIP_PAD
+}
+
+/// The width [`menu_chip`] takes for `label`.
+pub fn menu_chip_width(ui: &Ui, label: &str) -> f32 {
+    let tokens = Tokens::get(ui.ctx());
+    chip_width(ui, label) + tokens.size.icon_sm + tokens.space.inline
+}
+
+/// A chip that opens a menu (the controls that did not fit a row): its label and a chevron.
+/// `open` shows it pressed while its menu is open. Named `name` for assistive technology.
+pub fn menu_chip(ui: &mut Ui, label: &str, name: &str, open: bool) -> Response {
+    let tokens = Tokens::get(ui.ctx());
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), FontId::new(tokens.font.label, FontFamily::Proportional), tokens.text.normal);
+    let (rect, response) = ui.allocate_exact_size(vec2(menu_chip_width(ui, label), tokens.size.control_sm), Sense::click());
+    let enabled = ui.is_enabled();
+    let fill = if open {
+        tokens.accent.soft
+    } else if response.hovered() && enabled {
+        tokens.state.hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let edge = if open { tokens.accent.solid.gamma_multiply(0.55) } else { tokens.line.control_edge };
+    let radius = CornerRadius::same(tokens.radius.control);
+    ui.painter().rect(rect, radius, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
+    let ink = if !enabled {
+        tokens.text.disabled
+    } else if open || response.hovered() {
+        tokens.text.normal
+    } else {
+        tokens.text.muted
+    };
+    let left = rect.left() + CHIP_PAD / 2.0;
+    ui.painter().galley_with_override_text_color(pos2(left, rect.center().y - galley.size().y / 2.0), galley.clone(), ink);
+    let chevron = Rect::from_center_size(
+        pos2(left + galley.size().x + tokens.space.inline + tokens.size.icon_sm / 2.0, rect.center().y),
+        vec2(tokens.size.icon_sm, tokens.size.icon_sm),
+    );
+    icons::paint(ui, chevron, Icon::ChevronDown, tokens.size.icon_sm, ink);
+    focus_ring(ui, &response, rect, radius, &tokens);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
     response
 }
 
@@ -608,4 +753,48 @@ pub fn dropdown<T: Clone + PartialEq>(ui: &mut Ui, id: &str, label: &str, curren
     });
     response.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ComboBox, true, label));
     picked
+}
+
+/// A [`slider`] whose groove starts at the cursor, so it lines up with the fields of a value
+/// column above and below it; the knob at either end reaches its radius past the groove.
+pub fn slider_flush(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, step: f32, width: f32, label: &str) -> Response {
+    ui.add_space(-SLIDER_KNOB);
+    slider(ui, value, range, step, width + 2.0 * SLIDER_KNOB, label)
+}
+
+/// Height of the fade at a scrolled area's cut edge.
+const SCROLL_FADE: f32 = 28.0;
+/// Opacity of a scroll bar's thin handle while the pointer is elsewhere, in an area that shows
+/// [`scroll_fade`]: with the fade it says that more follows (floating bars hide it otherwise).
+const SCROLL_HINT: f32 = 0.5;
+
+/// Shows the thin scroll handle of the areas `ui` adds from now on while they can scroll, not
+/// only on hover. Use with [`scroll_fade`].
+pub fn scroll_hint(ui: &mut Ui) {
+    ui.spacing_mut().scroll.dormant_handle_opacity = SCROLL_HINT;
+}
+
+/// Fades the bottom (and the top) of a scrolled area into `fill` where more content is hidden
+/// there: a row cut in half then reads as "more below" (the floating scroll bars show only on
+/// hover). Call right after the area, with its output.
+pub fn scroll_fade<R>(ui: &Ui, output: &egui::scroll_area::ScrollAreaOutput<R>, fill: Color32) {
+    let rect = output.inner_rect;
+    let height = SCROLL_FADE.min(rect.height() / 3.0);
+    let below = output.content_size.y - output.state.clamped_offset().y - rect.height();
+    let above = output.state.clamped_offset().y;
+    let ramp = |angle: f32| crate::fx::gradients::LinearGradient::new(angle, &[(0.0, fade(fill, 0.0)), (0.55, fade(fill, 0.6)), (1.0, fill)]);
+    // Each fade grows in over its first few points of hidden content, so it never pops in.
+    for (hidden, band, angle) in [
+        (below, Rect::from_min_max(pos2(rect.left(), rect.bottom() - height), rect.max), 180.0),
+        (above, Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + height)), 0.0),
+    ] {
+        if hidden > 0.5 {
+            let mut mesh = crate::fx::gradients::linear_gradient_mesh(ui.ctx(), band, CornerRadius::ZERO, &ramp(angle), 2);
+            let strength = (hidden / height).clamp(0.0, 1.0);
+            for vertex in &mut mesh.vertices {
+                vertex.color = fade(vertex.color, strength);
+            }
+            ui.painter().add(mesh);
+        }
+    }
 }

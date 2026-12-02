@@ -1,9 +1,10 @@
 //! The queue runner: one background thread that sends queued jobs (within the write budget and
-//! the parallel-jobs setting), polls running batches, downloads results into the library, and
-//! scans watch folders. It never holds the queue lock during a network call.
+//! the parallel-jobs setting), polls running batches, downloads results into the library (and
+//! where a watch folder says), and keeps the watch folders' watcher (`watch.rs`) in step with the
+//! settings. It never holds the queue lock during a network call.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -13,13 +14,15 @@ use base64::Engine as _;
 use serde_json::{Map, Value};
 use superimage_api::{Api, ApiError, ImageQuery, MAX_DOWNLOAD_BYTES};
 use superimage_core::library::SpendEvent;
+use superimage_core::naming::{self, NameFields};
 use superimage_core::remote::{RemoteStatus, Submitted};
 use superimage_core::request::{ControlNet, Img2Img};
 use superimage_core::settings::{GenerationSettings, WatchFolder};
 use superimage_core::{Cost, ImageId, ImageRef, Job, JobId, JobRequest, JobState, LibraryImage, MediaKind, RemoteId, now_millis};
-use superimage_library::{AddOptions, Library};
+use superimage_library::{AddOptions, Library, SaveSource};
 
 use crate::events::Event;
+use crate::watch::Delivery;
 
 /// Job parameter listing the remote ids a chained job's batch held before it was sent.
 const EXISTING_KEY: &str = "chainedExisting";
@@ -29,10 +32,6 @@ const MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
 const MAX_ATTEMPTS: u32 = 3;
 /// Finished jobs kept in the persisted queue.
 const KEEP_FINISHED: usize = 300;
-/// How often watch folders are scanned.
-const WATCH_INTERVAL_MS: i64 = 4000;
-/// File types a watch folder picks up.
-const WATCH_EXTENSIONS: [&str; 4] = ["png", "jpg", "jpeg", "webp"];
 
 /// The queue, shared by the session (which adds, cancels and reads) and the runner.
 #[derive(Default)]
@@ -120,6 +119,8 @@ pub(crate) struct RunnerConfig {
     pub watch_folders: Vec<WatchFolder>,
     /// Poll without waiting between checks (tests that step the runner by hand).
     pub poll_now: bool,
+    /// The cloud folder new pictures go into unless a job names one (empty: none).
+    pub cloud_folder: String,
 }
 
 pub(crate) struct Shared {
@@ -128,6 +129,12 @@ pub(crate) struct Shared {
     signal: Mutex<bool>,
     wake: Condvar,
     pub stop: AtomicBool,
+    /// Wakes the window when the watch folders report something (`Session::set_waker`).
+    waker: crate::watch::Waker,
+    /// The watch folders are to be listed again (`watch.rescan`).
+    rescan: AtomicBool,
+    /// The app's cloud folder for new pictures, as found or created.
+    pub cloud_folder: crate::cloud_folder::FolderCache,
 }
 
 impl Shared {
@@ -138,7 +145,22 @@ impl Shared {
             signal: Mutex::new(false),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
+            waker: Arc::new(Mutex::new(None)),
+            rescan: AtomicBool::new(false),
+            cloud_folder: Default::default(),
         }
+    }
+
+    pub fn set_waker(&self, wake: Box<dyn Fn() + Send>) {
+        if let Ok(mut slot) = self.waker.lock() {
+            *slot = Some(wake);
+        }
+    }
+
+    /// Asks the runner to list every watch folder again now.
+    pub fn rescan_watch_folders(&self) {
+        self.rescan.store(true, Ordering::Relaxed);
+        self.wake();
     }
 
     pub fn queue(&self) -> MutexGuard<'_, QueueState> {
@@ -193,16 +215,17 @@ pub(crate) struct Runner {
     pub api: Arc<dyn Api>,
     pub library: Arc<Library>,
     pub events: Sender<Event>,
-    watch_seen: HashMap<String, HashMap<PathBuf, u64>>,
-    watch_pending: HashMap<PathBuf, u64>,
-    last_watch: i64,
-    /// Unix ms when this runner started: files that appear later are new.
+    /// Finds new pictures in the watch folders (started on the first tick).
+    watcher: Option<crate::watch::Watcher>,
+    /// The next `{n}` per output folder of the watch folders.
+    watch_numbers: Mutex<HashMap<PathBuf, usize>>,
+    /// Unix ms when this runner started: pictures that appear in watch folders later are new.
     started_at: i64,
 }
 
 impl Runner {
     pub fn new(shared: Arc<Shared>, api: Arc<dyn Api>, library: Arc<Library>, events: Sender<Event>) -> Self {
-        Self { shared, api, library, events, watch_seen: HashMap::new(), watch_pending: HashMap::new(), last_watch: 0, started_at: now_millis() }
+        Self { shared, api, library, events, watcher: None, watch_numbers: Mutex::new(HashMap::new()), started_at: now_millis() }
     }
 
     /// Runs on its own thread until the session stops it.
@@ -243,11 +266,16 @@ impl Runner {
             busy = true;
             self.poll(job, &config);
         }
-        // A runner stepped by hand (tests) scans on every step.
-        if now - self.last_watch >= WATCH_INTERVAL_MS || config.poll_now {
-            self.last_watch = now;
-            self.scan_watch_folders(&config.watch_folders);
+        // The watch folders: a thread of their own, or listed on every step of a runner stepped by
+        // hand (tests).
+        let watcher = self
+            .watcher
+            .get_or_insert_with(|| crate::watch::Watcher::new(self.events.clone(), !config.poll_now, self.shared.waker.clone(), self.started_at));
+        watcher.sync(&config.watch_folders);
+        if self.shared.rescan.swap(false, Ordering::Relaxed) {
+            watcher.rescan();
         }
+        busy |= watcher.step();
         self.persist();
         busy
     }
@@ -274,7 +302,7 @@ impl Runner {
             let mut queue = self.shared.queue();
             match queue.job_mut(id) {
                 Some(job) if job.state != JobState::Cancelled => {
-                    job.state = state;
+                    job.enter(state, now_millis());
                     queue.dirty = true;
                     true
                 }
@@ -289,7 +317,8 @@ impl Runner {
 
     fn finish(&self, job: &Job, state: JobState) {
         let (ok, images, error) = match &state {
-            JobState::Done { images, .. } => (true, images.len(), None),
+            // A result saved only as a file (a watch folder's output) is one result too.
+            JobState::Done { images, .. } => (true, images.len().max(1), None),
             JobState::Failed { error } => (false, 0, Some(error.clone())),
             _ => (false, 0, None),
         };
@@ -302,6 +331,7 @@ impl Runner {
         if !self.set_state(job.id, JobState::Submitting) {
             return;
         }
+        let job = crate::cloud_folder::with_cloud_folder(job, self.api.as_ref(), &self.shared.cloud_folder, &config.cloud_folder, &config.profile_id);
         match self.send(&job) {
             Ok(submitted) => {
                 let now = now_millis();
@@ -353,6 +383,10 @@ impl Runner {
                 };
                 if retry {
                     self.set_state(job.id, JobState::Queued);
+                } else if matches!(error, ApiError::Server { .. } | ApiError::NoAnswer(_)) {
+                    // Never sent again on its own: Supermachine may have charged it already.
+                    let error = format!("{} It may still have been charged: check the cloud gallery before you retry.", describe_api_error(&error));
+                    self.finish(&job, JobState::Failed { error });
                 } else {
                     self.finish(&job, JobState::Failed { error: describe_api_error(&error) });
                 }
@@ -411,6 +445,14 @@ impl Runner {
 
     fn record_spend(&self, job: &Job, submitted: &Submitted, config: &RunnerConfig) {
         let cost = job.estimate.cost;
+        // What the job was charged, for its details: Supermachine's own figure where it names one.
+        {
+            let mut queue = self.shared.queue();
+            if let Some(stored) = queue.job_mut(job.id) {
+                stored.timing.charged = Some(Cost { credits: submitted.credits_cost.unwrap_or(cost.credits), gems: cost.gems });
+                queue.dirty = true;
+            }
+        }
         let event = SpendEvent {
             at: now_millis(),
             profile_id: config.profile_id.clone(),
@@ -582,10 +624,20 @@ impl Runner {
         let first_error = items.iter().find_map(|item| item.error.clone());
         let mut stored = Vec::new();
         let mut download_error = None;
+        // A watch folder's job delivers where the folder says (watch.rs).
+        let delivery = Delivery::of(&job);
+        let mut saved = Vec::new();
         for (index, item) in completed.iter().enumerate() {
             // Already in the library (a download finished before the app closed): no second copy.
             if let Ok(Some(known)) = self.library.by_remote_id(&item.remote_id) {
                 stored.push(known.id);
+                continue;
+            }
+            if let Some(delivery) = delivery.as_ref().filter(|delivery| !delivery.library) {
+                match self.save_output(&job, item, delivery) {
+                    Ok(path) => saved.push(path),
+                    Err(error) => download_error = Some(error),
+                }
                 continue;
             }
             match self.store(&job, item, index, completed.len(), config) {
@@ -593,9 +645,12 @@ impl Runner {
                 Err(error) => download_error = Some(error),
             }
         }
-        if !stored.is_empty() {
-            let _ = self.events.send(Event::LibraryChanged);
-            self.finish(&job, JobState::Done { images: stored, text: None });
+        let text = delivery.as_ref().map(|delivery| self.deliver(delivery, &stored, &mut saved)).filter(|text| !text.is_empty());
+        if !stored.is_empty() || !saved.is_empty() {
+            if !stored.is_empty() {
+                let _ = self.events.send(Event::LibraryChanged);
+            }
+            self.finish(&job, JobState::Done { images: stored, text });
         } else {
             let error = download_error.or(first_error).unwrap_or_else(|| "Supermachine reported the job as failed without a reason.".to_owned());
             self.finish(&job, JobState::Failed { error });
@@ -709,59 +764,80 @@ impl Runner {
         }
     }
 
-    /// Reports image files that appeared in watch folders since the last scan, once each file's
-    /// size has stopped changing. The first scan of a folder records what was there before the
-    /// folder was added (or the app started); a file created after that is new, even when it
-    /// arrived before this first scan.
-    fn scan_watch_folders(&mut self, folders: &[WatchFolder]) {
-        for folder in folders.iter().filter(|folder| folder.enabled && !folder.path.trim().is_empty()) {
-            let Ok(entries) = std::fs::read_dir(folder.path.trim()) else { continue };
-            // Size and creation time (a copy gets a new creation time, keeps its modified time).
-            let files: Vec<(PathBuf, u64, i64)> = entries
-                .filter_map(Result::ok)
-                .filter(|entry| {
-                    entry
-                        .path()
-                        .extension()
-                        .and_then(|extension| extension.to_str())
-                        .is_some_and(|extension| WATCH_EXTENSIONS.contains(&extension.to_lowercase().as_str()))
-                })
-                .filter_map(|entry| {
-                    let metadata = entry.metadata().ok()?;
-                    let born = metadata.created().or_else(|_| metadata.modified()).ok().map_or(0, unix_ms);
-                    Some((entry.path(), metadata.len(), born))
-                })
-                .collect();
-            let current: HashMap<PathBuf, u64> = files.iter().map(|(path, size, _)| (path.clone(), *size)).collect();
-            let Some(seen) = self.watch_seen.get_mut(&folder.id) else {
-                let cutoff = self.started_at.max(folder.added_at);
-                let before: HashMap<PathBuf, u64> =
-                    files.iter().filter(|(_, _, born)| *born < cutoff).map(|(path, size, _)| (path.clone(), *size)).collect();
-                self.watch_seen.insert(folder.id.clone(), before);
-                // The newer ones are picked up from the next scan on, once their size is stable.
-                continue;
-            };
-            for (path, size) in &current {
-                if seen.contains_key(path) {
-                    continue;
-                }
-                // Wait for the size to settle: a file being copied grows between scans.
-                if self.watch_pending.get(path) == Some(size) && *size > 0 {
-                    self.watch_pending.remove(path);
-                    seen.insert(path.clone(), *size);
-                    let _ = self.events.send(Event::WatchFound { folder: folder.id.clone(), path: path.clone() });
-                } else {
-                    self.watch_pending.insert(path.clone(), *size);
+    // --- Watch folder results ------------------------------------------------------------------
+
+    /// A watch folder result kept out of the library: downloaded and saved straight into the
+    /// output folder under the folder's file-name template.
+    fn save_output(&self, job: &Job, item: &Item, delivery: &Delivery) -> Result<PathBuf, String> {
+        let dir = delivery.output_dir().ok_or_else(|| "The watch folder has no output folder.".to_owned())?;
+        std::fs::create_dir_all(&dir).map_err(|error| format!("Couldn't create the output folder {}: {error}", dir.display()))?;
+        let url = item.url.clone().unwrap_or_default();
+        let bytes =
+            self.api.download(&url, MAX_DOWNLOAD_BYTES).map_err(|error| format!("Couldn't download the result: {}", describe_api_error(&error)))?;
+        let extension = superimage_library::sniff_extension(&bytes).unwrap_or("png");
+        let (date, time) = superimage_library::local_date_time(now_millis());
+        let fields = NameFields {
+            prompt: item.prompt.clone(),
+            model: job.model_title.clone(),
+            seed: item.seed,
+            width: item.width,
+            height: item.height,
+            date,
+            time,
+            id: item.remote_id.to_string(),
+            name: String::new(),
+            tool: naming::tool_name(job.request.media_kind()).to_owned(),
+        };
+        let name = crate::watch::output_name(delivery, fields, self.next_number(&dir), extension);
+        superimage_library::save_file(&dir, &name, SaveSource::Bytes(&bytes)).map_err(|error| error.message)
+    }
+
+    /// Saves copies of a watch folder job's library results into its output folder, then deals
+    /// with the original once the result is everywhere it should be. Returns what happened, for
+    /// the job's result line (empty when there is nothing to say).
+    fn deliver(&self, delivery: &Delivery, stored: &[ImageId], saved: &mut Vec<PathBuf>) -> String {
+        let mut lines = Vec::new();
+        if delivery.library
+            && let Some(dir) = delivery.output_dir()
+        {
+            if let Err(error) = std::fs::create_dir_all(&dir) {
+                lines.push(format!("Couldn't create the output folder {}: {error}", dir.display()));
+            }
+            for id in stored {
+                let Ok(Some(image)) = self.library.get(*id) else { continue };
+                let extension = Path::new(&image.file).extension().map(|extension| extension.to_string_lossy().into_owned()).unwrap_or_default();
+                let name = crate::watch::output_name(delivery, superimage_library::name_fields(&image), self.next_number(&dir), &extension);
+                match superimage_library::save_file(&dir, &name, SaveSource::File(&self.library.file_path(&image))) {
+                    Ok(path) => saved.push(path),
+                    Err(error) => lines.push(format!("Not saved in the output folder: {}", error.message)),
                 }
             }
-            seen.retain(|path, _| current.contains_key(path));
         }
+        match saved.as_slice() {
+            [] => {}
+            [one] => lines.insert(0, format!("Saved as {}.", one.display())),
+            many => lines.insert(0, format!("{} files saved in {}.", many.len(), delivery.output.trim())),
+        }
+        // The original goes only once the result is everywhere it should be.
+        let delivered = (!delivery.library || !stored.is_empty()) && (delivery.output_dir().is_none() || !saved.is_empty());
+        if delivered {
+            match crate::watch::finish_original(delivery, &self.library) {
+                Ok(Some(text)) => lines.push(text),
+                Ok(None) => {}
+                Err(error) => lines.push(error),
+            }
+        }
+        lines.join(" ")
     }
-}
 
-/// A file time as Unix milliseconds (0 before 1970).
-fn unix_ms(time: std::time::SystemTime) -> i64 {
-    time.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| i64::try_from(since.as_millis()).unwrap_or(i64::MAX))
+    /// The next `{n}` for a file in `dir`: it starts after the files already there.
+    fn next_number(&self, dir: &Path) -> usize {
+        let Ok(mut numbers) = self.watch_numbers.lock() else { return 1 };
+        let next = numbers.entry(dir.to_path_buf()).or_insert_with(|| std::fs::read_dir(dir).map_or(0, Iterator::count) + 1);
+        let current = *next;
+        *next += 1;
+        current
+    }
 }
 
 /// Reads the bytes of an input image (library, file or URL), with a size limit.

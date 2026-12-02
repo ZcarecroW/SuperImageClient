@@ -11,12 +11,15 @@ use std::path::PathBuf;
 use egui::{Align, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, pos2, vec2};
 use serde_json::{Value, json};
 use superimage_core::library::{GridRef, SortOrder};
-use superimage_core::remote::{FolderSort, RemoteImage, RemoteStatus, RemoteVideo};
+use superimage_core::remote::{FolderSort, RemoteStatus, RemoteVideo};
+use superimage_core::sync::{SyncConnection, SyncDeletions, SyncScope, SyncTarget};
 use superimage_core::{ImageId, LibraryImage, LibraryQuery, MediaKind, RemoteId};
 use superimage_engine::commands as c;
 use superimage_engine::{NoticeKind, TaskId, TaskKind};
 
-use crate::app::{App, Dialog, Page};
+use crate::app::{App, Dialog};
+use crate::fx::foundations::fade;
+use crate::gallery::tile::{THUMB_MAX, THUMB_MIN};
 use crate::icons::{self, Icon};
 use crate::theme::{self, Tokens};
 use crate::widgets::{self, Variant};
@@ -25,10 +28,6 @@ use crate::widgets::{self, Variant};
 const PAGE_SIZE: u32 = 300;
 /// Gap between grid tiles.
 const GAP: f32 = 6.0;
-/// Smallest thumbnail the size slider allows.
-const THUMB_MIN: f32 = 96.0;
-/// Largest thumbnail the size slider allows.
-const THUMB_MAX: f32 = 360.0;
 /// How much one arrow key press changes the thumbnail size.
 const THUMB_STEP: f32 = 4.0;
 /// Width of the search field.
@@ -59,6 +58,8 @@ const OVERLAY_PAD: f32 = 6.0;
 const SHEET_ROW_HEADER: f32 = 120.0;
 /// Height of the column labels of a comparison grid.
 const SHEET_COLUMN_HEADER: f32 = 26.0;
+/// Room for a focus ring around the sync form's fields, past the dialog's content edge.
+const EDITOR_RING: f32 = 2.0;
 /// Most pictures of one comparison grid read at once.
 const SHEET_LIMIT: u32 = 1000;
 /// Default width of the cloud folder column.
@@ -69,12 +70,21 @@ const FOLDER_COLUMN_RANGE: std::ops::RangeInclusive<f32> = 200.0..=380.0;
 const TILE_BADGE: f32 = 22.0;
 /// Distance of a tile badge from the tile's edge.
 const TILE_BADGE_INSET: f32 = 6.0;
+/// Width of the white rim around the "in library" mark.
+const MARK_RIM: f32 = 1.5;
+/// How far the dark halo reaches past the "in library" mark, and how dark it is.
+const MARK_HALO: f32 = 1.5;
+const MARK_HALO_ALPHA: f32 = 0.45;
+/// Side of the tick inside the "in library" mark.
+const MARK_TICK: f32 = 12.0;
 /// Inner padding of one segment of the tab switch.
 const SEGMENT_PAD: f32 = 14.0;
 /// Gap between the tab switch's frame and its segments.
 const SEGMENT_INSET: f32 = 3.0;
 /// Width of the focus ring of a segment.
 const SEGMENT_FOCUS: f32 = 2.0;
+/// Strength of the accent edge around the picked segment (as around a picked chip).
+const SEGMENT_EDGE: f32 = 0.55;
 /// Width of the "loading" bar in an empty area.
 const LOADING_BAR: f32 = 120.0;
 /// Image tint that keeps the texture's own colours.
@@ -138,7 +148,69 @@ struct Pending {
 enum PendingKind {
     Saved(PathBuf),
     CloudImport,
-    CloudMove { folder: Option<RemoteId> },
+    CloudMove {
+        folder: Option<RemoteId>,
+    },
+    /// A whole cloud folder, into the library or a folder.
+    FolderDownload {
+        name: String,
+    },
+}
+
+/// The cloud sync dialog: the connections, or the form of one.
+#[derive(Clone, Debug, Default)]
+struct SyncDialog {
+    editor: Option<Editor>,
+}
+
+/// The form of a sync connection.
+#[derive(Clone, Debug)]
+struct Editor {
+    /// The connection changed; `None`: a new one.
+    id: Option<String>,
+    name: String,
+    scope: SyncScope,
+    folders: Vec<RemoteId>,
+    target: SyncTarget,
+    path: String,
+    deletions: SyncDeletions,
+    auto: bool,
+    /// Why the last save was refused.
+    error: Option<String>,
+}
+
+impl Editor {
+    fn new() -> Self {
+        Self::of(&SyncConnection::default())
+    }
+
+    fn of(connection: &SyncConnection) -> Self {
+        Self {
+            id: (!connection.id.is_empty()).then(|| connection.id.clone()),
+            name: connection.name.clone(),
+            scope: connection.scope,
+            folders: connection.folders.clone(),
+            target: connection.target,
+            path: connection.path.clone(),
+            deletions: connection.deletions,
+            auto: connection.auto,
+            error: None,
+        }
+    }
+
+    fn params(&self) -> Value {
+        let mut params = json!({
+            "name": self.name.trim(), "scope": self.scope, "folders": self.folders, "target": self.target,
+            "deletions": self.deletions, "auto": self.auto,
+        });
+        if !self.path.trim().is_empty() {
+            params["path"] = json!(self.path.trim());
+        }
+        if let Some(id) = &self.id {
+            params["id"] = json!(id);
+        }
+        params
+    }
 }
 
 #[derive(Default)]
@@ -157,6 +229,11 @@ struct CloudPage {
     delete_folder: Option<(RemoteId, String, bool)>,
     /// The gallery's videos are shown instead of a folder's pictures.
     videos: bool,
+    /// The first listing waits for the folders, to open the app's own folder (where its
+    /// pictures are) instead of the few pictures outside folders.
+    pick_app_folder: bool,
+    /// The cloud sync dialog, when open.
+    sync: Option<SyncDialog>,
 }
 
 #[derive(Default)]
@@ -170,6 +247,32 @@ pub struct LibraryPage {
     view: View,
     pending: Vec<Pending>,
     cloud: CloudPage,
+    /// The account (cloud epoch) Create's folder field asked the folder list for.
+    folders_asked: Option<u64>,
+}
+
+impl LibraryPage {
+    /// Whether the Supermachine cloud tab is showing (Delete then acts on cloud pictures).
+    pub fn cloud_tab(&self) -> bool {
+        matches!(self.tab, Tab::Cloud)
+    }
+
+    /// Shows the Supermachine cloud tab.
+    pub fn show_cloud(&mut self) {
+        self.tab = Tab::Cloud;
+    }
+
+    /// Shows the cloud tab with the sync dialog open (Settings → Library, snapshots).
+    pub fn show_cloud_sync(&mut self) {
+        self.tab = Tab::Cloud;
+        self.cloud.sync = Some(SyncDialog::default());
+    }
+
+    /// Shows the cloud tab with the form of a new sync connection open.
+    pub fn show_new_sync_connection(&mut self) {
+        self.tab = Tab::Cloud;
+        self.cloud.sync = Some(SyncDialog { editor: Some(Editor::new()) });
+    }
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -183,6 +286,9 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         Tab::Cloud => cloud(app, &mut page, ui, &t),
     }
     delete_folder_dialog(app, &mut page, ui.ctx(), &t);
+    if matches!(page.tab, Tab::Cloud) {
+        sync_dialog(app, &mut page, ui.ctx(), &t);
+    }
     app.library = page;
 }
 
@@ -217,7 +323,7 @@ fn header(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
                         if cloud.page > 0 {
                             widgets::faint(ui, count_line(cloud.images.len() as u64, cloud.total, "image"));
                         }
-                        if app.session.busy(&TaskKind::Cloud) {
+                        if app.session.cloud_listing_busy() {
                             widgets::progress(ui, None, LOADING_BAR / 2.0);
                         }
                     }
@@ -247,14 +353,17 @@ fn segmented<T: Copy + PartialEq>(ui: &mut Ui, t: &Tokens, current: T, options: 
         let rect = Rect::from_min_size(pos2(x, outer.top() + SEGMENT_INSET), vec2(width, outer.height() - 2.0 * SEGMENT_INSET));
         let response = ui.interact(rect, ui.make_persistent_id(("segment", *label)), Sense::click());
         let on = *value == current;
+        // The picked segment is tinted like a picked chip: a raised fill alone matched the track
+        // in light mode, where both are white.
         let fill = if on {
-            t.surface.raised
+            t.accent.soft
         } else if response.hovered() {
             t.state.hover
         } else {
             Color32::TRANSPARENT
         };
-        ui.painter().rect_filled(rect, radius, fill);
+        let edge = if on { t.accent.solid.gamma_multiply(SEGMENT_EDGE) } else { Color32::TRANSPARENT };
+        ui.painter().rect(rect, radius, fill, Stroke::new(1.0, edge), egui::StrokeKind::Inside);
         let ink = if on || response.hovered() { t.text.normal } else { t.text.muted };
         ui.painter().galley_with_override_text_color(rect.center() - galley.size() / 2.0, galley, ink);
         if response.has_focus() {
@@ -319,15 +428,8 @@ fn local(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     refresh_results(app, page);
     refresh_facets(app, page);
     let comparing = matches!(page.view, View::Compare(_));
-    if !comparing && app.ui.show_inspector && app.session.focused_image().is_some() {
-        egui::Panel::right("library-inspector")
-            .default_size(t.size.inspector)
-            .size_range(280.0..=560.0)
-            .resizable(true)
-            .frame(Frame::NONE.fill(t.surface.panel))
-            .show(ui, |ui| super::inspector::show(app, ui));
-    }
-    egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.background)).show(ui, |ui| {
+    let floating = !comparing && crate::gallery::details::dock(app, ui, crate::gallery::Source::Local, "library-inspector", 0.0);
+    let central = egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
         let mut view = std::mem::take(&mut page.view);
         let next = match &mut view {
             View::Grid => browse(app, page, ui, t),
@@ -336,6 +438,9 @@ fn local(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
         };
         page.view = next.unwrap_or(view);
     });
+    if floating {
+        crate::gallery::details::float(app, ui.ctx(), central.response.rect, crate::gallery::Source::Local, "library-inspector-float");
+    }
 }
 
 /// Filters, the selection bar and the grid. Returns the view to switch to, if one was asked for.
@@ -362,49 +467,61 @@ fn browse(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) -> Opt
 fn filter_bar(page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     let query = &mut page.query;
     let facets = page.facets.as_ref();
-    ui.horizontal_wrapped(|ui| {
-        widgets::text_field(ui, &mut query.text, "Search prompts, titles, tags, notes", SEARCH_WIDTH);
-        if widgets::chip(ui, "Favourites", query.favorites_only).on_hover_text("Only pictures marked with the heart").clicked() {
-            query.favorites_only = !query.favorites_only;
+    // Three groups that wrap whole: the search with its hint, the marks, the dropdowns.
+    widgets::flow(ui, "library-filters", 3, |ui, group| match group {
+        0 => {
+            widgets::text_field(ui, &mut query.text, "Search prompts, titles, tags, notes", SEARCH_WIDTH);
+            widgets::info(
+                ui,
+                "Search finds words in prompts, titles, tags and notes (the start of a word is enough). \"Best match\" sorts by how well a picture matches the search.",
+            );
         }
-        ui.add_space(t.space.inline);
-        for (rating, label) in [(0u8, "Any rating"), (3, "3+ stars"), (4, "4+ stars"), (5, "5 stars")] {
-            if widgets::chip(ui, label, query.min_rating == rating).clicked() {
-                query.min_rating = rating;
+        1 => {
+            if widgets::chip(ui, "Favourites", query.favorites_only).on_hover_text("Only pictures marked with the heart").clicked() {
+                query.favorites_only = !query.favorites_only;
+            }
+            ui.add_space(t.space.inline);
+            for (rating, label) in [(0u8, "Any rating"), (3, "3+ stars"), (4, "4+ stars"), (5, "5 stars")] {
+                if widgets::chip(ui, label, query.min_rating == rating).clicked() {
+                    query.min_rating = rating;
+                }
             }
         }
-        ui.add_space(t.space.inline);
-        let kinds: Vec<(Option<MediaKind>, String)> =
-            std::iter::once((None, "All kinds".to_owned())).chain(MediaKind::ALL.iter().map(|kind| (Some(*kind), kind.label().to_owned()))).collect();
-        if let Some(kind) = widgets::dropdown(ui, "library-kind", "Kind", &query.kinds.first().copied(), &kinds, FILTER_WIDTH) {
-            query.kinds = kind.into_iter().collect();
-        }
-        let models: Vec<(Option<RemoteId>, String)> = std::iter::once((None, "All models".to_owned()))
-            .chain(facets.into_iter().flat_map(|facets| facets.models.iter()).map(|(id, title, count)| (Some(id.clone()), format!("{title} ({count})"))))
-            .collect();
-        if let Some(model) = widgets::dropdown(ui, "library-model", "Model", &query.model_id, &models, FILTER_WIDTH) {
-            query.model_id = model;
-        }
-        let tags: Vec<(Option<String>, String)> = std::iter::once((None, "All tags".to_owned()))
-            .chain(facets.into_iter().flat_map(|facets| facets.tags.iter()).map(|(tag, count)| (Some(tag.clone()), format!("{tag} ({count})"))))
-            .collect();
-        if let Some(tag) = widgets::dropdown(ui, "library-tag", "Tag", &query.tag, &tags, FILTER_WIDTH) {
-            query.tag = tag;
-        }
-        let sorts = [
-            (SortOrder::Newest, "Newest first".to_owned()),
-            (SortOrder::Oldest, "Oldest first".to_owned()),
-            (SortOrder::Rating, "Best rated".to_owned()),
-            (SortOrder::Relevance, "Best match".to_owned()),
-        ];
-        if let Some(sort) = widgets::dropdown(ui, "library-sort", "Sort", &query.sort, &sorts, FILTER_WIDTH) {
-            query.sort = sort;
-        }
-        widgets::info(ui, "Search finds words in prompts, titles, tags and notes (the start of a word is enough). \"Best match\" sorts by how well a picture matches the search.");
-        if query.is_filtered() && widgets::button(ui, "Clear filters", Variant::Ghost).clicked() {
-            *query = cleared(query);
-        }
+        _ => filter_dropdowns(query, facets, ui),
     });
+}
+
+/// Kind, model, tag and sort, and "Clear filters" while something is filtered.
+fn filter_dropdowns(query: &mut LibraryQuery, facets: Option<&Facets>, ui: &mut Ui) {
+    let kinds: Vec<(Option<MediaKind>, String)> =
+        std::iter::once((None, "All kinds".to_owned())).chain(MediaKind::ALL.iter().map(|kind| (Some(*kind), kind.label().to_owned()))).collect();
+    if let Some(kind) = widgets::dropdown(ui, "library-kind", "Kind", &query.kinds.first().copied(), &kinds, FILTER_WIDTH) {
+        query.kinds = kind.into_iter().collect();
+    }
+    let models: Vec<(Option<RemoteId>, String)> = std::iter::once((None, "All models".to_owned()))
+        .chain(facets.into_iter().flat_map(|facets| facets.models.iter()).map(|(id, title, count)| (Some(id.clone()), format!("{title} ({count})"))))
+        .collect();
+    if let Some(model) = widgets::dropdown(ui, "library-model", "Model", &query.model_id, &models, FILTER_WIDTH) {
+        query.model_id = model;
+    }
+    let tags: Vec<(Option<String>, String)> = std::iter::once((None, "All tags".to_owned()))
+        .chain(facets.into_iter().flat_map(|facets| facets.tags.iter()).map(|(tag, count)| (Some(tag.clone()), format!("{tag} ({count})"))))
+        .collect();
+    if let Some(tag) = widgets::dropdown(ui, "library-tag", "Tag", &query.tag, &tags, FILTER_WIDTH) {
+        query.tag = tag;
+    }
+    let sorts = [
+        (SortOrder::Newest, "Newest first".to_owned()),
+        (SortOrder::Oldest, "Oldest first".to_owned()),
+        (SortOrder::Rating, "Best rated".to_owned()),
+        (SortOrder::Relevance, "Best match".to_owned()),
+    ];
+    if let Some(sort) = widgets::dropdown(ui, "library-sort", "Sort", &query.sort, &sorts, FILTER_WIDTH) {
+        query.sort = sort;
+    }
+    if query.is_filtered() && widgets::button(ui, "Clear filters", Variant::Ghost).clicked() {
+        *query = cleared(query);
+    }
 }
 
 /// Actions on two or more selected pictures.
@@ -415,57 +532,65 @@ fn selection_bar(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens)
     let all_favourite = !loaded.is_empty() && loaded.iter().all(|image| image.favorite);
     let common_rating = loaded.first().map(|first| first.rating).filter(|rating| loaded.iter().all(|image| image.rating == *rating)).unwrap_or(0);
     let mut next = None;
-    Frame::NONE.fill(t.state.wash).stroke(t.hairline()).inner_margin(Margin::symmetric(t.space.item as i8, t.space.inline as i8)).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new(format!("{} selected", ids.len())).family(theme::semibold()).size(t.font.label));
-            ui.add_space(t.space.inline);
-            let heart_label = if all_favourite { "Unmark the selected as favourites" } else { "Mark the selected as favourites" };
-            if widgets::icon_button(ui, Icon::Heart, heart_label, t.size.control_md, all_favourite).clicked() {
-                app.run(c::LIBRARY_FAVORITE, json!({"ids": raw, "favorite": !all_favourite}));
-            }
-            if let Some(rating) = widgets::rating(ui, common_rating, "Rate the selected") {
-                app.run(c::LIBRARY_RATE, json!({"ids": raw, "rating": rating}));
-            }
-            let field = widgets::text_field(ui, &mut page.tag_text, "Tag the selected (Enter)", TAG_FIELD);
-            if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) && !page.tag_text.trim().is_empty() {
-                if app.run(c::LIBRARY_ADD_TAGS, json!({"ids": raw, "tags": [page.tag_text.trim()]})).is_some() {
-                    app.toast(NoticeKind::Success, "Tagged", format!("\"{}\" on {} picture(s)", page.tag_text.trim(), ids.len()));
-                }
-                page.tag_text.clear();
-                field.request_focus();
-            }
-            let comparable = COMPARE_RANGE.contains(&ids.len());
-            let compare = ui.add_enabled(comparable, |ui: &mut Ui| widgets::icon_text_button(ui, Icon::Compare, "Compare", Variant::Secondary));
-            let compare = if comparable {
-                compare.on_hover_text("Side by side, or two with a before/after slider")
-            } else {
-                compare.on_disabled_hover_text("Compare takes 2 to 4 pictures.")
-            };
-            if compare.clicked() {
-                next = Some(View::Compare(CompareView { images: in_order(app, &ids), slider: false, divider: 0.5 }));
-            }
-            if widgets::icon_text_button(ui, Icon::Download, "Export ZIP…", Variant::Secondary)
-                .on_hover_text("The pictures with a JSON file of their settings each, in one ZIP file")
-                .clicked()
-            {
-                super::export_selection(app);
-            }
-            if widgets::icon_text_button(ui, Icon::Grid, "Contact sheet…", Variant::Secondary)
-                .on_hover_text("All selected pictures in one PNG grid")
-                .clicked()
-            {
-                contact_sheet(app, &mut page.pending, raw.clone(), None, "contact-sheet.png");
-            }
-            claude_tag_button(app, ui, &raw);
-            if widgets::icon_text_button(ui, Icon::Trash, "Delete…", Variant::Danger).clicked() {
-                app.dialog = Some(Dialog::ConfirmDelete { ids: ids.clone(), cloud: false });
-            }
-            if widgets::button(ui, "Clear selection", Variant::Ghost).clicked() {
-                app.run(c::LIBRARY_SELECT, json!({"ids": []}));
-            }
+    let radius = CornerRadius::same(t.radius.surface);
+    Frame::NONE
+        .fill(t.state.wash)
+        .stroke(t.hairline())
+        .corner_radius(radius)
+        .inner_margin(Margin::symmetric(t.space.item as i8, t.space.inline as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // One row that scrolls sideways in a narrow window instead of wrapping into steps.
+            egui::ScrollArea::horizontal().id_salt("library-selection-bar").auto_shrink([false, true]).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} selected", ids.len())).family(theme::semibold()).size(t.font.label));
+                    ui.add_space(t.space.inline);
+                    let heart_label = if all_favourite { "Unmark the selected as favourites" } else { "Mark the selected as favourites" };
+                    if widgets::icon_button(ui, Icon::Heart, heart_label, t.size.control_md, all_favourite).clicked() {
+                        app.run(c::LIBRARY_FAVORITE, json!({"ids": raw, "favorite": !all_favourite}));
+                    }
+                    if let Some(rating) = widgets::rating(ui, common_rating, "Rate the selected") {
+                        app.run(c::LIBRARY_RATE, json!({"ids": raw, "rating": rating}));
+                    }
+                    let field = widgets::text_field(ui, &mut page.tag_text, "Tag the selected (Enter)", TAG_FIELD);
+                    if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) && !page.tag_text.trim().is_empty() {
+                        if app.run(c::LIBRARY_ADD_TAGS, json!({"ids": raw, "tags": [page.tag_text.trim()]})).is_some() {
+                            app.toast(
+                                NoticeKind::Success,
+                                "Tagged",
+                                format!("\"{}\" on {}", page.tag_text.trim(), crate::widgets::count(ids.len(), "picture", "pictures")),
+                            );
+                        }
+                        page.tag_text.clear();
+                        field.request_focus();
+                    }
+                    let comparable = COMPARE_RANGE.contains(&ids.len());
+                    let compare =
+                        ui.add_enabled(comparable, |ui: &mut Ui| widgets::icon_text_button(ui, Icon::Compare, "Compare", Variant::Secondary));
+                    let compare = if comparable {
+                        compare.on_hover_text("Two to four pictures side by side, or two with a before/after slider")
+                    } else {
+                        compare.on_disabled_hover_text("Compare takes 2 to 4 pictures.")
+                    };
+                    if compare.clicked() {
+                        next = Some(View::Compare(CompareView { images: in_order(app, &ids), slider: false, divider: 0.5 }));
+                    }
+                    if widgets::icon_text_button(ui, Icon::Download, "Export ZIP…", Variant::Secondary)
+                        .on_hover_text("The pictures with a JSON file of their settings each, in one ZIP file")
+                        .clicked()
+                    {
+                        super::export_selection(app);
+                    }
+                    if widgets::icon_text_button(ui, Icon::Grid, "Contact sheet…", Variant::Secondary)
+                        .on_hover_text("All selected pictures in one PNG grid")
+                        .clicked()
+                    {
+                        contact_sheet(app, &mut page.pending, raw.clone(), None, "contact-sheet.png");
+                    }
+                    claude_tag_button(app, ui, &raw);
+                });
+            });
         });
-    });
     next
 }
 
@@ -482,7 +607,11 @@ fn claude_tag_button(app: &mut App, ui: &mut Ui, raw: &[i64]) {
         None => response.on_hover_text("Claude looks at each picture and gives it a title and tags for search (sends the pictures, downscaled)."),
     };
     if response.clicked() && app.run(c::CLAUDE_TAG, json!({"ids": raw})).is_some() {
-        app.toast(NoticeKind::Info, "Claude is tagging", format!("{} picture(s). Titles and tags appear as they arrive.", raw.len()));
+        app.toast(
+            NoticeKind::Info,
+            "Claude is tagging",
+            format!("{}. Titles and tags appear as they arrive.", crate::widgets::count(raw.len(), "picture", "pictures")),
+        );
     }
 }
 
@@ -508,7 +637,7 @@ fn save_sheet(app: &mut App, pending: &mut Vec<Pending>, mut params: Value, pict
     let Some(path) = app.platform.pick_save.as_ref().and_then(|pick| pick(suggested, "png")) else { return };
     params["path"] = json!(path);
     if let Some(task) = app.run_task(c::LIBRARY_CONTACT_SHEET, params) {
-        app.toast(NoticeKind::Info, "Making the contact sheet", format!("{pictures} picture(s)"));
+        app.toast(NoticeKind::Info, "Making the contact sheet", crate::widgets::count(pictures, "picture", "pictures"));
         pending.push(Pending { task, what: PendingKind::Saved(path) });
     }
 }
@@ -568,8 +697,8 @@ fn grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     let side = ((width - GAP * (columns as f32 - 1.0)) / columns as f32).floor().max(1.0);
     let more = (results.images.len() as u64) < results.total;
     let rows = results.images.len().div_ceil(columns) + usize::from(more);
-    let order: Vec<ImageId> = results.images.iter().map(|image| image.id).collect();
-    let selection: HashSet<ImageId> = app.session.selection().images.iter().copied().collect();
+    let order: Vec<crate::gallery::Key> = results.images.iter().map(|image| crate::gallery::Key::Local(image.id)).collect();
+    let grid = crate::gallery::tile::Grid::new(app, crate::gallery::Source::Local, order, columns);
     let mut wants_more = false;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = GAP;
@@ -591,20 +720,13 @@ fn grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = GAP;
                     for image in &results.images[start..end] {
-                        let response = super::image_tile(app, ui, image, side, selection.contains(&image.id));
-                        if response.clicked() {
-                            super::select_click(app, ui, image.id, &order);
-                            app.ui.show_inspector = true;
-                        }
-                        if response.double_clicked() && app.run(c::DRAFT_FROM_IMAGE, json!({"id": image.id.0})).is_some() {
-                            app.go(Page::Create);
-                        }
-                        super::create::tile_menu(app, &response, image);
+                        crate::gallery::tile::tile(app, ui, &crate::gallery::Item::local(image), side, &grid);
                     }
                 });
             }
         });
     });
+    crate::gallery::tile::keyboard(app, ui, &grid);
     page.results = Some(results);
     if wants_more {
         load_more(app, page);
@@ -674,7 +796,7 @@ fn paint_picture(app: &mut App, ui: &Ui, t: &Tokens, image: &LibraryImage, area:
     painter.rect_filled(area, CornerRadius::ZERO, t.surface.sunken);
     match app.images.full(image.id) {
         Some(texture) => {
-            let [w, h] = texture.size().map(|v| v as f32);
+            let [w, h] = texture.resolution().map(|v| v as f32);
             painter.image(texture.id(), super::fit(area, w, h), FULL_UV, NO_TINT);
         }
         None => icons::paint(ui, area, Icon::Library, 24.0, t.text.faint),
@@ -831,7 +953,8 @@ fn sheet_view(app: &mut App, pending: &mut Vec<Pending>, sheet: &mut SheetView, 
         let fitted = (ui.available_width() - header - GAP * count) / count;
         let side = fitted.clamp(THUMB_MIN, app.ui.thumb_size.max(THUMB_MIN));
         let column_width = side * per_cell as f32 + GAP * (per_cell - 1) as f32;
-        let selection: HashSet<ImageId> = app.session.selection().images.iter().copied().collect();
+        let order: Vec<crate::gallery::Key> = ordered.iter().copied().map(crate::gallery::Key::Local).collect();
+        let grid = crate::gallery::tile::Grid::new(app, crate::gallery::Source::Local, order, columns.len() * per_cell);
         egui::ScrollArea::both().id_salt("library-sheet").auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing = vec2(GAP, GAP);
             ui.horizontal(|ui| {
@@ -855,15 +978,7 @@ fn sheet_view(app: &mut App, pending: &mut Vec<Pending>, sheet: &mut SheetView, 
                         for slot in 0..per_cell {
                             match at.get(&(*x, *y)).and_then(|images| images.get(slot)) {
                                 Some(image) => {
-                                    let response = super::image_tile(app, ui, image, side, selection.contains(&image.id));
-                                    if response.clicked() {
-                                        super::select_click(app, ui, image.id, &ordered);
-                                        app.ui.show_inspector = true;
-                                    }
-                                    if response.double_clicked() && app.run(c::DRAFT_FROM_IMAGE, json!({"id": image.id.0})).is_some() {
-                                        app.go(Page::Create);
-                                    }
-                                    super::create::tile_menu(app, &response, image);
+                                    crate::gallery::tile::tile(app, ui, &crate::gallery::Item::local(image), side, &grid);
                                 }
                                 None => {
                                     let (rect, _) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
@@ -908,7 +1023,7 @@ fn header_text(ui: &Ui, t: &Tokens, text: &str, rect: Rect, align: Align) {
 
 fn cloud(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     if !app.session.has_key() {
-        egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.background)).show(ui, |ui| {
+        egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
             if widgets::empty_state(
                 ui,
                 Icon::Cloud,
@@ -921,50 +1036,114 @@ fn cloud(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
         });
         return;
     }
-    // Another account: its gallery starts fresh (folder, selection, listing).
+    // Another account: its gallery starts fresh (folder, selection, listing). The sync dialog
+    // asked for before the tab's first frame (Settings → "Open sync…") stays open.
     if page.cloud.epoch != app.session.cloud_epoch() {
-        page.cloud = CloudPage { epoch: app.session.cloud_epoch(), ..CloudPage::default() };
+        let sync = if page.cloud.started { None } else { page.cloud.sync.take() };
+        page.cloud = CloudPage { epoch: app.session.cloud_epoch(), sync, ..CloudPage::default() };
     }
     if !page.cloud.started {
         page.cloud.started = true;
-        page.cloud.folder = app.session.cloud().folder.clone();
+        let cloud = app.session.cloud();
+        page.cloud.folder = cloud.folder.clone();
+        // A listing shown before is shown again; the first one opens the app's folder.
+        let listed_before = cloud.page > 0;
         app.run(c::CLOUD_FOLDERS, json!({}));
-        app.run(c::CLOUD_IMAGES, json!({"folderId": page.cloud.folder, "page": 1}));
+        if listed_before {
+            app.run(c::CLOUD_IMAGES, json!({"folderId": page.cloud.folder, "page": 1}));
+        } else {
+            page.cloud.pick_app_folder = true;
+        }
     }
+    pick_app_folder(app, page);
     egui::Panel::left("cloud-folders")
         .default_size(FOLDER_COLUMN)
         .size_range(FOLDER_COLUMN_RANGE)
         .resizable(true)
         .frame(Frame::NONE.fill(t.surface.panel).inner_margin(Margin::same(t.space.pad_panel as i8)))
-        .show(ui, |ui| folders(app, page, ui, t));
-    egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.background)).show(ui, |ui| {
+        .show(ui, |ui| {
+            egui::Panel::bottom("cloud-sync-strip")
+                .resizable(false)
+                .frame(Frame::NONE.inner_margin(Margin { left: 0, right: 0, top: t.space.stack as i8, bottom: 0 }))
+                .show(ui, |ui| sync_strip(app, page, ui, t));
+            folders(app, page, ui, t);
+        });
+    // The picture picks live in the gallery (shared with the details panel and the large view);
+    // the toolbar works on the same list.
+    if !page.cloud.videos {
+        page.cloud.selected = app.gallery.cloud.selected.iter().filter_map(crate::gallery::cloud_id).collect();
+    }
+    let floating = !page.cloud.videos && crate::gallery::details::dock(app, ui, crate::gallery::Source::Cloud, "cloud-details", 0.0);
+    let central = egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
         Frame::NONE.inner_margin(Margin { left: t.space.pad_panel as i8, right: t.space.pad_panel as i8, top: t.space.stack as i8, bottom: 0 }).show(
             ui,
             |ui| {
+                let before = page.cloud.selected.clone();
                 cloud_toolbar(app, page, ui, t);
+                if !page.cloud.videos && page.cloud.selected != before {
+                    let keys: Vec<crate::gallery::Key> = page.cloud.selected.iter().cloned().map(crate::gallery::Key::Cloud).collect();
+                    let focus = keys.last().cloned();
+                    app.gallery.cloud = crate::gallery::Picks { selected: keys, anchor: focus.clone(), focus };
+                }
                 if let Some(error) = app.session.cloud().error.clone() {
                     ui.add_space(t.space.stack);
                     cloud_error(app, page, ui, t, &error);
+                }
+                if page.cloud.folder.is_none() && !page.cloud.videos && !page.cloud.pick_app_folder {
+                    ui.add_space(t.space.stack);
+                    outside_folders_banner(app, ui, t);
                 }
                 ui.add_space(t.space.stack);
                 cloud_grid(app, page, ui, t);
             },
         );
     });
+    if floating {
+        crate::gallery::details::float(app, ui.ctx(), central.response.rect, crate::gallery::Source::Cloud, "cloud-details-float");
+    }
+}
+
+/// Opens the app's own cloud folder once the folders are known (or the pictures outside folders
+/// when it does not exist yet), unless the user picked something meanwhile.
+fn pick_app_folder(app: &mut App, page: &mut LibraryPage) {
+    if !page.cloud.pick_app_folder {
+        return;
+    }
+    let cloud = app.session.cloud();
+    let failed = cloud.error.is_some() && !app.session.cloud_listing_busy();
+    if !cloud.folders_loaded && !failed {
+        return;
+    }
+    page.cloud.pick_app_folder = false;
+    let folder = app_folder(app).map(|folder| folder.id);
+    browse_folder(app, page, folder);
+}
+
+/// The cloud folder the app files its new pictures into, if it exists.
+fn app_folder(app: &App) -> Option<superimage_core::remote::Folder> {
+    let name = app.session.settings().library.cloud_folder.trim().to_owned();
+    if name.is_empty() {
+        return None;
+    }
+    app.session.cloud().folders.iter().find(|folder| folder.name.trim().eq_ignore_ascii_case(&name)).cloned()
 }
 
 fn browse_folder(app: &mut App, page: &mut LibraryPage, folder: Option<RemoteId>) {
+    page.cloud.pick_app_folder = false;
     page.cloud.folder = folder;
     page.cloud.videos = false;
     page.cloud.selected.clear();
     page.cloud.anchor = None;
+    app.gallery.cloud = crate::gallery::Picks::default();
     app.run(c::CLOUD_IMAGES, json!({"folderId": page.cloud.folder, "page": 1}));
 }
 
 fn browse_videos(app: &mut App, page: &mut LibraryPage) {
+    page.cloud.pick_app_folder = false;
     page.cloud.videos = true;
     page.cloud.selected.clear();
     page.cloud.anchor = None;
+    app.gallery.cloud = crate::gallery::Picks::default();
     app.run(c::CLOUD_VIDEOS, json!({"page": 1}));
 }
 
@@ -1023,6 +1202,9 @@ fn folders(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
             if widgets::icon_button(ui, Icon::Trash, "Delete this folder…", t.size.control_md, false).clicked() {
                 page.cloud.delete_folder = Some((folder.id.clone(), folder.name.clone(), false));
             }
+            let download = widgets::icon_button(ui, Icon::Download, "Download this folder…", t.size.control_md, false);
+            let (id, name) = (folder.id.clone(), folder.name.clone());
+            egui::Popup::menu(&download).show(|ui| download_folder_menu(app, page, ui, &id, &name));
         }
     });
     ui.add_space(t.space.stack);
@@ -1047,14 +1229,38 @@ fn folders(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
         {
             browse_videos(app, page);
         }
+        let own = app_folder(app).map(|folder| folder.id);
         for folder in &cloud.folders {
             let selected = !page.cloud.videos && page.cloud.folder.as_ref() == Some(&folder.id);
-            if widgets::list_row(ui, Some(Icon::Folder), &folder.name, &folder.image_count.to_string(), selected).clicked() && !selected {
+            // The app's own folder (where new pictures go) shows the Create mark.
+            let icon = if own.as_ref() == Some(&folder.id) { Icon::Create } else { Icon::Folder };
+            let row = widgets::list_row(ui, Some(icon), &folder.name, &folder.image_count.to_string(), selected);
+            if row.clicked() && !selected {
                 browse_folder(app, page, Some(folder.id.clone()));
             }
+            row.context_menu(|ui| {
+                ui.label(RichText::new(&folder.name).family(theme::semibold()).size(t.font.label));
+                ui.separator();
+                ui.menu_button("Download", |ui| download_folder_menu(app, page, ui, &folder.id, &folder.name));
+                if ui.button("Rename…").clicked() {
+                    app.dialog = Some(Dialog::Text {
+                        title: "Rename folder".into(),
+                        label: "New folder name".into(),
+                        value: folder.name.clone(),
+                        command: c::CLOUD_RENAME_FOLDER.into(),
+                        param: "name".into(),
+                        extra: json!({"id": folder.id}),
+                    });
+                    ui.close();
+                }
+                if ui.button("Delete…").clicked() {
+                    page.cloud.delete_folder = Some((folder.id.clone(), folder.name.clone(), false));
+                    ui.close();
+                }
+            });
         }
         ui.add_space(t.space.stack);
-        if !cloud.folders_loaded && app.session.busy(&TaskKind::Cloud) {
+        if !cloud.folders_loaded && app.session.cloud_listing_busy() {
             widgets::faint(ui, "Loading folders…");
         } else if cloud.folders_loaded && cloud.folders.is_empty() {
             widgets::faint(ui, "No folders yet. Folders keep the gallery tidy; pictures can be moved between them.");
@@ -1078,49 +1284,67 @@ fn cloud_toolbar(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens)
     // Deleted or moved items leave the listing: they are not selected any more either.
     page.cloud.selected.retain(|id| order.contains(id));
     let folders: Vec<(RemoteId, String)> = cloud.folders.iter().map(|folder| (folder.id.clone(), folder.name.clone())).collect();
-    ui.horizontal_wrapped(|ui| {
-        ui.label(RichText::new(title).family(theme::semibold()).size(t.font.title));
-        if page.cloud.folder.is_none() && !videos {
-            widgets::info(ui, OUTSIDE_FOLDERS_HINT);
-        }
-        ui.add_space(t.space.item);
-        let selected = page.cloud.selected.clone();
-        if !selected.is_empty() {
-            widgets::faint(ui, format!("{} selected", selected.len()));
-        }
-        let import =
-            ui.add_enabled(!selected.is_empty(), |ui: &mut Ui| widgets::icon_text_button(ui, Icon::Download, "Import to library", Variant::Primary));
-        let import = if selected.is_empty() {
-            import.on_disabled_hover_text("Select pictures first: click, Ctrl+click or Shift+click.")
-        } else {
-            import.on_hover_text("Downloads the selected pictures into the library on this computer. Pictures already there are skipped.")
-        };
-        if import.clicked()
-            && let Some(task) = app.run_task(c::CLOUD_IMPORT, json!({"ids": selected}))
-        {
-            app.toast(NoticeKind::Info, "Importing", format!("{} picture(s) go into the library.", selected.len()));
-            page.pending.push(Pending { task, what: PendingKind::CloudImport });
-        }
-        let delete = ui.add_enabled(!selected.is_empty(), |ui: &mut Ui| widgets::icon_text_button(ui, Icon::Trash, "Delete…", Variant::Secondary));
-        let delete = if selected.is_empty() {
-            delete.on_disabled_hover_text("Select pictures first.")
-        } else {
-            delete.on_hover_text("Deletes the selected items from your Supermachine gallery (asks first).")
-        };
-        if delete.clicked() {
-            app.dialog = Some(Dialog::ConfirmCloudDelete { ids: selected.clone(), videos });
-        }
-        if videos {
-            // Videos have no folders.
-            if selected.is_empty() {
-                if !order.is_empty() && widgets::button(ui, "Select all", Variant::Ghost).clicked() {
-                    page.cloud.selected = order.clone();
-                }
-            } else if widgets::button(ui, "Clear selection", Variant::Ghost).clicked() {
-                page.cloud.selected.clear();
+    let hint = page.cloud.folder.is_none() && !videos;
+    // A long folder name is cut to the row, beside its hint.
+    let title_room = (ui.available_width() - if hint { t.size.icon_sm + t.space.item } else { 0.0 }).max(0.0);
+    // The title and the actions each stay whole: on one row when they fit, else on two.
+    widgets::flow(ui, "cloud-toolbar", 2, |ui, group| {
+        if group == 0 {
+            cloud_title(ui, t, &title, title_room);
+            if hint {
+                widgets::info(ui, OUTSIDE_FOLDERS_HINT);
             }
-            return;
+            // Room before the buttons when they follow on the same row.
+            ui.add_space(t.space.item);
+        } else {
+            cloud_actions(app, page, ui, videos, &order, &folders);
         }
+    });
+}
+
+/// The folder (or "Videos") the grid shows, cut with "…" to `room`.
+fn cloud_title(ui: &mut Ui, t: &Tokens, title: &str, room: f32) {
+    let font = FontId::new(t.font.title, theme::semibold());
+    let galley = widgets::elided(ui, title, font.clone(), t.text.normal, room);
+    let cut = galley.size().x + 0.5 < ui.painter().layout_no_wrap(title.to_owned(), font, t.text.normal).size().x;
+    let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, t.text.normal);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, title));
+    if cut {
+        response.on_hover_text(title);
+    }
+}
+
+/// Import, delete, move (pictures only) and select all, for the cloud selection.
+fn cloud_actions(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, videos: bool, order: &[RemoteId], folders: &[(RemoteId, String)]) {
+    let selected = page.cloud.selected.clone();
+    if !selected.is_empty() {
+        widgets::faint(ui, format!("{} selected", selected.len()));
+    }
+    let import =
+        ui.add_enabled(!selected.is_empty(), |ui: &mut Ui| widgets::icon_text_button(ui, Icon::Download, "Import to library", Variant::Primary));
+    let import = if selected.is_empty() {
+        import.on_disabled_hover_text("Select pictures first: click, Ctrl+click or Shift+click.")
+    } else {
+        import.on_hover_text("Downloads the selected pictures into the library on this computer. Pictures already there are skipped.")
+    };
+    if import.clicked()
+        && let Some(task) = app.run_task(c::CLOUD_IMPORT, json!({"ids": selected}))
+    {
+        app.toast(NoticeKind::Info, "Importing", format!("{} into the library.", crate::widgets::count(selected.len(), "picture", "pictures")));
+        page.pending.push(Pending { task, what: PendingKind::CloudImport });
+    }
+    let delete = ui.add_enabled(!selected.is_empty(), |ui: &mut Ui| widgets::icon_text_button(ui, Icon::Trash, "Delete…", Variant::Secondary));
+    let delete = if selected.is_empty() {
+        delete.on_disabled_hover_text("Select pictures first.")
+    } else {
+        delete.on_hover_text("Deletes the selected items from your Supermachine gallery (asks first).")
+    };
+    if delete.clicked() {
+        app.dialog = Some(Dialog::ConfirmCloudDelete { ids: selected.clone(), videos });
+    }
+    // Videos have no folders.
+    if !videos {
         let move_button =
             ui.add_enabled(!selected.is_empty(), |ui: &mut Ui| widgets::icon_text_button(ui, Icon::Folder, "Move to folder…", Variant::Secondary));
         let move_button = if selected.is_empty() { move_button.on_disabled_hover_text("Select pictures first.") } else { move_button };
@@ -1131,7 +1355,7 @@ fn cloud_toolbar(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens)
                 target = Some(None);
                 ui.close();
             }
-            for (id, name) in &folders {
+            for (id, name) in folders {
                 if page.cloud.folder.as_ref() != Some(id) && ui.button(name).clicked() {
                     target = Some(Some(id.clone()));
                     ui.close();
@@ -1144,14 +1368,14 @@ fn cloud_toolbar(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens)
             page.pending.push(Pending { task, what: PendingKind::CloudMove { folder: page.cloud.folder.clone() } });
             page.cloud.selected.clear();
         }
-        if selected.is_empty() {
-            if !order.is_empty() && widgets::button(ui, "Select all", Variant::Ghost).clicked() {
-                page.cloud.selected = order.clone();
-            }
-        } else if widgets::button(ui, "Clear selection", Variant::Ghost).clicked() {
-            page.cloud.selected.clear();
+    }
+    if selected.is_empty() {
+        if !order.is_empty() && widgets::button(ui, "Select all", Variant::Ghost).clicked() {
+            page.cloud.selected = order.to_vec();
         }
-    });
+    } else if widgets::button(ui, "Clear selection", Variant::Ghost).clicked() {
+        page.cloud.selected.clear();
+    }
 }
 
 fn cloud_error(app: &mut App, page: &LibraryPage, ui: &mut Ui, t: &Tokens, error: &str) {
@@ -1198,7 +1422,7 @@ fn cloud_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
         video_grid(app, page, ui, t);
         return;
     }
-    let busy = app.session.busy(&TaskKind::Cloud);
+    let busy = app.session.cloud_listing_busy();
     let cloud = app.session.cloud().clone();
     let current = cloud.page > 0 && cloud.folder == page.cloud.folder;
     if !current {
@@ -1231,7 +1455,8 @@ fn cloud_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     let columns = ((width + GAP) / (wish + GAP)).floor().max(1.0) as usize;
     let side = ((width - GAP * (columns as f32 - 1.0)) / columns as f32).floor().max(1.0);
     let rows = cloud.images.len().div_ceil(columns) + usize::from(cloud.has_next);
-    let order: Vec<RemoteId> = cloud.images.iter().map(|image| image.id.clone()).collect();
+    let order: Vec<crate::gallery::Key> = cloud.images.iter().map(|image| crate::gallery::Key::Cloud(image.id.clone())).collect();
+    let grid = crate::gallery::tile::Grid::new(app, crate::gallery::Source::Cloud, order, columns);
     let mut wants_more = false;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = GAP;
@@ -1252,16 +1477,16 @@ fn cloud_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = GAP;
                     for image in &cloud.images[start..end] {
-                        let selected = page.cloud.selected.contains(&image.id);
-                        let response = remote_tile(app, ui, t, image, side, selected, known.contains(&image.id));
-                        if response.clicked() {
-                            cloud_click(page, ui, &image.id, &order);
+                        let response = crate::gallery::tile::tile(app, ui, &crate::gallery::Item::cloud(image), side, &grid);
+                        if known.contains(&image.id) {
+                            in_library_mark(ui, t, crate::gallery::tile::picture_rect(ui, &response));
                         }
                     }
                 });
             }
         });
     });
+    crate::gallery::tile::keyboard(app, ui, &grid);
     if wants_more {
         app.run(c::CLOUD_IMAGES, json!({"folderId": cloud.folder, "page": cloud.page + 1}));
     }
@@ -1269,7 +1494,7 @@ fn cloud_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
 
 /// The gallery's videos: their stills, newest first, selectable for import and delete.
 fn video_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
-    let busy = app.session.busy(&TaskKind::Cloud);
+    let busy = app.session.cloud_listing_busy();
     let cloud = app.session.cloud().clone();
     if cloud.videos_page == 0 {
         if busy {
@@ -1340,7 +1565,7 @@ fn video_tile(app: &mut App, ui: &mut Ui, t: &Tokens, video: &RemoteVideo, side:
     painter.rect_filled(rect, CornerRadius::ZERO, t.surface.sunken);
     match video.thumbnail.as_deref().and_then(|url| app.images.web(url)) {
         Some(texture) => {
-            let [w, h] = texture.size().map(|v| v as f32);
+            let [w, h] = texture.resolution().map(|v| v as f32);
             painter.image(texture.id(), rect, super::cover_uv(w, h), NO_TINT);
         }
         None => icons::paint(ui, rect, Icon::Video, 24.0, t.text.faint),
@@ -1355,8 +1580,7 @@ fn video_tile(app: &mut App, ui: &mut Ui, t: &Tokens, video: &RemoteVideo, side:
     icons::paint(ui, mark, status, t.size.icon_sm, t.text.on_accent);
     if in_library {
         let badge = Rect::from_min_size(rect.left_bottom() + vec2(TILE_BADGE_INSET, -TILE_BADGE_INSET - TILE_BADGE), vec2(TILE_BADGE, TILE_BADGE));
-        painter.rect_filled(badge, CornerRadius::same(t.radius.control), t.surface.scrim);
-        icons::paint(ui, badge, Icon::Check, t.size.icon_sm, t.status.good.fg);
+        paint_in_library(ui, t, badge.center());
     }
     if selected || response.hovered() {
         let color = if selected { t.accent.solid } else { t.line.dashed };
@@ -1400,45 +1624,21 @@ fn cloud_click(page: &mut LibraryPage, ui: &Ui, id: &RemoteId, order: &[RemoteId
     page.cloud.anchor = Some(id.clone());
 }
 
-/// A cloud picture: thumbnail, status, the "already in library" mark and the selection ring.
-fn remote_tile(app: &mut App, ui: &mut Ui, t: &Tokens, image: &RemoteImage, side: f32, selected: bool, in_library: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, CornerRadius::ZERO, t.surface.sunken);
-    match image.status {
-        RemoteStatus::Completed => match image.url.as_deref().and_then(|url| app.images.web(url)) {
-            Some(texture) => {
-                let [w, h] = texture.size().map(|v| v as f32);
-                painter.image(texture.id(), rect, super::cover_uv(w, h), NO_TINT);
-            }
-            None => icons::paint(ui, rect, Icon::Cloud, 24.0, t.text.faint),
-        },
-        RemoteStatus::Generating => icons::paint(ui, rect, Icon::Create, 24.0, t.text.faint),
-        RemoteStatus::Failed | RemoteStatus::Unknown => icons::paint(ui, rect, Icon::Warning, 24.0, t.status.bad.fg),
-    }
-    if in_library {
-        let badge = Rect::from_min_size(rect.left_bottom() + vec2(TILE_BADGE_INSET, -TILE_BADGE_INSET - TILE_BADGE), vec2(TILE_BADGE, TILE_BADGE));
-        painter.rect_filled(badge, CornerRadius::same(t.radius.control), t.surface.scrim);
-        icons::paint(ui, badge, Icon::Check, t.size.icon_sm, t.status.good.fg);
-    }
-    if selected || response.hovered() {
-        let color = if selected { t.accent.solid } else { t.line.dashed };
-        painter.rect_stroke(rect.shrink(1.0), CornerRadius::ZERO, Stroke::new(if selected { 2.0 } else { 1.0 }, color), egui::StrokeKind::Inside);
-    }
-    let prompt = image.prompt.trim();
-    let short: String = prompt.chars().take(60).collect();
-    let name = if short.is_empty() { format!("Cloud picture {}", image.id) } else { format!("{short} ({})", image.id) };
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &name));
-    let mut hover = format!("{}\n{} · {}×{}", if prompt.is_empty() { "No prompt" } else { prompt }, image.model, image.width, image.height);
-    if in_library {
-        hover.push_str("\nAlready in your library");
-    }
-    match image.status {
-        RemoteStatus::Generating => hover.push_str("\nStill being made"),
-        RemoteStatus::Failed | RemoteStatus::Unknown => hover.push_str(&format!("\nFailed: {}", image.error.as_deref().unwrap_or("unknown reason"))),
-        RemoteStatus::Completed => {}
-    }
-    response.on_hover_text(hover)
+/// The "already in your library" mark in the top-right corner of a cloud tile's picture.
+fn in_library_mark(ui: &Ui, t: &Tokens, picture: Rect) {
+    let badge = Rect::from_min_size(picture.right_top() + vec2(-TILE_BADGE_INSET - TILE_BADGE, TILE_BADGE_INSET), vec2(TILE_BADGE, TILE_BADGE));
+    paint_in_library(ui, t, badge.center());
+}
+
+/// A tick on a green disc with a white rim and a dark halo, so it reads on any picture, light or
+/// dark, in either theme (a green tick on a scrim vanished on dark blue pictures).
+fn paint_in_library(ui: &Ui, t: &Tokens, center: egui::Pos2) {
+    let radius = TILE_BADGE / 2.0 - MARK_RIM;
+    let painter = ui.painter();
+    painter.circle_filled(center, radius + MARK_HALO, fade(t.fx.scrim, MARK_HALO_ALPHA));
+    painter.circle(center, radius, t.status.good.fg, Stroke::new(MARK_RIM, t.fx.ink_on_color));
+    let tick = Rect::from_center_size(center, vec2(MARK_TICK, MARK_TICK));
+    icons::paint(ui, tick, Icon::Check, MARK_TICK, t.text.on_inverted);
 }
 
 /// Asks before deleting a cloud folder.
@@ -1478,6 +1678,634 @@ fn delete_folder_dialog(app: &mut App, page: &mut LibraryPage, ctx: &egui::Conte
     }
 }
 
+// --- Cloud: download a folder, the app's folder ---------------------------------------------------
+
+/// Where a whole cloud folder can go: the library, a recent folder, or a folder chosen now (the
+/// pictures land in a subfolder named after the cloud folder).
+fn download_folder_menu(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, id: &RemoteId, name: &str) {
+    let mut params = None;
+    if ui
+        .button("Into the library")
+        .on_hover_text("Imports every picture of the folder, with its settings; pictures already there are skipped.")
+        .clicked()
+    {
+        params = Some(json!({"folderId": id, "toLibrary": true}));
+    }
+    let recent = app.session.settings().export.recent_folders.clone();
+    if !recent.is_empty() {
+        ui.separator();
+    }
+    for folder in recent {
+        let short = std::path::Path::new(&folder).file_name().map_or_else(|| folder.clone(), |short| short.to_string_lossy().into_owned());
+        if ui.button(format!("Into {short}")).on_hover_text(&folder).clicked() {
+            params = Some(json!({"folderId": id, "folder": folder}));
+        }
+    }
+    ui.separator();
+    let can_pick = app.platform.pick_folder.is_some();
+    let choose = ui.add_enabled(can_pick, egui::Button::new("Into a folder…"));
+    let choose = if can_pick { choose } else { choose.on_disabled_hover_text("Choosing a folder is not available here.") };
+    if choose.clicked()
+        && let Some(folder) = app.platform.pick_folder.as_ref().and_then(|pick| pick())
+    {
+        params = Some(json!({"folderId": id, "folder": folder.to_string_lossy()}));
+    }
+    if let Some(params) = params {
+        ui.close();
+        if let Some(task) = app.run_task(c::CLOUD_DOWNLOAD, params) {
+            app.toast(NoticeKind::Info, "Downloading", format!("Every picture of {name} is being downloaded."));
+            page.pending.push(Pending { task, what: PendingKind::FolderDownload { name: name.to_owned() } });
+        }
+    }
+}
+
+/// Supermachine lists only the 10 newest pictures outside folders: says so where they are shown,
+/// and how to reach older ones.
+fn outside_folders_banner(app: &mut App, ui: &mut Ui, t: &Tokens) {
+    Frame::new()
+        .fill(t.status.warn.bg)
+        .stroke(Stroke::new(1.0, t.status.warn.border))
+        .corner_radius(CornerRadius::same(t.radius.surface))
+        .inner_margin(Margin::symmetric(t.space.pad_control as i8, t.space.stack as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                icons::show(ui, Icon::Info, t.size.icon_sm, t.status.warn.fg);
+                ui.vertical(|ui| {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(
+                                "Only the 10 newest pictures outside folders are shown: Supermachine lists no older ones. Move older pictures into a folder on supermachine.art to see and sync them here. New pictures from this app go into its own folder.",
+                            )
+                            .size(t.font.label)
+                            .color(t.status.warn.fg),
+                        )
+                        .wrap(),
+                    );
+                    super::settings::link(app, ui, "Open supermachine.art", "https://supermachine.art");
+                });
+            });
+        });
+}
+
+/// Create's "Cloud folder" row (Advanced): the folder a job's pictures go into on Supermachine.
+pub(crate) fn cloud_folder_row(app: &mut App, ui: &mut Ui, current: Option<&RemoteId>) {
+    let epoch = app.session.cloud_epoch();
+    let cloud = app.session.cloud();
+    // The folder names come from the cloud listing; it is asked for once per account.
+    if !cloud.folders_loaded && app.session.has_key() && app.library.folders_asked != Some(epoch) && !app.session.cloud_listing_busy() {
+        app.library.folders_asked = Some(epoch);
+        app.run(c::CLOUD_FOLDERS, json!({}));
+    }
+    let cloud = app.session.cloud();
+    let default = app.session.settings().library.cloud_folder.trim().to_owned();
+    let default_label = if default.is_empty() { "No folder (default)".to_owned() } else { format!("{default} (default)") };
+    let mut options: Vec<(Option<RemoteId>, String)> =
+        vec![(None, default_label), (Some(RemoteId::from(superimage_engine::sync::NO_CLOUD_FOLDER)), "Outside folders".to_owned())];
+    options.extend(
+        cloud
+            .folders
+            .iter()
+            .filter(|folder| !folder.name.trim().eq_ignore_ascii_case(&default))
+            .map(|folder| (Some(folder.id.clone()), folder.name.clone())),
+    );
+    let chosen = current.cloned();
+    if chosen.as_ref().is_some_and(|id| !options.iter().any(|(value, _)| value.as_ref() == Some(id))) {
+        let label = cloud
+            .folders
+            .iter()
+            .find(|folder| Some(&folder.id) == chosen.as_ref())
+            .map_or_else(|| "Another folder".to_owned(), |folder| folder.name.clone());
+        options.push((chosen.clone(), label));
+    }
+    let help = "The folder in your Supermachine gallery the pictures of this job go into. The default is the app's own folder (Settings → Library), created when missing. Pictures outside folders are hard to find later: Supermachine lists only the 10 newest of them.";
+    widgets::row(ui, "Cloud folder", Some(help), |ui, _| {
+        if let Some(folder) = widgets::dropdown(ui, "cloud-folder", "Cloud folder", &chosen, &options, 180.0) {
+            app.run(c::DRAFT_SET, json!({"folderId": folder}));
+        }
+    });
+}
+
+// --- Cloud: sync ------------------------------------------------------------------------------------
+
+/// Width of the sync dialog.
+const SYNC_DIALOG_WIDTH: f32 = 620.0;
+/// Room kept around the sync dialog inside the window.
+const SYNC_DIALOG_MARGIN: f32 = 48.0;
+/// Error lines a connection card shows.
+const CARD_ERRORS: usize = 3;
+/// Height of the folder checklist in the connection form.
+const FOLDER_CHECKLIST: f32 = 168.0;
+/// What sync is, for the "i" next to it.
+const SYNC_HELP: &str = "Copies your Supermachine gallery to this computer: into the library or a folder, automatically or when you ask. One way only: the API cannot upload, so nothing on this computer changes the cloud.";
+
+/// The sync summary at the bottom of the folder column: the state in words and the buttons.
+fn sync_strip(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
+    let connections = app.session.sync_connections();
+    let running = app.session.sync_task().is_some();
+    ui.horizontal(|ui| {
+        widgets::hud(ui, "Sync to this computer");
+        widgets::info(ui, SYNC_HELP);
+    });
+    ui.add_space(t.space.tight);
+    let (line, problem) = sync_line(app, &connections);
+    if running {
+        let (done, total) = connections
+            .iter()
+            .map(|connection| app.session.sync_status(&connection.id))
+            .filter(|status| status.running)
+            .fold((0, 0), |(done, total), status| (done + status.done, total + status.total));
+        let fraction = (total > 0).then(|| done as f32 / total as f32);
+        widgets::progress(ui, fraction, ui.available_width());
+        ui.add_space(t.space.tight);
+    }
+    let ink = if problem { t.status.bad.fg } else { t.text.muted };
+    ui.add(egui::Label::new(RichText::new(line).size(t.font.caption).color(ink)).wrap());
+    ui.add_space(t.space.stack);
+    ui.horizontal(|ui| {
+        if widgets::named(widgets::icon_text_button(ui, Icon::Refresh, "Sync…", Variant::Secondary), "Sync settings…")
+            .on_hover_text("The sync connections: what is copied where, and when.")
+            .clicked()
+        {
+            page.cloud.sync = Some(SyncDialog::default());
+        }
+        if running {
+            if widgets::button(ui, "Stop", Variant::Ghost).on_hover_text("Stops the running sync; what was copied stays.").clicked() {
+                app.run(superimage_engine::sync::SYNC_STOP, json!({}));
+            }
+        } else {
+            let can = !connections.is_empty();
+            let now = ui.add_enabled(can, |ui: &mut Ui| widgets::button(ui, "Sync now", Variant::Ghost));
+            let now =
+                if can { now.on_hover_text("Runs every connection now.") } else { now.on_disabled_hover_text("Set up a connection first: Sync…") };
+            if now.clicked() {
+                app.run(superimage_engine::sync::SYNC_RUN, json!({}));
+            }
+        }
+    });
+}
+
+/// The state of all connections in one sentence, and whether it reports a problem.
+fn sync_line(app: &App, connections: &[SyncConnection]) -> (String, bool) {
+    if connections.is_empty() {
+        return ("Not set up. Copy the cloud gallery into the library or a folder: Sync…".to_owned(), false);
+    }
+    let statuses: Vec<_> = connections.iter().map(|connection| app.session.sync_status(&connection.id)).collect();
+    if let Some(status) = statuses.iter().find(|status| status.running) {
+        let phase = if status.phase.is_empty() { "Syncing" } else { status.phase.as_str() };
+        return (format!("{phase}…"), false);
+    }
+    let problems: usize = statuses.iter().filter_map(|status| status.last_report.as_ref()).map(|report| report.errors.len()).sum();
+    let last = statuses.iter().map(|status| status.last_run).max().unwrap_or(0);
+    let mut line = if last == 0 { "Not synced yet.".to_owned() } else { format!("Synced {}.", ago(last)) };
+    if problems > 0 {
+        line.push_str(&format!(" {problems} problem{} last time.", if problems == 1 { "" } else { "s" }));
+    }
+    if let Some(next) = app.session.sync_next_run() {
+        line.push_str(&format!(" Next {}.", until(next)));
+    }
+    (line, problems > 0)
+}
+
+/// "just now", "5 min ago", "3 h ago", "on 2026-12-01".
+fn ago(at: i64) -> String {
+    let seconds = (superimage_core::now_millis() - at).max(0) / 1000;
+    match seconds {
+        0..=59 => "just now".to_owned(),
+        60..=3_599 => format!("{} min ago", seconds / 60),
+        3_600..=86_399 => format!("{} h ago", seconds / 3_600),
+        _ => format!("on {}", superimage_library::local_date_time(at).0),
+    }
+}
+
+/// "in 10 min", "in 2 h", "in a moment".
+fn until(at: i64) -> String {
+    let seconds = (at - superimage_core::now_millis()).max(0) / 1000;
+    match seconds {
+        0..=59 => "in a moment".to_owned(),
+        60..=3_599 => format!("in {} min", (seconds + 59) / 60),
+        _ => format!("in {} h", seconds / 3_600),
+    }
+}
+
+/// What a connection copies where, in words.
+fn describe(app: &App, connection: &SyncConnection) -> String {
+    let scope = match connection.scope {
+        SyncScope::All => "All cloud folders".to_owned(),
+        SyncScope::Folders => {
+            let names: Vec<String> = connection
+                .folders
+                .iter()
+                .map(|id| {
+                    app.session
+                        .cloud()
+                        .folders
+                        .iter()
+                        .find(|folder| &folder.id == id)
+                        .map_or_else(|| "a folder".to_owned(), |folder| folder.name.clone())
+                })
+                .collect();
+            match names.as_slice() {
+                [one] => one.clone(),
+                [first, second] => format!("{first} and {second}"),
+                _ => format!("{} cloud folders", names.len()),
+            }
+        }
+    };
+    let target = match connection.target {
+        SyncTarget::Library => "the library".to_owned(),
+        SyncTarget::Folder => connection.path.clone(),
+    };
+    let deletions = match connection.deletions {
+        SyncDeletions::Keep => "keeps local copies",
+        SyncDeletions::Mirror => "mirrors deletions to the recycle bin",
+    };
+    format!("{scope} → {target} · {deletions}")
+}
+
+/// What a click in the sync dialog asks for.
+enum SyncAction {
+    Run(String),
+    Edit(SyncConnection),
+    Remove(String),
+}
+
+/// The cloud sync dialog: the connections and their state, or the form of one.
+fn sync_dialog(app: &mut App, page: &mut LibraryPage, ctx: &egui::Context, t: &Tokens) {
+    let Some(mut dialog) = page.cloud.sync.take() else { return };
+    if app.dialog.is_some() {
+        page.cloud.sync = Some(dialog);
+        return;
+    }
+    let screen = ctx.content_rect();
+    let width = SYNC_DIALOG_WIDTH.min(screen.width() - 2.0 * SYNC_DIALOG_MARGIN).max(1.0);
+    let height = (screen.height() - 2.0 * SYNC_DIALOG_MARGIN - 2.0 * t.space.pad_dialog).max(1.0);
+    let frame = Frame::new()
+        .fill(t.surface.raised)
+        .stroke(Stroke::new(1.0, t.line.divider))
+        .corner_radius(CornerRadius::same(t.radius.window))
+        .shadow(ctx.global_style().visuals.window_shadow)
+        .inner_margin(Margin::same(t.space.pad_dialog as i8));
+    let mut close = false;
+    let modal = egui::Modal::new(egui::Id::unique("cloud-sync-dialog")).frame(frame).backdrop_color(t.surface.scrim).show(ctx, |ui| {
+        ui.set_width(width);
+        ui.set_max_height(height);
+        match dialog.editor.as_mut() {
+            Some(editor) => {
+                if let Some(done) = editor_form(app, ui, t, editor) {
+                    if done {
+                        close_editor_after_save(app, editor);
+                    }
+                    dialog.editor = None;
+                }
+            }
+            None => close = connections_view(app, &mut dialog, ui, t),
+        }
+    });
+    if !close && !modal.should_close() {
+        page.cloud.sync = Some(dialog);
+    } else if modal.should_close() && dialog.editor.is_some() {
+        // Esc in the form goes back to the list.
+        page.cloud.sync = Some(SyncDialog::default());
+    }
+}
+
+/// Starts a connection's first copy right after it was saved (when nothing runs).
+fn close_editor_after_save(app: &mut App, editor: &Editor) {
+    if app.session.sync_task().is_some() {
+        return;
+    }
+    if let Some(id) = editor.id.clone() {
+        app.run(superimage_engine::sync::SYNC_RUN, json!({"id": id}));
+    }
+}
+
+/// The connections of the active account. Returns whether the dialog closes.
+fn connections_view(app: &mut App, dialog: &mut SyncDialog, ui: &mut Ui, t: &Tokens) -> bool {
+    let connections = app.session.sync_connections();
+    ui.label(RichText::new("Cloud sync").family(theme::display()).size(t.font.heading));
+    ui.add_space(t.space.tight);
+    ui.add(egui::Label::new(RichText::new("Copies your Supermachine gallery to this computer. One way only: the Supermachine API cannot upload, so nothing you change here reaches the cloud.").size(t.font.body).color(t.text.muted)).wrap());
+    ui.add_space(t.space.item);
+    super::settings::banner(ui, &t.status.warn, Icon::Info, superimage_engine::sync::OUTSIDE_FOLDERS_NOTE);
+    ui.add_space(t.space.item);
+    let mut action = None;
+    // The list takes what the footer leaves of the dialog's height; a card cut at its bottom
+    // fades out, so it reads as "more below".
+    let list_height = (ui.available_height() - t.space.section - t.size.control_md).max(t.size.control_md * 3.0);
+    let list = egui::ScrollArea::vertical().id_salt("sync-connections").max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
+        if connections.is_empty() {
+            widgets::empty_state(
+                ui,
+                Icon::Cloud,
+                "No sync connections yet",
+                "Add one to copy the cloud gallery into the library or a folder on this computer.",
+                None,
+            );
+        }
+        for connection in &connections {
+            if let Some(chosen) = connection_card(app, ui, t, connection) {
+                action = Some(chosen);
+            }
+            ui.add_space(t.space.item);
+        }
+    });
+    widgets::scroll_fade(ui, &list, t.surface.raised);
+    ui.add_space(t.space.section);
+    let mut close = false;
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), t.size.control_md), Layout::right_to_left(Align::Center), |ui| {
+        if widgets::button_full(ui, Some(Icon::Add), "Add connection…", Variant::Primary, 0.0).clicked() {
+            dialog.editor = Some(Editor::new());
+        }
+        // The window's own caption button is "Close": this one needs a name of its own.
+        close = widgets::named(widgets::button_full(ui, None, "Close", Variant::Ghost, t.size.dialog_button), "Close sync settings").clicked();
+    });
+    match action {
+        Some(SyncAction::Run(id)) => {
+            app.run(superimage_engine::sync::SYNC_RUN, json!({"id": id}));
+        }
+        Some(SyncAction::Edit(connection)) => dialog.editor = Some(Editor::of(&connection)),
+        Some(SyncAction::Remove(id)) => {
+            let removed = app.run(superimage_engine::sync::SYNC_REMOVE, json!({"id": id})).is_some();
+            if removed {
+                app.toast(NoticeKind::Success, "Connection removed", "The copies it made stay on this computer.");
+            }
+        }
+        None => {}
+    }
+    close
+}
+
+/// One connection: what it copies where, its state, its buttons.
+fn connection_card(app: &mut App, ui: &mut Ui, t: &Tokens, connection: &SyncConnection) -> Option<SyncAction> {
+    let status = app.session.sync_status(&connection.id);
+    let name = superimage_engine::sync::display_name(connection);
+    let running_any = app.session.sync_task().is_some();
+    let mut action = None;
+    widgets::card_frame(t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let icon = if connection.target == SyncTarget::Library { Icon::Library } else { Icon::Folder };
+            icons::show(ui, icon, t.size.icon_sm, t.text.muted);
+            let badge = if connection.auto { "AUTO" } else { "MANUAL" };
+            let room = ui.available_width() - widgets::badge_width(ui, badge) - t.space.item;
+            let galley = widgets::elided(ui, &name, FontId::new(t.font.title, theme::semibold()), t.text.normal, room);
+            let cut = galley.size().x + 0.5
+                < ui.painter().layout_no_wrap(name.clone(), FontId::new(t.font.title, theme::semibold()), t.text.normal).size().x;
+            let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+            ui.painter().galley(rect.min, galley, t.text.normal);
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+            if cut {
+                response.on_hover_text(&name);
+            }
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let tone = if connection.auto { t.accent.text } else { t.text.faint };
+                widgets::badge(ui, badge, tone).on_hover_text(if connection.auto {
+                    "Runs on its own: at start, every 15 minutes and after each generation."
+                } else {
+                    "Runs only when you press Sync now."
+                });
+            });
+        });
+        ui.add_space(t.space.tight);
+        ui.add(egui::Label::new(RichText::new(describe(app, connection)).size(t.font.label).color(t.text.muted)).wrap());
+        ui.add_space(t.space.stack);
+        if status.running {
+            let fraction = (status.total > 0).then(|| status.done as f32 / status.total as f32);
+            widgets::progress(ui, fraction, ui.available_width());
+            ui.add_space(t.space.tight);
+            let phase = if status.phase.is_empty() { "Syncing".to_owned() } else { status.phase.clone() };
+            widgets::faint(ui, format!("{phase}…"));
+        } else {
+            let mut line = match (&status.last_report, status.last_run) {
+                (_, 0) => "Not synced yet.".to_owned(),
+                (Some(report), at) => format!("Synced {}: {}.", ago(at), report.summary().to_lowercase()),
+                (None, at) => format!("Synced {}.", ago(at)),
+            };
+            if let Some(report) = &status.last_report
+                && report.held > 0
+            {
+                line.push_str(&format!(" {} deletions were held back: nothing was listed.", report.held));
+            }
+            if connection.auto
+                && let Some(next) = app.session.sync_next_run()
+            {
+                line.push_str(&format!(" Next {}.", until(next)));
+            }
+            ui.add(egui::Label::new(RichText::new(line).size(t.font.caption).color(t.text.faint)).wrap());
+        }
+        if let Some(problem) = connection.problem() {
+            ui.add_space(t.space.tight);
+            ui.add(egui::Label::new(RichText::new(problem).size(t.font.label).color(t.status.bad.fg)).wrap());
+        }
+        if let Some(report) = &status.last_report
+            && !status.running
+            && !report.errors.is_empty()
+        {
+            ui.add_space(t.space.tight);
+            for error in report.errors.iter().take(CARD_ERRORS) {
+                ui.add(egui::Label::new(RichText::new(error).size(t.font.caption).color(t.status.bad.fg)).wrap().selectable(true));
+            }
+            if report.errors.len() > CARD_ERRORS {
+                widgets::faint(ui, format!("…and {} more", report.errors.len() - CARD_ERRORS));
+            }
+        }
+        ui.add_space(t.space.stack);
+        ui.horizontal(|ui| {
+            let can_run = !running_any && connection.problem().is_none() && app.session.has_key();
+            let run = ui.add_enabled(can_run, |ui: &mut Ui| {
+                widgets::named(widgets::icon_text_button(ui, Icon::Refresh, "Sync now", Variant::Secondary), &format!("Sync {name} now"))
+            });
+            let run = if can_run { run } else { run.on_disabled_hover_text("A sync is running, or the connection needs a fix.") };
+            if run.clicked() {
+                action = Some(SyncAction::Run(connection.id.clone()));
+            }
+            if widgets::named(widgets::button(ui, "Edit…", Variant::Ghost), &format!("Edit {name}…")).clicked() {
+                action = Some(SyncAction::Edit(connection.clone()));
+            }
+            let remove = widgets::named(widgets::icon_text_button(ui, Icon::Trash, "Remove", Variant::Ghost), &format!("Remove {name}"));
+            if remove.on_hover_text("Removes the connection. The copies it made stay on this computer.").clicked() {
+                action = Some(SyncAction::Remove(connection.id.clone()));
+            }
+        });
+    });
+    action
+}
+
+/// The form of a connection. Returns `Some(true)` when it was saved, `Some(false)` when
+/// cancelled.
+fn editor_form(app: &mut App, ui: &mut Ui, t: &Tokens, editor: &mut Editor) -> Option<bool> {
+    let title = if editor.id.is_some() { "Edit sync connection" } else { "New sync connection" };
+    ui.label(RichText::new(title).family(theme::display()).size(t.font.heading));
+    ui.add_space(t.space.tight);
+    ui.add(
+        egui::Label::new(
+            RichText::new("Supermachine → this computer, one way. Nothing on this computer is uploaded.").size(t.font.body).color(t.text.muted),
+        )
+        .wrap(),
+    );
+    ui.add_space(t.space.item);
+    // Why the last save was refused, above the form: it stays in view however far it scrolls.
+    if let Some(error) = &editor.error {
+        super::settings::banner(ui, &t.status.bad, Icon::Warning, error);
+        ui.add_space(t.space.item);
+    }
+    // The form takes what the footer leaves of the dialog's height. Its area reaches a focus
+    // ring's width past the dialog's content on each side, so full-width fields keep their ring
+    // and still line up with the title and the buttons.
+    let form_height = (ui.available_height() - t.space.section - t.size.control_md).max(t.size.control_md * 4.0);
+    let area = ui.available_rect_before_wrap().expand2(vec2(EDITOR_RING, 0.0));
+    let mut wide = ui.new_child(egui::UiBuilder::new().max_rect(area).layout(Layout::top_down(Align::Min)));
+    let form = egui::ScrollArea::vertical()
+        .id_salt("sync-editor")
+        .max_height(form_height)
+        .auto_shrink([false, true])
+        .content_margin(Margin::symmetric(EDITOR_RING as i8, 0))
+        .show(&mut wide, |ui| editor_fields(app, ui, t, editor));
+    widgets::scroll_fade(&wide, &form, t.surface.raised);
+    // The dialog itself takes only its own width, so it neither grows nor moves.
+    ui.advance_cursor_after_rect(wide.min_rect().shrink2(vec2(EDITOR_RING, 0.0)));
+    ui.add_space(t.space.section);
+    let mut outcome = None;
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), t.size.control_md), Layout::right_to_left(Align::Center), |ui| {
+        let save_label = if editor.id.is_some() { "Save" } else { "Add and sync" };
+        if widgets::button_full(ui, None, save_label, Variant::Primary, t.size.dialog_button).clicked() {
+            let command = if editor.id.is_some() { superimage_engine::sync::SYNC_UPDATE } else { superimage_engine::sync::SYNC_ADD };
+            match app.session.execute(command, &editor.params()) {
+                Ok(answer) => {
+                    editor.id = answer.get("id").and_then(Value::as_str).map(str::to_owned).or(editor.id.take());
+                    outcome = Some(true);
+                }
+                Err(error) => editor.error = Some(error.to_string()),
+            }
+        }
+        if widgets::button_full(ui, None, "Back", Variant::Ghost, t.size.dialog_button).clicked() {
+            outcome = Some(false);
+        }
+    });
+    outcome
+}
+
+fn editor_fields(app: &mut App, ui: &mut Ui, t: &Tokens, editor: &mut Editor) {
+    let field = ui.available_width().max(1.0);
+    widgets::section(ui, "Name", Some("Optional. Without a name the connection is called after where it copies to (\"Cloud to library\")."));
+    widgets::text_field(ui, &mut editor.name, "Connection name (optional)", field);
+
+    widgets::section(
+        ui,
+        "Cloud folders",
+        Some(
+            "All folders includes folders you make later. Pictures outside folders are never synced: Supermachine lists only the 10 newest of them.",
+        ),
+    );
+    ui.horizontal_wrapped(|ui| {
+        if widgets::chip(ui, "All folders", editor.scope == SyncScope::All).clicked() {
+            editor.scope = SyncScope::All;
+        }
+        if widgets::chip(ui, "Chosen folders", editor.scope == SyncScope::Folders).clicked() {
+            editor.scope = SyncScope::Folders;
+        }
+    });
+    if editor.scope == SyncScope::Folders {
+        ui.add_space(t.space.stack);
+        folder_checklist(app, ui, t, editor);
+    }
+
+    widgets::section(
+        ui,
+        "Copy into",
+        Some(
+            "The library keeps the prompt, model, seed and cloud folder of each picture. A folder gets plain files, one subfolder per cloud folder, named by your file-name template (Settings → Export).",
+        ),
+    );
+    ui.horizontal_wrapped(|ui| {
+        if widgets::chip(ui, "The library", editor.target == SyncTarget::Library).clicked() {
+            editor.target = SyncTarget::Library;
+        }
+        if widgets::chip(ui, "A folder", editor.target == SyncTarget::Folder).clicked() {
+            editor.target = SyncTarget::Folder;
+        }
+    });
+    if editor.target == SyncTarget::Folder {
+        ui.add_space(t.space.stack);
+        ui.horizontal(|ui| {
+            let can_pick = app.platform.pick_folder.is_some();
+            let choose = ui.add_enabled(can_pick, |ui: &mut Ui| widgets::icon_text_button(ui, Icon::Folder, "Choose…", Variant::Secondary));
+            let choose = if can_pick { choose } else { choose.on_disabled_hover_text("Choosing a folder is not available here; type the path.") };
+            if choose.clicked()
+                && let Some(folder) = app.platform.pick_folder.as_ref().and_then(|pick| pick())
+            {
+                editor.path = folder.to_string_lossy().into_owned();
+            }
+            let width = ui.available_width().max(1.0);
+            widgets::text_field(ui, &mut editor.path, "Folder on this computer", width);
+        });
+    }
+
+    widgets::section(
+        ui,
+        "When a picture is deleted in the cloud",
+        Some(
+            "Also when it moves out of the synced folders. Keep: the copy here stays. Mirror: the copy goes to the recycle bin (only copies this connection made; pictures made in this app stay in the library). On drives without a recycle bin (network shares) files would be deleted for good: keep copies there.",
+        ),
+    );
+    ui.horizontal_wrapped(|ui| {
+        if widgets::chip(ui, "Keep local copies", editor.deletions == SyncDeletions::Keep).clicked() {
+            editor.deletions = SyncDeletions::Keep;
+        }
+        if widgets::chip(ui, "Mirror to the recycle bin", editor.deletions == SyncDeletions::Mirror).clicked() {
+            editor.deletions = SyncDeletions::Mirror;
+        }
+    });
+
+    widgets::section(ui, "When", None);
+    ui.horizontal(|ui| {
+        widgets::toggle(ui, &mut editor.auto, "Sync automatically");
+        widgets::info(
+            ui,
+            "At start, every 15 minutes and after each generation, in the background. A sync leaves 20 of Supermachine's 60 reads a minute to the queue, so running jobs keep being checked. Sync now works either way.",
+        );
+    });
+}
+
+/// The cloud folders to pick from, each a row that toggles.
+fn folder_checklist(app: &mut App, ui: &mut Ui, t: &Tokens, editor: &mut Editor) {
+    let cloud = app.session.cloud().clone();
+    if !cloud.folders_loaded {
+        if !app.session.cloud_listing_busy() && app.session.has_key() {
+            app.run(c::CLOUD_FOLDERS, json!({}));
+        }
+        widgets::faint(ui, "Loading the cloud folders…");
+        return;
+    }
+    if cloud.folders.is_empty() {
+        widgets::faint(ui, "There are no cloud folders yet. Make one in the folder list, or sync all folders.");
+        return;
+    }
+    Frame::new()
+        .fill(t.surface.sunken)
+        .stroke(Stroke::new(1.0, t.line.control_edge))
+        .corner_radius(CornerRadius::same(t.radius.control))
+        .inner_margin(Margin::same(t.space.inline as i8))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical().id_salt("sync-folder-checklist").max_height(FOLDER_CHECKLIST).auto_shrink([false, true]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = t.space.tight;
+                for folder in &cloud.folders {
+                    let on = editor.folders.contains(&folder.id);
+                    let icon = if on { Icon::Check } else { Icon::Folder };
+                    if widgets::list_row(ui, Some(icon), &folder.name, &folder.image_count.to_string(), on).clicked() {
+                        if on {
+                            editor.folders.retain(|id| id != &folder.id);
+                        } else {
+                            editor.folders.push(folder.id.clone());
+                        }
+                    }
+                }
+            });
+        });
+    widgets::faint(ui, format!("{} of {} chosen", editor.folders.len(), cloud.folders.len()));
+}
+
 // --- Background work -------------------------------------------------------------------------------
 
 /// Tells the user when an export, import or move started here has finished.
@@ -1503,9 +2331,9 @@ fn finished(app: &mut App, page: &mut LibraryPage, what: PendingKind, answer: &V
             let skipped = answer["skipped"].as_u64().unwrap_or(0);
             let errors: Vec<String> =
                 answer["errors"].as_array().map(|errors| errors.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-            let mut body = format!("{imported} picture(s) are now in the library.");
+            let mut body = format!("{} now in the library.", crate::widgets::count(imported, "picture", "pictures"));
             if skipped > 0 {
-                body.push_str(&format!(" {skipped} were there already."));
+                body.push_str(&format!(" Already there: {skipped}."));
             }
             if errors.is_empty() {
                 app.toast(NoticeKind::Success, "Imported", body);
@@ -1514,9 +2342,29 @@ fn finished(app: &mut App, page: &mut LibraryPage, what: PendingKind, answer: &V
                 app.toast(NoticeKind::Error, "Imported with problems", body);
             }
         }
+        PendingKind::FolderDownload { name } => {
+            let saved = answer["paths"].as_array().map_or(0, Vec::len);
+            let imported = answer["imported"].as_array().map_or(0, Vec::len);
+            let skipped = answer["skipped"].as_u64().unwrap_or(0);
+            let errors: Vec<String> =
+                answer["errors"].as_array().map(|errors| errors.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+            let mut body = match answer["folder"].as_str() {
+                Some(folder) => format!("{} of {name} in {folder}.", crate::widgets::count(saved, "picture", "pictures")),
+                None => format!("{} of {name} now in the library.", crate::widgets::count(imported, "picture", "pictures")),
+            };
+            if skipped > 0 && answer["folder"].is_null() {
+                body.push_str(&format!(" {skipped} were there already."));
+            }
+            if errors.is_empty() {
+                app.toast(NoticeKind::Success, "Folder downloaded", body);
+            } else {
+                body.push_str(&format!(" {} failed: {}", errors.len(), errors.join("; ")));
+                app.toast(NoticeKind::Error, "Folder downloaded with problems", body);
+            }
+        }
         PendingKind::CloudMove { folder } => {
             let moved = answer["moved"].as_u64().unwrap_or(0);
-            app.toast(NoticeKind::Success, "Moved", format!("{moved} picture(s)"));
+            app.toast(NoticeKind::Success, "Moved", crate::widgets::count(moved, "picture", "pictures"));
             // The folders' counts came with the answer; the listing shown changed.
             if !page.cloud.videos && page.cloud.folder == folder {
                 app.run(c::CLOUD_IMAGES, json!({"folderId": folder, "page": 1}));

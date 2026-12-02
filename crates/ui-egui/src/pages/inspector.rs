@@ -1,12 +1,14 @@
-//! The inspector: everything about the focused library image, and what can be done with it.
+//! What the details panel shows for a library picture beyond what every picture has
+//! (`gallery::details`): title, rating, favourite, variations, an edit by instruction, tags,
+//! its family, Claude's critique and notes.
 
-use egui::{Color32, CornerRadius, Frame, Margin, RichText, Sense, Ui, vec2};
+use egui::{CornerRadius, Frame, Margin, RichText, Ui, vec2};
 use serde_json::{Value, json};
 use superimage_core::{ClaudeTask, ImageId, LibraryImage, MediaKind};
 use superimage_engine::commands as c;
 use superimage_engine::{NoticeKind, TaskKind};
 
-use crate::app::{App, Dialog};
+use crate::app::App;
 use crate::icons::Icon;
 use crate::theme::{self, Tokens};
 use crate::widgets::{self, Variant};
@@ -27,32 +29,16 @@ thread_local! {
     static DRAFTS: std::cell::RefCell<Drafts> = std::cell::RefCell::new(Drafts::default());
 }
 
-pub fn show(app: &mut App, ui: &mut Ui) {
-    let t = Tokens::get(ui.ctx());
-    let Some(id) = app.session.focused_image() else {
-        widgets::empty_state(ui, Icon::Library, "Nothing selected", "Click a picture to see it here.", None);
-        return;
-    };
-    let Ok(Some(image)) = app.session.library().get(id) else {
-        widgets::empty_state(ui, Icon::Warning, "Gone", "This picture is no longer in the library.", None);
-        return;
-    };
+/// The details of one library picture, inside the details panel's scroll area.
+pub fn body(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage, item: &crate::gallery::Item, order: &[crate::gallery::Key]) {
+    let id = image.id;
     DRAFTS.with(|drafts| {
         let mut drafts = drafts.borrow_mut();
         if drafts.image != Some(id) {
             *drafts = Drafts { image: Some(id), title: image.title.clone(), notes: image.notes.clone(), ..Drafts::default() };
         }
     });
-    ui.horizontal(|ui| {
-        widgets::panel_header(ui, "Inspector");
-    });
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        Frame::NONE.inner_margin(Margin::same(t.space.pad_panel as i8)).show(ui, |ui| body(app, ui, &t, &image));
-    });
-}
-
-fn body(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
-    preview(app, ui, t, image);
+    crate::gallery::details::preview(app, ui, t, item, order);
     ui.add_space(t.space.item);
     // Title, rating, favourite.
     DRAFTS.with(|drafts| {
@@ -79,7 +65,9 @@ fn body(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
             app.run(c::LIBRARY_FAVORITE, json!({"ids": [image.id.0], "favorite": !image.favorite}));
         }
     });
-    actions(app, ui, t, image);
+    ui.add_space(t.space.item);
+    crate::gallery::details::single_actions(app, ui, t, item, order);
+    more_actions(app, ui, t, image);
     prompt_section(app, ui, t, image);
     details(app, ui, t, image);
     tags(app, ui, t, image);
@@ -95,92 +83,19 @@ fn body(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
     });
 }
 
-fn preview(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
-    let width = ui.available_width();
-    let aspect = if image.width > 0 && image.height > 0 { image.height as f32 / image.width as f32 } else { 1.0 };
-    let height = (width * aspect).min(width * 1.5);
-    let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, t.surface.sunken);
-    if let Some(texture) = app.images.full(image.id) {
-        let [w, h] = texture.size().map(|v| v as f32);
-        let target = super::fit(rect, w, h);
-        ui.painter().image(texture.id(), target, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-    } else {
-        widgets::progress(
-            &mut ui.new_child(egui::UiBuilder::new().max_rect(egui::Rect::from_center_size(rect.center(), vec2(80.0, 4.0)))),
-            None,
-            80.0,
-        );
-    }
-    let name = image.display_name();
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Image, true, &name));
-    let response = response.on_hover_text(if image.is_video() {
-        "Double-click to play in your video player"
-    } else {
-        "Double-click to open in your image viewer"
-    });
-    if response.double_clicked() {
-        open_file(app, image);
-    }
-}
-
-fn open_file(app: &mut App, image: &LibraryImage) {
-    if !app.platform.desktop {
-        return;
-    }
-    let path = app.session.library().file_path(image);
-    if let Err(error) = superimage_platform::open_path(&path) {
-        app.toast(NoticeKind::Error, "Couldn't open the file", error);
-    }
-}
-
-fn actions(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
+/// What only library pictures offer: variations of the settings that made it, and an edit by
+/// instruction ("make it sunset").
+fn more_actions(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
     let id = image.id.0;
     ui.add_space(t.space.item);
-    ui.horizontal_wrapped(|ui| {
-        let has_settings = image.params.get("draft").is_some();
-        if ui
-            .add_enabled_ui(has_settings, |ui| widgets::icon_text_button(ui, Icon::Refresh, "Remix", Variant::Secondary))
-            .inner
-            .on_hover_text("Load the settings that made this picture into the form")
+    let has_settings = image.params.get("draft").is_some();
+    if has_settings
+        && widgets::icon_text_button(ui, Icon::Dice, "Variations", Variant::Secondary)
+            .on_hover_text("Makes it again with 4 new seeds (costs credits)")
             .clicked()
-        {
-            app.run(c::DRAFT_FROM_IMAGE, json!({"id": id}));
-            app.go(crate::app::Page::Create);
-        }
-        if ui
-            .add_enabled_ui(has_settings, |ui| widgets::icon_text_button(ui, Icon::Dice, "Variations", Variant::Secondary))
-            .inner
-            .on_hover_text("Make it again with 4 new seeds")
-            .clicked()
-        {
-            app.run(c::GENERATE_VARIATIONS, json!({"id": id, "count": 4}));
-        }
-        if image.kind != MediaKind::Video {
-            if widgets::icon_text_button(ui, Icon::Expand, "Upscale ×2", Variant::Secondary)
-                .on_hover_text("2 credits. More options on the Tools page.")
-                .clicked()
-            {
-                app.run(c::TOOL_RUN, json!({"tool": "upscale", "image": id, "settings": {"factor": 2.0, "faceEnhance": true}}));
-            }
-            if widgets::icon_text_button(ui, Icon::Scissors, "Cut out", Variant::Secondary)
-                .on_hover_text("Remove the background (2 credits)")
-                .clicked()
-            {
-                app.run(c::TOOL_RUN, json!({"tool": "removeBackground", "image": id}));
-            }
-        }
-        if widgets::icon_button(ui, Icon::Copy, "Copy the image", t.size.control_md, false).clicked() {
-            copy_image(app, ui, image);
-        }
-        if widgets::icon_button(ui, Icon::Folder, "Show the file", t.size.control_md, false).clicked() && app.platform.desktop {
-            let path = app.session.library().file_path(image);
-            let _ = superimage_platform::reveal(&path);
-        }
-        if widgets::icon_button(ui, Icon::Trash, "Delete…", t.size.control_md, false).clicked() {
-            app.dialog = Some(Dialog::ConfirmDelete { ids: vec![image.id], cloud: false });
-        }
-    });
+    {
+        app.run(c::GENERATE_VARIATIONS, json!({"id": id, "count": 4}));
+    }
     if image.kind != MediaKind::Video {
         DRAFTS.with(|drafts| {
             let mut drafts = drafts.borrow_mut();
@@ -202,23 +117,11 @@ fn actions(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
     }
 }
 
-fn copy_image(app: &mut App, ui: &Ui, image: &LibraryImage) {
-    match app.session.library().image_rgba(image, 4096) {
-        Ok(rgba) => {
-            let color = egui::ColorImage::from_rgba_unmultiplied([rgba.width as usize, rgba.height as usize], &rgba.pixels);
-            ui.ctx().copy_image(color);
-            app.toast(NoticeKind::Success, "Copied", "The picture is on the clipboard.");
-        }
-        Err(error) => app.toast(NoticeKind::Error, "Couldn't copy the picture", error.to_string()),
-    }
-}
-
 fn prompt_section(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
     if image.prompt.is_empty() {
         return;
     }
-    ui.horizontal(|ui| {
-        widgets::section(ui, "Prompt", None);
+    widgets::section_with(ui, "Prompt", None, |ui| {
         if widgets::icon_button(ui, Icon::Copy, "Copy the prompt", t.size.control_sm, false).clicked() {
             ui.ctx().copy_text(image.prompt.clone());
             app.toast(NoticeKind::Success, "Copied", "The prompt is on the clipboard.");

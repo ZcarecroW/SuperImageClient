@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use superimage_api::Api;
 use superimage_core::ImageId;
-use superimage_library::{Library, Rgba, decode_rgba};
+use superimage_library::{DiskCache, Library, Rgba, decode_rgba};
 
 /// Decoding threads.
 const WORKERS: usize = 4;
@@ -36,7 +36,13 @@ const WEB_MAX_BYTES: u64 = 25 * 1024 * 1024;
 pub enum ImageKey {
     Thumb(ImageId),
     Full(ImageId),
+    /// A tiny, blurred copy of a library picture: the large view's backdrop.
+    Backdrop(ImageId),
     Web(u64),
+    /// A web image decoded at full preview size (the large view of a cloud picture).
+    WebFull(u64),
+    /// The blurred backdrop of a web image.
+    WebBackdrop(u64),
 }
 
 enum Slot {
@@ -69,9 +75,10 @@ impl ImageCache {
     pub fn new(library: Arc<Library>, api: Arc<dyn Api>, cache_dir: PathBuf, ctx: egui::Context) -> Self {
         let queue: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
         let (sender, results) = channel();
+        // The cache of web images is capped by its size on disk (Settings → Library).
+        let cache = DiskCache::at(&cache_dir);
         for index in 0..WORKERS {
-            let worker =
-                Worker { library: library.clone(), api: api.clone(), cache_dir: cache_dir.join("web"), sender: sender.clone(), ctx: ctx.clone() };
+            let worker = Worker { library: library.clone(), api: api.clone(), cache: cache.clone(), sender: sender.clone(), ctx: ctx.clone() };
             let queue = queue.clone();
             let _ = std::thread::Builder::new().name(format!("superimage-images-{index}")).spawn(move || worker.run(&queue));
         }
@@ -117,6 +124,37 @@ impl ImageCache {
         }
     }
 
+    /// The blurred backdrop of a library picture (the large view's background).
+    pub fn backdrop(&mut self, id: ImageId) -> Option<TextureHandle> {
+        self.get(ImageKey::Backdrop(id))
+    }
+
+    /// A web image at full preview size, falling back to the card-sized one while it loads.
+    pub fn web_full(&mut self, url: &str) -> Option<TextureHandle> {
+        self.web_keyed(url, ImageKey::WebFull).or_else(|| self.web(url))
+    }
+
+    /// The blurred backdrop of a web image.
+    pub fn web_backdrop(&mut self, url: &str) -> Option<TextureHandle> {
+        self.web_keyed(url, ImageKey::WebBackdrop)
+    }
+
+    fn web_keyed(&mut self, url: &str, key: fn(u64) -> ImageKey) -> Option<TextureHandle> {
+        if !url.starts_with("https://") {
+            return None;
+        }
+        let key = key(hash(url));
+        self.touch(key);
+        match self.slots.get(&key) {
+            Some(Slot::Ready(texture)) => Some(texture.clone()),
+            Some(_) => None,
+            None => {
+                self.request(key, Some(url.to_owned()));
+                None
+            }
+        }
+    }
+
     /// Whether loading this key failed (shown as a placeholder, not retried).
     pub fn failed(&self, key: ImageKey) -> bool {
         matches!(self.slots.get(&key), Some(Slot::Failed))
@@ -126,6 +164,7 @@ impl ImageCache {
     pub fn forget(&mut self, id: ImageId) {
         self.remove(&ImageKey::Thumb(id));
         self.remove(&ImageKey::Full(id));
+        self.remove(&ImageKey::Backdrop(id));
     }
 
     /// Texture memory held now (RGBA bytes), for tests and the frame statistics.
@@ -211,7 +250,7 @@ impl Drop for ImageCache {
 }
 
 fn texture_bytes(texture: &TextureHandle) -> usize {
-    let [width, height] = texture.size();
+    let [width, height] = texture.resolution();
     width * height * 4
 }
 
@@ -225,10 +264,17 @@ fn color_image(rgba: Rgba) -> ColorImage {
     ColorImage::from_rgba_unmultiplied([rgba.width as usize, rgba.height as usize], &rgba.pixels)
 }
 
+/// The large view's backdrop: a 64 px wide, heavily blurred copy (egui has no backdrop blur).
+fn backdrop(rgba: Rgba) -> Result<ColorImage, String> {
+    let image = image::RgbaImage::from_raw(rgba.width, rgba.height, rgba.pixels).ok_or("bad image size")?;
+    Ok(crate::fx::lightbox::backdrop_image(&image))
+}
+
 struct Worker {
     library: Arc<Library>,
     api: Arc<dyn Api>,
-    cache_dir: PathBuf,
+    /// `<data>/cache`; web images are its `web/` files.
+    cache: Arc<DiskCache>,
     sender: Sender<(ImageKey, Result<ColorImage, String>)>,
     ctx: egui::Context,
 }
@@ -275,20 +321,28 @@ impl Worker {
                 }
                 self.library.image_rgba(&image, FULL_SIDE).map(color_image).map_err(|error| error.to_string())
             }
-            ImageKey::Web(key) => {
-                let url = request.url.as_deref().ok_or("no url")?;
-                let path = self.cache_dir.join(format!("{key:016x}"));
-                let bytes = match std::fs::read(&path) {
-                    Ok(bytes) => bytes,
-                    Err(_) => {
-                        let bytes = self.api.download(url, WEB_MAX_BYTES).map_err(|error| error.to_string())?;
-                        let _ = std::fs::create_dir_all(&self.cache_dir);
-                        let _ = superimage_platform::write_atomic(&path, &bytes);
-                        bytes
-                    }
-                };
-                decode_rgba(&bytes, WEB_SIDE).map(color_image).map_err(|error| error.to_string())
+            ImageKey::Backdrop(id) => {
+                let image = self.library.get(id).map_err(|error| error.to_string())?.ok_or("gone")?;
+                backdrop(self.library.thumbnail_rgba(&image).map_err(|error| error.to_string())?)
             }
+            ImageKey::Web(key) => decode_rgba(&self.web_bytes(key, request)?, WEB_SIDE).map(color_image).map_err(|error| error.to_string()),
+            ImageKey::WebFull(key) => decode_rgba(&self.web_bytes(key, request)?, FULL_SIDE).map(color_image).map_err(|error| error.to_string()),
+            ImageKey::WebBackdrop(key) => backdrop(decode_rgba(&self.web_bytes(key, request)?, WEB_SIDE).map_err(|error| error.to_string())?),
         }
+    }
+
+    /// A web image's bytes from the download cache, downloading it the first time. Every key of
+    /// one URL shares the cached file; the cache evicts the files used longest ago when full.
+    fn web_bytes(&self, key: u64, request: &Request) -> Result<Vec<u8>, String> {
+        let url = request.url.as_deref().ok_or("no url")?;
+        let name = format!("web/{key:016x}");
+        if let Some(bytes) = self.cache.read(&name) {
+            return Ok(bytes);
+        }
+        let bytes = self.api.download(url, WEB_MAX_BYTES).map_err(|error| error.to_string())?;
+        if let Err(error) = self.cache.write(&name, &bytes) {
+            log::debug!("couldn't cache {url}: {error}");
+        }
+        Ok(bytes)
     }
 }

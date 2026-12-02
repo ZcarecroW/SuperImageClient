@@ -23,8 +23,13 @@ commands that every front end uses.
   answers and the cloud listing. Commands change it; `pump()` applies what threads report.
 - **Queue runner**: one thread sends queued jobs within the write budget (10/min) and the
   parallel-jobs setting, polls running batches within the read budget (60/min), downloads the
-  results into the library, records spending, and scans watch folders. Jobs persist in the
-  library's cache table; after a restart, waiting jobs are held until the user resumes.
+  results into the library, records spending, and delivers watch folder results (output folder,
+  file names, the original). Jobs persist in the library's cache table; after a restart,
+  waiting jobs are held until the user resumes.
+- **Watch folders** (`engine/src/watch.rs`): one thread owns the OS watchers (notify 9 through
+  notify-debouncer-full; polling for network drives) and reports each new picture once, after
+  it settled (size stable, no writer, whole, header decodes). The runner keeps it in step with
+  the settings; `watch.rescan` lists the folders again when the window regains focus.
 - **Tasks**: one-off work (catalog refresh, account, cloud gallery, Claude calls, imports,
   exports) on its own thread, answered with a task id; the result lands in the session.
 - **Planning** turns the form into jobs: single, batch (wildcards × repeats), X/Y grid (shared

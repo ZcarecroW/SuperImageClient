@@ -1,14 +1,16 @@
 //! Theme tokens: the one place a colour or a size is written down.
 //!
-//! The look is ArtCraft's "Studio" look (near-black surfaces, white hairlines at 15 %, one blue
-//! accent, an inverted white primary button, 3 px corners on what is pressable, square large
-//! surfaces, Inter for text, Archivo for display headings, Geist Mono capitals for labels), with
-//! a light variant for people whose system is light. Screens ask for meaning
-//! (`tokens.surface.panel`), never for a hex value.
+//! The look is "Studio Glow" (docs/ux-overhaul.md): ArtCraft's Studio look refined into a
+//! finished creative tool. Near-black surfaces with soft hairlines, one blue accent, a faint blue
+//! glow at the top of the work area, a blue -> violet gradient only on the primary action, layered
+//! soft shadows on what floats, radii 6 / 8 / 12, Geist for text and Geist Mono for numbers and
+//! badges. A light variant gets the same care. Screens ask for meaning (`tokens.surface.panel`),
+//! never for a hex value; the visual effects read [`Tokens::fx`].
 
 use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, FontFamily, FontId, Stroke, TextStyle, Visuals};
+use egui::epaint::text::VariationCoords;
+use egui::{Color32, CornerRadius, FontFamily, FontId, FontTweak, Stroke, TextStyle, Visuals};
 use serde::{Deserialize, Serialize};
 
 const fn hex(rgb: u32) -> Color32 {
@@ -72,8 +74,9 @@ impl Appearance {
 /// How roomy the controls are.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Density {
-    Compact,
+    /// The default: what people who work in the app all day prefer.
     #[default]
+    Compact,
     Comfortable,
 }
 
@@ -218,6 +221,8 @@ pub struct Tokens {
     pub space: Space,
     pub radius: Radius,
     pub font: Type,
+    /// The visual effects' tokens (gradient, glow, shadows, bevel, motion), built from the ones above.
+    pub fx: crate::fx::foundations::FxTokens,
 }
 
 /// The close button's hover fill, the same in every theme.
@@ -229,107 +234,118 @@ pub const DATA_SERIES: [Color32; 8] =
     [hex(0x52a9fe), hex(0xac8ff8), hex(0x2fc183), hex(0xdf911a), hex(0xf47b74), hex(0x00bac9), hex(0xe17cc2), hex(0xa2af29)];
 
 impl Tokens {
-    pub fn resolve(mode: Mode, density: Density) -> Self {
+    pub fn resolve(mode: Mode, density: Density, reduced_motion: bool) -> Self {
         let dark = mode == Mode::Dark;
         let pick = |d: Color32, l: Color32| if dark { d } else { l };
         let compact = density == Density::Compact;
         let size = |c: f32, l: f32| if compact { c } else { l };
-        // Ink: the Studio look's warm white, and its alpha steps.
-        let ink = |alpha: u8| if dark { hexa(0xf2f1ee, alpha) } else { hexa(0x121316, alpha) };
+        // Ink: a warm white in dark mode, near-black in light mode, and its alpha steps.
+        let ink = |alpha: u8| if dark { hexa(0xf2f1ee, alpha) } else { hexa(0x16171a, alpha) };
+        let surface = Surface {
+            background: pick(hex(0x111216), hex(0xf3f4f6)),
+            chrome: pick(hex(0x0a0a0c), hex(0xeaecef)),
+            panel: pick(hex(0x0f1013), hex(0xfafafb)),
+            raised: pick(hex(0x1b1c21), hex(0xffffff)),
+            sunken: pick(hex(0x08080a), hex(0xffffff)),
+            control: pick(hex(0x18191d), hex(0xffffff)),
+            knob: pick(hex(0xf2f1ee), hex(0xffffff)),
+            scrim: pick(hexa(0x000000, 0xa8), hexa(0x0b0c10, 0x5c)),
+            shadow: pick(hexa(0x000000, 0x8c), hexa(0x000000, 0x2e)),
+        };
+        let text = TextColors {
+            normal: ink(0xff),
+            // Light mode needs more ink for the same contrast: faint text at 0x78 measured only
+            // 3.1:1 on white (dark mode 4.4:1). Muted ≈ 7:1 and faint ≈ 4.8:1 on white now.
+            muted: ink(if dark { 0xa8 } else { 0xc0 }),
+            faint: ink(if dark { 0x78 } else { 0x9c }),
+            disabled: ink(if dark { 0x52 } else { 0x6c }),
+            on_accent: hex(0xffffff),
+            on_inverted: pick(hex(0x0b0b0c), hex(0xf7f7f5)),
+        };
+        let line = Line {
+            divider: ink(if dark { 0x14 } else { 0x16 }),
+            control_edge: ink(if dark { 0x24 } else { 0x26 }),
+            dashed: ink(0x38),
+            focus: pick(hex(0x7aa7ff), hex(0x2563eb)),
+        };
+        let accent = Accent {
+            strong: pick(hex(0x2f6fed), hex(0x2563eb)),
+            strong_hover: pick(hex(0x3d7cf5), hex(0x1d4ed8)),
+            strong_pressed: pick(hex(0x2560d8), hex(0x1e40af)),
+            solid: pick(hex(0x5b95ff), hex(0x3b76f0)),
+            text: pick(hex(0x8ab4ff), hex(0x1d4ed8)),
+            soft: pick(hexa(0x4f8cff, 0x2a), hexa(0x2563eb, 0x1c)),
+            inverted: pick(hex(0xf2f1ee), hex(0x16171a)),
+            inverted_hover: pick(hex(0xffffff), hex(0x2a2b30)),
+        };
+        let state = State {
+            hover: ink(if dark { 0x12 } else { 0x0d }),
+            pressed: ink(if dark { 0x1c } else { 0x16 }),
+            selected: ink(if dark { 0x14 } else { 0x0f }),
+            wash: ink(if dark { 0x0a } else { 0x08 }),
+            text_selection: hexa(0x4f8cff, 0x5a),
+        };
+        let status = Status {
+            good: Tone { fg: pick(hex(0x86efac), hex(0x166534)), bg: pick(hex(0x0f2a1b), hex(0xdcfce7)), border: pick(hex(0x1f6b3f), hex(0x86d9a5)) },
+            warn: Tone { fg: pick(hex(0xffd07e), hex(0x7a5600)), bg: pick(hex(0x2a1f08), hex(0xfdecd0)), border: pick(hex(0x6c4c00), hex(0xe6b96b)) },
+            bad: Tone { fg: pick(hex(0xf87171), hex(0xb42330)), bg: pick(hex(0x2e1215), hex(0xffe8e7)), border: pick(hex(0x8a2f33), hex(0xf3a5a5)) },
+            badge: pick(hex(0xffc14d), hex(0xb7791f)),
+        };
+        let radius = Radius { control: 6, surface: 8, window: 12, prompt: 12 };
+        let fx = fx_tokens(dark, &surface, &text, &line, &accent, &state, &radius, reduced_motion);
         Tokens {
             mode,
-            surface: Surface {
-                background: pick(hex(0x121316), hex(0xefefec)),
-                chrome: pick(hex(0x0a0a0c), hex(0xe6e6e2)),
-                panel: pick(hex(0x101014), hex(0xfafaf8)),
-                raised: pick(hex(0x1e1f22), hex(0xffffff)),
-                sunken: pick(hex(0x060607), hex(0xffffff)),
-                control: pick(hex(0x1e1f22), hex(0xebebe8)),
-                knob: pick(hex(0xf2f1ee), hex(0xffffff)),
-                scrim: pick(hexa(0x000000, 0xa0), hexa(0x000000, 0x59)),
-                shadow: pick(hexa(0x000000, 0x8c), hexa(0x000000, 0x30)),
-            },
-            text: TextColors {
-                normal: ink(0xff),
-                muted: ink(0x99),
-                faint: ink(0x75),
-                disabled: ink(0x55),
-                on_accent: hex(0xffffff),
-                on_inverted: pick(hex(0x0b0b0c), hex(0xf7f7f5)),
-            },
-            line: Line { divider: ink(0x26), control_edge: ink(0x33), dashed: ink(0x40), focus: pick(hex(0x74aaff), hex(0x1f63d6)) },
-            accent: Accent {
-                strong: pick(hex(0x2d81ff), hex(0x1f6fe5)),
-                strong_hover: pick(hex(0x4a93ff), hex(0x1a60c8)),
-                strong_pressed: pick(hex(0x1f6fe5), hex(0x1553ad)),
-                solid: pick(hex(0x59a7ff), hex(0x2d81ff)),
-                text: pick(hex(0x74aaff), hex(0x1458c4)),
-                soft: ink(0x1f),
-                inverted: pick(hex(0xf2f1ee), hex(0x121316)),
-                inverted_hover: pick(hex(0xffffff), hex(0x2a2b30)),
-            },
-            state: State { hover: ink(0x1a), pressed: ink(0x24), selected: ink(0x14), wash: ink(0x0d), text_selection: hexa(0x2d81ff, 0x5a) },
-            status: Status {
-                good: Tone {
-                    fg: pick(hex(0x86efac), hex(0x166534)),
-                    bg: pick(hex(0x0f2a1b), hex(0xdcfce7)),
-                    border: pick(hex(0x1f6b3f), hex(0x86d9a5)),
-                },
-                warn: Tone {
-                    fg: pick(hex(0xffd07e), hex(0x7a5600)),
-                    bg: pick(hex(0x2a1f08), hex(0xfdecd0)),
-                    border: pick(hex(0x6c4c00), hex(0xe6b96b)),
-                },
-                bad: Tone {
-                    fg: pick(hex(0xf87171), hex(0xb42330)),
-                    bg: pick(hex(0x2e1215), hex(0xffe8e7)),
-                    border: pick(hex(0x8a2f33), hex(0xf3a5a5)),
-                },
-                badge: pick(hex(0xffc14d), hex(0xb7791f)),
-            },
+            surface,
+            text,
+            line,
+            accent,
+            state,
+            status,
             size: Sizes {
-                control_sm: size(22.0, 26.0),
-                control_md: size(28.0, 34.0),
+                control_sm: size(24.0, 26.0),
+                control_md: size(28.0, 32.0),
                 icon_sm: 16.0,
-                icon_md: size(16.0, 18.0),
-                bar_title: size(38.0, 44.0),
-                bar_status: size(24.0, 28.0),
-                panel_header: size(30.0, 36.0),
-                rail_width: size(52.0, 60.0),
-                rail_button: size(40.0, 44.0),
-                sidebar: 320.0,
-                inspector: 340.0,
+                icon_md: 16.0,
+                bar_title: size(38.0, 42.0),
+                bar_status: size(24.0, 26.0),
+                panel_header: size(32.0, 36.0),
+                rail_width: size(52.0, 58.0),
+                rail_button: size(38.0, 42.0),
+                sidebar: size(296.0, 320.0),
+                inspector: size(320.0, 340.0),
                 dialog_width: 440.0,
-                dialog_button: 96.0,
+                dialog_button: 92.0,
                 thumb: 160.0,
             },
             space: Space {
                 tight: 2.0,
                 inline: size(4.0, 6.0),
                 stack: size(6.0, 8.0),
-                item: 8.0,
+                item: size(6.0, 8.0),
                 section: size(12.0, 16.0),
-                pad_control: size(8.0, 12.0),
+                pad_control: size(8.0, 10.0),
                 pad_panel: size(12.0, 16.0),
                 pad_dialog: size(16.0, 20.0),
             },
-            radius: Radius { control: 3, surface: 4, window: 6, prompt: 18 },
+            radius,
             font: Type {
-                caption: size(11.0, 12.0),
-                label: size(12.5, 13.5),
+                caption: size(11.0, 11.5),
+                label: size(12.5, 13.0),
                 body: size(13.0, 14.0),
                 title: size(14.0, 15.0),
-                heading: size(17.0, 19.0),
-                display: size(22.0, 24.0),
-                mono: size(11.5, 12.5),
-                hud: size(10.0, 11.0),
+                heading: size(16.0, 18.0),
+                display: size(20.0, 22.0),
+                mono: size(12.0, 12.5),
+                hud: size(10.5, 11.0),
             },
+            fx,
         }
     }
 
     /// The tokens installed on `ctx` by [`apply`]. Falls back to dark before that.
     pub fn get(ctx: &egui::Context) -> Arc<Tokens> {
-        ctx.data(|data| data.get_temp::<Arc<Tokens>>(egui::Id::NULL)).unwrap_or_else(|| Arc::new(Tokens::resolve(Mode::Dark, Density::Comfortable)))
+        ctx.data(|data| data.get_temp::<Arc<Tokens>>(egui::Id::NULL))
+            .unwrap_or_else(|| Arc::new(Tokens::resolve(Mode::Dark, Density::Compact, false)))
     }
 
     pub fn hairline(&self) -> Stroke {
@@ -337,64 +353,115 @@ impl Tokens {
     }
 }
 
-/// The emphasised weight (titles, buttons). Registered by [`install_fonts`].
+/// The effect tokens, derived from the colours above so the two never drift apart.
+#[allow(clippy::too_many_arguments)]
+fn fx_tokens(
+    dark: bool,
+    surface: &Surface,
+    text: &TextColors,
+    line: &Line,
+    accent: &Accent,
+    state: &State,
+    radius: &Radius,
+    reduced_motion: bool,
+) -> crate::fx::foundations::FxTokens {
+    use crate::fx::foundations::{FxTokens, Radii};
+    let base = if dark { FxTokens::dark() } else { FxTokens::light() };
+    FxTokens {
+        page: surface.background,
+        panel: surface.panel,
+        raised: surface.raised,
+        sunken: surface.sunken,
+        control: surface.control,
+        control_hover: if dark { hex(0x22232a) } else { hex(0xf4f5f7) },
+        ink: text.normal,
+        ink_muted: text.muted,
+        ink_faint: text.faint,
+        hairline: line.divider,
+        hairline_strong: line.control_edge,
+        focus: line.focus,
+        accent: accent.solid,
+        // Studio Glow: blue -> indigo -> violet, only on the one primary action.
+        brand: [hex(0x3b82f6), hex(0x5b6cf9), hex(0x7c5cf6)],
+        brand_angle: 135.0,
+        brand_glow: if dark { [0.22, 0.42] } else { [0.14, 0.28] },
+        // The faint blue glow at the top of the work area.
+        ambient: if dark { hexa(0x4f8cff, 0x26) } else { hexa(0x3b82f6, 0x14) },
+        skeleton: state.wash,
+        radius: Radii { control: radius.control, card: radius.surface, popover: radius.window },
+        ..base
+    }
+    .with_reduced_motion(reduced_motion)
+}
+
+/// Medium weight (500): emphasis inside running text, tabs, chips.
+pub fn medium() -> FontFamily {
+    FontFamily::Name("medium".into())
+}
+
+/// The emphasised weight (titles, buttons, labels). Registered by [`install_fonts`].
 pub fn semibold() -> FontFamily {
     FontFamily::Name("semibold".into())
 }
 
-/// Display headings (Archivo).
+/// Headings: Geist at a heavier weight, used with negative tracking.
 pub fn display() -> FontFamily {
     FontFamily::Name("display".into())
 }
 
-/// The capitalised label face (Geist Mono).
+/// The badge face (Geist Mono medium): status badges in capitals, numbers in stat cards.
 pub fn hud() -> FontFamily {
     FontFamily::Name("hud".into())
 }
 
-/// The faces the app ships (OFL, see ATTRIBUTION.md).
+/// The faces the app ships (OFL, see ATTRIBUTION.md): one variable file each.
 pub struct Faces {
-    pub regular: &'static [u8],
-    pub semibold: &'static [u8],
-    pub display: &'static [u8],
+    /// Geist Variable (`wght` 100-900).
+    pub sans: &'static [u8],
+    /// Geist Mono Variable (`wght` 100-900).
     pub mono: &'static [u8],
 }
 
 /// The bundled faces.
 pub fn bundled_faces() -> Faces {
-    Faces {
-        regular: include_bytes!("../../../assets/fonts/Inter-Regular.ttf"),
-        semibold: include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf"),
-        display: include_bytes!("../../../assets/fonts/ArchivoSemiExpanded-SemiBold.ttf"),
-        mono: include_bytes!("../../../assets/fonts/GeistMono-Medium.ttf"),
-    }
+    Faces { sans: include_bytes!("../../../assets/fonts/Geist-Variable.ttf"), mono: include_bytes!("../../../assets/fonts/GeistMono-Variable.ttf") }
 }
 
-/// Registers the font families: Proportional (Inter), "semibold", "display", Monospace and
-/// "hud" (Geist Mono), each with egui's own faces behind as fallback for missing glyphs.
+/// One weight of a variable face.
+fn weighted(bytes: &'static [u8], weight: f32) -> Arc<egui::FontData> {
+    let tweak = FontTweak { coords: VariationCoords::new([(b"wght", weight)]), ..FontTweak::default() };
+    Arc::new(egui::FontData::from_static(bytes).tweak(tweak))
+}
+
+/// Registers the font families: Proportional (Geist 400), "medium" (500), "semibold" (600),
+/// "display" (650), Monospace (Geist Mono 400) and "hud" (Geist Mono 500), each with egui's own
+/// faces behind as fallback for missing glyphs.
 pub fn install_fonts(ctx: &egui::Context) {
     let faces = bundled_faces();
     let mut fonts = egui::FontDefinitions::default();
     let fallback_text = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
     let fallback_mono = fonts.families.get(&FontFamily::Monospace).cloned().unwrap_or_default();
-    let mut family = |name: &str, bytes: &'static [u8], family: FontFamily, fallback: &[String]| {
-        fonts.font_data.insert(name.to_owned(), Arc::new(egui::FontData::from_static(bytes)));
+    let entries = [
+        ("geist-400", faces.sans, 400.0, FontFamily::Proportional, &fallback_text),
+        ("geist-500", faces.sans, 500.0, medium(), &fallback_text),
+        ("geist-600", faces.sans, 600.0, semibold(), &fallback_text),
+        ("geist-650", faces.sans, 650.0, display(), &fallback_text),
+        ("geist-mono-400", faces.mono, 400.0, FontFamily::Monospace, &fallback_mono),
+        ("geist-mono-500", faces.mono, 500.0, hud(), &fallback_mono),
+    ];
+    for (name, bytes, weight, family, fallback) in entries {
+        fonts.font_data.insert(name.to_owned(), weighted(bytes, weight));
         let mut stack = vec![name.to_owned()];
         stack.extend(fallback.iter().cloned());
         fonts.families.insert(family, stack);
-    };
-    family("inter", faces.regular, FontFamily::Proportional, &fallback_text);
-    family("inter-semibold", faces.semibold, semibold(), &fallback_text);
-    family("archivo", faces.display, display(), &fallback_text);
-    family("geist-mono", faces.mono, FontFamily::Monospace, &fallback_mono);
-    family("geist-mono-hud", faces.mono, hud(), &fallback_mono);
+    }
     ctx.set_fonts(fonts);
 }
 
 /// Resolves the tokens, stores them on `ctx` and styles egui's own widgets from them. Call when
 /// the mode or density changes, not every frame.
-pub fn apply(ctx: &egui::Context, mode: Mode, density: Density) {
-    let t = Tokens::resolve(mode, density);
+pub fn apply(ctx: &egui::Context, mode: Mode, density: Density, reduced_motion: bool) {
+    let t = Tokens::resolve(mode, density, reduced_motion);
     let mut v = if mode == Mode::Dark { Visuals::dark() } else { Visuals::light() };
     let radius = CornerRadius::same(t.radius.control);
     v.panel_fill = t.surface.panel;
@@ -402,19 +469,22 @@ pub fn apply(ctx: &egui::Context, mode: Mode, density: Density) {
     v.extreme_bg_color = t.surface.sunken;
     v.text_edit_bg_color = Some(t.surface.sunken);
     v.faint_bg_color = t.state.wash;
-    v.code_bg_color = t.surface.sunken;
+    v.code.bg_color = t.surface.sunken;
     v.window_stroke = Stroke::new(1.0, t.line.divider);
     v.window_corner_radius = CornerRadius::same(t.radius.window);
     v.menu_corner_radius = CornerRadius::same(t.radius.surface);
-    v.window_shadow = egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: t.surface.shadow };
-    v.popup_shadow = egui::epaint::Shadow { offset: [0, 6], blur: 20, spread: 0, color: t.surface.shadow };
+    // egui draws one shadow layer for its own windows and popups: the deepest layer of the
+    // effect tokens. Surfaces the app draws itself stack all layers (fx::depth::paint_shadows).
+    v.window_shadow = t.fx.elevation.dialog[2];
+    v.popup_shadow = t.fx.elevation.popover[2];
     v.override_text_color = Some(t.text.normal);
     v.hyperlink_color = t.accent.text;
     v.selection.bg_fill = t.state.text_selection;
     v.selection.stroke = Stroke::new(1.0, t.text.normal);
     v.warn_fg_color = t.status.warn.fg;
     v.error_fg_color = t.status.bad.fg;
-    v.striped = false;
+    v.grid.striped = false;
+    v.table.striped = false;
     // Whole-pixel glyphs: sharper stems on standard displays than quarter-pixel positions.
     v.text_options.subpixel_binning = false;
     let states = [
@@ -454,6 +524,7 @@ pub fn apply(ctx: &egui::Context, mode: Mode, density: Density) {
         style.spacing.scroll = egui::style::ScrollStyle::floating();
         style.spacing.scroll.bar_width = 8.0;
         style.text_styles = text_styles.clone().into();
+        style.animation_time = if reduced_motion { 0.0 } else { 0.12 };
     });
     ctx.data_mut(|data| data.insert_temp(egui::Id::NULL, Arc::new(t)));
 }

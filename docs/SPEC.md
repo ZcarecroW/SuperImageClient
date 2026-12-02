@@ -53,7 +53,9 @@ This file records what the app does and why. `docs/architecture.md` says how it 
 - **Snippet library**: reusable prompt fragments (lighting, camera, style, negative lists) in
   categories; insert by click or by typing `/` in the prompt.
 - **Cost preview** on the Generate button; confirmation above a threshold; daily and session
-  budgets that stop the queue.
+  budgets that stop the queue; a monthly limit from a chosen start day (the billing day, say)
+  that warns at 75 % and 90 % and at 100 % lets a paid start through only when the user says
+  "this time anyway" in the window (agents cannot).
 
 ### Queue
 
@@ -96,9 +98,16 @@ This file records what the app does and why. `docs/architecture.md` says how it 
 
 ### Tools
 
-- Upscale, remove background, face swap, instruct edit, Flux img2img, image to prompt. Input by
-  drag & drop, paste, file picker or from the library; output lands in the library with lineage.
-- **Watch folders**: new images in a folder are sent through a chosen tool automatically.
+- Upscale, remove background, face swap, instruct edit, Flux img2img, image to prompt. Input from
+  the one image picker (recent pictures, library search, the Supermachine cloud gallery, a file),
+  by drag & drop or paste; output lands in the library with lineage. Create's reference images
+  use the same picker.
+- **Watch folders**: new images in a folder (optionally its subfolders; polled on network
+  drives) are sent through a chosen tool automatically. Results go into the library and/or an
+  output folder, named by a file-name template (prefix, suffix or placeholders); the original
+  stays, moves into `processed/` or goes to the recycle bin.
+- **Wildcard lists**: explained with an example, starter lists (light, style, colours, camera)
+  adopted with one click, a live preview of the next prompts, insert into the prompt with one click.
 
 ### Claude (through the local Claude Code CLI, `claude -p`)
 
@@ -124,6 +133,12 @@ call around 2k tokens.
 - `superimage-cli`: account, models, generate, tools, library search/export, queue, commands.
 - `superimage-cli mcp`: an MCP server for Claude Code. Headless (works without the app) or
   bridged to the running app (results appear live). Budgets apply to agents too.
+  - Agents reach what the window can do: every read, and every change except API keys and
+    accounts, Claude's features, watch folders, and the spending settings. Paid work goes through
+    typed tools that apply the limits.
+  - Deleting from the library sends the files to the recycle bin (for everyone, not only
+    agents). Deleting from the Supermachine gallery cannot be undone, so an agent's request
+    opens a confirmation in the app window; without the app it is refused.
 - Settings → Integrations shows the `claude mcp add` command and can register it.
 
 ### Comfort

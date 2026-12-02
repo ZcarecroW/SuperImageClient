@@ -1,6 +1,9 @@
 //! The engine's one integration binary: a session over a simulated Supermachine, a scripted
 //! Claude and a real library in a temporary folder. The runner is stepped by hand.
 
+mod first_seen;
+mod sync;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -157,6 +160,78 @@ fn a_rate_limited_submission_is_retried_and_a_rejected_one_fails_with_the_reason
     run_queue(session);
     let JobState::Failed { error } = &session.jobs()[1].state else { panic!("expected a failure") };
     assert!(error.contains("Not enough credits"));
+}
+
+#[test]
+fn the_monthly_limit_stops_paid_starts_warns_and_lets_one_through_only_when_the_window_allows() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": "x", "width": 512, "height": 512, "count": 1}));
+    let price = session.execute(c::GENERATE_ESTIMATE, &Value::Null).unwrap()["estimate"]["cost"]["credits"].as_f64().unwrap();
+    assert!(price > 0.0);
+    // A limit a quarter above one image: the first fits (80 % used), the second would pass it.
+    session.execute(c::SETTINGS_UPDATE, &json!({"patch": {"budget": {"monthlyCredits": price * 1.25}}})).unwrap();
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    run_queue(session);
+    let notices = session.take_notices();
+    assert!(notices.iter().any(|notice| notice.title == "75 % of this month's limit used"), "a warning came: {notices:?}");
+    let refused = session.execute(c::GENERATE_RUN, &json!({"confirm": true})).unwrap_err();
+    assert_eq!(refused.code(), "OVER_MONTHLY_LIMIT", "confirm alone (what an agent sends) does not pass the limit: {refused}");
+    assert_eq!(session.jobs().len(), 1, "nothing was queued");
+    // The window's "this time anyway" lets exactly one through.
+    session.allow_over_limit_once(true);
+    session.execute(c::GENERATE_RUN, &json!({"confirm": true})).unwrap();
+    session.allow_over_limit_once(false);
+    assert_eq!(session.jobs().len(), 2);
+    run_queue(session);
+    session.pump();
+    let notices = session.take_notices();
+    assert!(notices.iter().any(|notice| notice.title == "This month's limit is reached"), "{notices:?}");
+    assert_eq!(session.execute(c::GENERATE_RUN, &json!({"confirm": true})).unwrap_err().code(), "OVER_MONTHLY_LIMIT", "the next one asks again");
+    session.pump();
+    assert!(session.take_notices().iter().all(|notice| !notice.title.contains("limit")), "each warning comes once a month");
+}
+
+#[test]
+fn a_budget_month_runs_from_its_start_day_and_short_months_start_on_their_last_day() {
+    let date = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    let month = superimage_engine::budget_month;
+    assert_eq!(month(date(2026, 12, 2), 1), (date(2026, 12, 1), date(2026, 12, 31)));
+    assert_eq!(month(date(2026, 12, 2), 15), (date(2026, 11, 15), date(2026, 12, 14)), "before the start day: last month's period");
+    assert_eq!(month(date(2027, 2, 28), 31), (date(2027, 2, 28), date(2027, 3, 30)));
+    assert_eq!(month(date(2027, 3, 1), 31), (date(2027, 2, 28), date(2027, 3, 30)));
+}
+
+#[test]
+fn a_submission_that_fails_with_a_server_error_or_no_answer_is_never_sent_again() {
+    // The mock answers the next submission normally, so a resend would end in Done.
+    let failures = [ApiError::Server { status: 502, message: "Bad gateway".into() }, ApiError::NoAnswer("the answer took too long".into())];
+    for failure in failures {
+        let mut fixture = fixture();
+        fixture.api.fail_next_submission(failure.clone());
+        let session = &mut fixture.session;
+        session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+        draft(session, json!({"prompt": "x", "width": 512, "height": 512}));
+        session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+        run_queue(session);
+        let JobState::Failed { error } = &session.jobs()[0].state else {
+            panic!("{failure:?}: expected a failure, got {:?}", session.jobs()[0].state)
+        };
+        assert!(error.contains("charged"), "the reason warns that it may have cost credits: {error}");
+    }
+    // A failure while connecting reached nobody: that one waits for another try (seconds later).
+    let mut fixture = fixture();
+    fixture.api.fail_next_submission(ApiError::Network("the connection was refused".into()));
+    let session = &mut fixture.session;
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": "x", "width": 512, "height": 512}));
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    for _ in 0..20 {
+        session.step_runner();
+        session.pump();
+    }
+    assert_eq!(session.jobs()[0].state, JobState::Queued, "queued for another try, not failed");
 }
 
 #[test]
@@ -485,8 +560,8 @@ fn a_watch_folder_takes_a_file_dropped_right_after_it_was_added_but_not_older_on
     let mut fixture = fixture();
     let folder = fixture.dir.join("watched");
     std::fs::create_dir_all(&folder).unwrap();
-    // The scan goes by name and size; the job reads the file only when it runs.
-    let picture = b"a picture".to_vec();
+    // Only whole pictures count (the header must decode).
+    let picture = png();
     std::fs::write(folder.join("old.png"), &picture).unwrap();
     std::thread::sleep(Duration::from_millis(20));
     let session = &mut fixture.session;
@@ -502,6 +577,171 @@ fn a_watch_folder_takes_a_file_dropped_right_after_it_was_added_but_not_older_on
     let inputs: Vec<String> = jobs.iter().map(|job| serde_json::to_string(&job.request).unwrap()).collect();
     assert_eq!(jobs.len(), 1, "one job, for the new file only: {inputs:?}");
     assert!(inputs[0].contains("new.png"), "{inputs:?}");
+}
+
+/// A small real PNG: watch folders report only files that decode as pictures.
+fn png() -> Vec<u8> {
+    superimage_library::encode_png(&superimage_library::Rgba { width: 2, height: 2, pixels: vec![200; 16] }).unwrap()
+}
+
+/// Steps the runner and pumps until `done` holds.
+fn step_until(session: &mut Session, what: &str, done: impl Fn(&Session) -> bool) {
+    for _ in 0..300 {
+        session.step_runner();
+        session.pump();
+        if done(session) {
+            return;
+        }
+    }
+    panic!("{what} did not happen: {:?}", session.jobs().iter().map(|job| job.state.clone()).collect::<Vec<_>>());
+}
+
+fn library_total(session: &Session) -> u64 {
+    session.library().search(&LibraryQuery::default()).unwrap().total
+}
+
+#[test]
+fn a_watch_folder_can_deliver_only_to_its_output_folder_and_move_the_original_away() {
+    let mut fixture = fixture();
+    let watched = fixture.dir.join("watched");
+    // Inside the watched tree: it must never be watched itself.
+    let output = watched.join("results");
+    std::fs::create_dir_all(watched.join("sub")).unwrap();
+    let session = &mut fixture.session;
+    let params = json!({
+        "path": watched.to_string_lossy(), "tool": "upscale", "settings": {"factor": 2.0},
+        "output": output.to_string_lossy(), "library": false, "template": "{name}_{tool}", "original": "processed", "subfolders": true,
+    });
+    session.execute(c::WATCH_ADD, &params).unwrap();
+    let before = library_total(session);
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(watched.join("sub").join("photo.png"), png()).unwrap();
+    step_until(session, "the watch folder job", |session| session.jobs().len() == 1 && session.jobs()[0].state.is_finished());
+    let job = session.jobs().remove(0);
+    assert!(matches!(&job.state, JobState::Done { images, text: Some(_) } if images.is_empty()), "{:?}", job.state);
+    assert!(output.join("photo_upscaled.png").is_file(), "the result is named by the template");
+    assert!(!watched.join("sub").join("photo.png").exists(), "the original moved away");
+    assert!(watched.join("processed").join("sub").join("photo.png").is_file(), "into processed/, keeping its subfolder");
+    assert_eq!(library_total(session), before, "nothing went into the library");
+    // Neither the result nor the moved original comes back as a new picture.
+    for _ in 0..6 {
+        session.step_runner();
+        session.pump();
+    }
+    assert_eq!(session.jobs().len(), 1);
+}
+
+#[test]
+fn a_watch_folder_can_deliver_to_the_library_and_a_folder_and_leave_the_original() {
+    let mut fixture = fixture();
+    let watched = fixture.dir.join("in");
+    let output = fixture.dir.join("out");
+    std::fs::create_dir_all(watched.join("sub")).unwrap();
+    let session = &mut fixture.session;
+    let params = json!({"path": watched.to_string_lossy(), "tool": "removeBackground", "output": output.to_string_lossy(), "template": "web-{name}"});
+    session.execute(c::WATCH_ADD, &params).unwrap();
+    let before = library_total(session);
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(watched.join("shoe.jpg.part"), png()).unwrap();
+    std::fs::write(watched.join("sub").join("ignored.png"), png()).unwrap();
+    std::fs::write(watched.join("shoe.png"), png()).unwrap();
+    step_until(session, "the watch folder job", |session| session.jobs().iter().any(|job| job.state.is_finished()));
+    for _ in 0..6 {
+        session.step_runner();
+        session.pump();
+    }
+    let jobs = session.jobs();
+    assert_eq!(jobs.len(), 1, "a temporary name and a subfolder (subfolders off) do not count");
+    assert!(output.join("web-shoe.png").is_file(), "the prefix template names the copy");
+    assert_eq!(library_total(session), before + 1, "and the library has it too");
+    assert!(watched.join("shoe.png").is_file(), "the original stays");
+}
+
+#[test]
+fn a_watch_folder_can_send_the_original_to_the_recycle_bin_once_the_result_is_in() {
+    let mut fixture = fixture();
+    let watched = fixture.dir.join("watched");
+    // A recycle bin of the test's own: the real one belongs to the person running the tests.
+    let bin = fixture.dir.join("recycled");
+    std::fs::create_dir_all(&watched).unwrap();
+    let session = &mut fixture.session;
+    session.library().set_recycle_dir(Some(bin.clone()));
+    session.execute(c::WATCH_ADD, &json!({"path": watched.to_string_lossy(), "tool": "upscale", "original": "recycleBin"})).unwrap();
+    let before = library_total(session);
+    std::thread::sleep(Duration::from_millis(20));
+    std::fs::write(watched.join("scan.png"), png()).unwrap();
+    step_until(session, "the watch folder job", |session| session.jobs().iter().any(|job| job.state.is_finished()));
+    assert_eq!(library_total(session), before + 1, "the result is in the library");
+    assert!(!watched.join("scan.png").exists(), "the original left the folder");
+    let recycled: Vec<_> = std::fs::read_dir(&bin).unwrap().filter_map(Result::ok).map(|entry| entry.file_name()).collect();
+    assert_eq!(recycled.len(), 1, "it is in the recycle bin, not deleted: {recycled:?}");
+}
+
+/// The real watcher: its own thread, the system's change events and the settle step.
+#[test]
+fn the_background_watcher_reports_a_finished_picture_once_and_skips_a_partial_one() {
+    let dir = temp_dir();
+    let watched = dir.join("watched");
+    std::fs::create_dir_all(&watched).unwrap();
+    let api = Arc::new(MockApi::new());
+    let services = Services { background: true, ..services(&dir, api, Arc::new(MockClaude::default())) };
+    let mut session = Session::open(services);
+    session.execute(c::PROFILE_ADD, &json!({"name": "Test", "key": "sk-test-123456"})).unwrap();
+    session.execute(c::WATCH_ADD, &json!({"path": watched.to_string_lossy(), "tool": "removeBackground"})).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    // Half a picture under its final name never counts; a download's temporary name neither.
+    let whole = png();
+    std::fs::write(watched.join("half.png"), &whole[..whole.len() / 2]).unwrap();
+    std::fs::write(watched.join("photo.png.part"), &whole).unwrap();
+    std::fs::rename(watched.join("photo.png.part"), watched.join("photo.png")).unwrap();
+    let start = Instant::now();
+    while session.jobs().is_empty() && start.elapsed() < Duration::from_secs(15) {
+        session.pump();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Some time more: nothing is reported twice.
+    let settle_until = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < settle_until {
+        session.pump();
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let inputs: Vec<String> = session.jobs().iter().map(|job| serde_json::to_string(&job.request).unwrap()).collect();
+    assert_eq!(inputs.len(), 1, "one job: {inputs:?}");
+    assert!(inputs[0].contains("photo.png") && !inputs[0].contains(".part"), "the renamed file, by its new name: {inputs:?}");
+    session.shutdown();
+    drop(session);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watch_folders_refuse_settings_that_would_lose_or_loop_results() {
+    let mut fixture = fixture();
+    let watched = fixture.dir.join("watched");
+    let other = fixture.dir.join("other");
+    std::fs::create_dir_all(&watched).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let session = &mut fixture.session;
+    let path = watched.to_string_lossy().into_owned();
+    let into_itself = session.execute(c::WATCH_ADD, &json!({"path": path, "tool": "upscale", "output": path})).unwrap_err();
+    assert_eq!(into_itself.code(), "FAILED", "results in the watched folder would be processed again");
+    let nowhere = session.execute(c::WATCH_ADD, &json!({"path": path, "tool": "upscale", "library": false})).unwrap_err();
+    assert_eq!(nowhere.code(), "FAILED", "a result needs somewhere to go");
+    let relative = session.execute(c::WATCH_ADD, &json!({"path": "relative/folder", "tool": "upscale"})).unwrap_err();
+    assert_eq!(relative.code(), "BAD_PARAM");
+    let added = session.execute(c::WATCH_ADD, &json!({"path": path, "tool": "upscale"})).unwrap();
+    let id = added["id"].as_str().unwrap().to_owned();
+    let twice = session.execute(c::WATCH_ADD, &json!({"path": path, "tool": "upscale"})).unwrap_err();
+    assert_eq!(twice.code(), "FAILED", "one folder, one watch");
+    let second = session.execute(c::WATCH_ADD, &json!({"path": other.to_string_lossy(), "tool": "upscale"})).unwrap();
+    let loops = session.execute(c::WATCH_UPDATE, &json!({"id": second["id"], "output": path})).unwrap_err();
+    assert_eq!(loops.code(), "FAILED", "another watch folder would pick the results up");
+    session.execute(c::WATCH_UPDATE, &json!({"id": id, "enabled": false, "poll": true, "pollSecs": 1000})).unwrap();
+    let folder = session.settings().watch_folders.iter().find(|folder| folder.id == id).cloned().unwrap();
+    assert!(!folder.enabled && folder.poll);
+    assert_eq!(folder.poll_secs, *superimage_core::settings::WatchFolder::POLL_RANGE.end(), "the interval is kept in range");
+    let listed = session.execute(c::WATCH_LIST, &Value::Null).unwrap();
+    assert_eq!(listed.as_array().map(Vec::len), Some(2));
+    session.execute(c::WATCH_RESCAN, &Value::Null).unwrap();
 }
 
 #[test]
@@ -539,6 +779,39 @@ fn what_claude_costs_adds_up_over_the_session() {
     session.execute(c::CLAUDE_IDEAS, &json!({"idea": "fox again"})).unwrap();
     settle(session);
     assert!((session.claude().cost_usd - 0.015).abs() < 1e-9, "the second adds to the first");
+}
+
+#[test]
+fn what_claude_costs_is_booked_to_the_feature_that_asked() {
+    let mut fixture = fixture();
+    let answer = |structured: Value, cost: f64| superimage_claude::ClaudeResponse {
+        structured: Some(structured),
+        cost_usd: cost,
+        ..superimage_claude::ClaudeResponse::default()
+    };
+    let ideas = json!({"prompts": [{"title": "Fox", "prompt": "a fox", "negativePrompt": ""}]});
+    fixture.claude.push(Ok(answer(ideas.clone(), 0.012)));
+    fixture.claude.push(Ok(answer(ideas, 0.003)));
+    fixture.claude.push(Ok(answer(json!({"text": "a fox in the snow"}), 0.002)));
+    let session = &mut fixture.session;
+    assert!(session.claude().by_feature.is_empty(), "nothing is booked before Claude answers");
+    session.execute(c::CLAUDE_IDEAS, &json!({"idea": "fox"})).unwrap();
+    settle(session);
+    session.execute(c::CLAUDE_IDEAS, &json!({"idea": "fox again"})).unwrap();
+    settle(session);
+    session.execute(c::DRAFT_SET, &json!({"prompt": "ein Fuchs im Schnee"})).unwrap();
+    session.execute(c::CLAUDE_TRANSLATE, &json!({})).unwrap();
+    settle(session);
+
+    let booked: Vec<(superimage_core::ClaudeTask, u32)> = session.claude().by_feature.iter().map(|spend| (spend.task, spend.answers)).collect();
+    assert_eq!(
+        booked,
+        vec![(superimage_core::ClaudeTask::Ideas, 2), (superimage_core::ClaudeTask::Translate, 1)],
+        "each answer lands on its feature, in the features' order"
+    );
+    let features: f64 = session.claude().by_feature.iter().map(|spend| spend.cost_usd).sum();
+    assert!((features - session.claude().cost_usd).abs() < 1e-9, "the features add up to the session total");
+    assert!((session.claude().by_feature[0].cost_usd - 0.015).abs() < 1e-9);
 }
 
 #[test]
@@ -583,6 +856,126 @@ fn library_commands_rate_tag_and_find_images() {
     assert_eq!(none.total, 0);
 }
 
+/// Generates `count` images with `prompt` through the mock and returns their library ids.
+fn generate(session: &mut Session, prompt: &str, count: u32) -> Vec<superimage_core::ImageId> {
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": prompt, "width": 512, "height": 512, "count": count}));
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    run_queue(session);
+    let JobState::Done { images, .. } = session.jobs().pop().unwrap().state else { panic!("the job did not finish") };
+    images
+}
+
+/// The finished outcome of the task a command answered with.
+fn task_result(session: &mut Session, answer: &Value) -> Result<Value, String> {
+    let id = superimage_engine::TaskId(answer["task"].as_u64().expect("the command starts a task"));
+    session.wait_task(id, Duration::from_secs(10)).expect("the task finishes")
+}
+
+fn paths_of(result: &Value) -> Vec<PathBuf> {
+    result["paths"].as_array().unwrap().iter().map(|path| PathBuf::from(path.as_str().unwrap())).collect()
+}
+
+fn files_in(dir: &std::path::Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().path()).collect();
+    files.sort();
+    files
+}
+
+#[test]
+fn saving_to_a_folder_twice_overwrites_nothing_and_remembers_the_folder() {
+    let mut fixture = fixture();
+    let out = fixture.dir.join("saved");
+    let session = &mut fixture.session;
+    let ids = generate(session, "a lighthouse at dusk", 2);
+    let ids_json: Vec<i64> = ids.iter().map(|id| id.0).collect();
+
+    let answer = session.execute(c::LIBRARY_SAVE_TO, &json!({"ids": ids_json, "folder": out})).unwrap();
+    let first = paths_of(&task_result(session, &answer).unwrap());
+    assert_eq!(first.len(), ids.len());
+    let first_bytes: Vec<Vec<u8>> = first.iter().map(|path| std::fs::read(path).unwrap()).collect();
+    let default_name = first[0].file_name().unwrap().to_string_lossy().into_owned();
+    assert!(default_name.starts_with("a lighthouse at dusk_") && default_name.ends_with("_001.png"), "the default template: {default_name}");
+    assert_eq!(session.settings().export.recent_folders.first().map(PathBuf::from), Some(out.clone()), "remembered");
+
+    // The selection is used when no ids are given; a template given here wins over the settings.
+    session.execute(c::LIBRARY_SELECT, &json!({"ids": ids_json})).unwrap();
+    let answer = session.execute(c::LIBRARY_SAVE_TO, &json!({"folder": out, "template": "{prompt}_{date}_{n}"})).unwrap();
+    let second = paths_of(&task_result(session, &answer).unwrap());
+    assert_eq!(second.len(), ids.len());
+    assert!(second.iter().all(|path| !first.contains(path)), "new names: {second:?}");
+    assert_eq!(files_in(&out).len(), first.len() + second.len());
+    for (path, bytes) in first.iter().zip(&first_bytes) {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes, "{} changed", path.display());
+    }
+    assert_eq!(session.settings().export.recent_folders.len(), 1, "the same folder is listed once");
+
+    let custom = session.execute(c::LIBRARY_SAVE_TO, &json!({"ids": [ids_json[0]], "folder": out, "template": "{model}-{w}x{h}-{n}"})).unwrap();
+    let custom = paths_of(&task_result(session, &custom).unwrap());
+    let image = session.library().get(ids[0]).unwrap().unwrap();
+    assert_eq!(custom[0].file_name().unwrap().to_string_lossy(), format!("Mock General-{}x{}-001.png", image.width, image.height));
+}
+
+#[test]
+fn saving_refuses_folders_it_cannot_place_and_reports_what_it_could_not_save() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    let id = generate(session, "a fox", 1)[0];
+    for folder in [json!(null), json!(""), json!("relative/out"), json!(7)] {
+        let refused = session.execute(c::LIBRARY_SAVE_TO, &json!({"ids": [id.0], "folder": folder})).unwrap_err();
+        assert_eq!(refused.code(), "BAD_PARAM", "{folder}");
+    }
+    let blocker = fixture.dir.join("a file");
+    std::fs::write(&blocker, b"x").unwrap();
+    let answer = session.execute(c::LIBRARY_SAVE_TO, &json!({"ids": [id.0], "folder": blocker.join("inside")})).unwrap();
+    assert!(task_result(session, &answer).is_err(), "a folder that cannot be made fails the task");
+    let answer = session.execute(c::LIBRARY_SAVE_TO, &json!({"ids": [999_999], "folder": fixture.dir.join("empty")})).unwrap();
+    assert!(task_result(session, &answer).is_err(), "nothing saved is a failure");
+    assert!(session.settings().export.recent_folders.is_empty(), "failed saves are not remembered");
+}
+
+#[test]
+fn cloud_downloads_go_to_a_folder_by_template_or_into_the_library() {
+    let mut fixture = fixture();
+    let out = fixture.dir.join("downloads");
+    let session = &mut fixture.session;
+    let ids = generate(session, "a red fox in snow", 2);
+    let remote: Vec<String> = session.library().get_many(&ids).unwrap().iter().map(|image| image.remote_id.clone().unwrap().0).collect();
+    // One is no longer in the library: it has to come from the gallery.
+    session.execute(c::LIBRARY_DELETE, &json!({"ids": [ids[1].0]})).unwrap();
+
+    let answer = session.execute(c::CLOUD_DOWNLOAD, &json!({"ids": remote, "folder": out, "template": "{prompt}-{id}-{n}"})).unwrap();
+    let result = task_result(session, &answer).unwrap();
+    let paths = paths_of(&result);
+    assert_eq!(paths.len(), 2, "{result}");
+    assert_eq!(files_in(&out).len(), 2);
+    for (n, (path, remote)) in paths.iter().zip(&remote).enumerate() {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(name, format!("a red fox in snow-{remote}-{:03}.png", n + 1));
+    }
+    assert!(session.library().by_remote_id(&remote[1].as_str().into()).unwrap().is_none(), "a folder download leaves the library alone");
+    assert_eq!(session.settings().export.recent_folders.first().map(PathBuf::from), Some(out.clone()));
+
+    // Into the folder again and into the library: nothing overwritten, the missing one imported.
+    let answer = session.execute(c::CLOUD_DOWNLOAD, &json!({"ids": remote, "folder": out, "toLibrary": true})).unwrap();
+    let result = task_result(session, &answer).unwrap();
+    assert_eq!(paths_of(&result).len(), 2);
+    assert_eq!(files_in(&out).len(), 4);
+    assert_eq!(result["imported"].as_array().unwrap().len(), 1, "{result}");
+    assert_eq!(result["skipped"], 1, "the one still in the library");
+    assert!(session.library().by_remote_id(&remote[1].as_str().into()).unwrap().is_some());
+
+    // Without a folder it imports, like cloud.import.
+    let video = fixture.api.seed_video("a waterfall");
+    let session = &mut fixture.session;
+    let answer = session.execute(c::CLOUD_DOWNLOAD, &json!({"ids": video.0})).unwrap();
+    task_result(session, &answer).unwrap();
+    assert!(session.library().by_remote_id(&video).unwrap().is_some());
+
+    let refused = session.execute(c::CLOUD_DOWNLOAD, &json!({"ids": remote, "toLibrary": false})).unwrap_err();
+    assert_eq!(refused.code(), "BAD_PARAM", "neither a folder nor the library");
+}
+
 /// Every command against hostile parameters: errors are fine, panics are not.
 #[test]
 fn no_command_panics_on_hostile_parameters() {
@@ -595,6 +988,10 @@ fn no_command_panics_on_hostile_parameters() {
         json!({"id": u64::MAX, "ids": [i64::MIN], "image": "../../etc/passwd", "model": "\u{0}", "rating": 99, "count": -5}),
         json!({"prompt": 5, "width": f64::MAX, "patch": {"generation": {"pollSecs": "x"}}, "tool": "nope", "slot": "img2img", "image": "ftp://x"}),
         json!({"story": "", "goal": "", "idea": "", "message": "", "name": "", "path": "", "values": 7, "mode": "sideways"}),
+        // Relative and empty folders are refused, so nothing is written where the tests run.
+        json!({"ids": [1, "x", null], "folder": "relative/out", "template": "{{{", "toLibrary": "yes"}),
+        json!({"ids": "a,,b", "folder": "", "template": 5, "toLibrary": false}),
+        json!({"ids": {"nested": true}, "folder": "..\\..\\up", "template": "\u{0}{n}"}),
     ];
     let ids: Vec<&str> = superimage_engine::command_catalog().iter().map(|spec| spec.id).collect();
     for id in ids {

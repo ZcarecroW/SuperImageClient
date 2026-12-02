@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 pub mod app;
+pub mod fx;
+pub mod gallery;
 pub mod i18n;
 pub mod icons;
 pub mod images;

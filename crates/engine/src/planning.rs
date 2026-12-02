@@ -27,6 +27,10 @@ pub struct Plan {
     pub estimate: Estimate,
     /// Things worth knowing that do not stop the plan ("3 models don't offer this size; adapted").
     pub warnings: Vec<String>,
+    /// That the model renders fewer images per request, so the plan was split. Answers carry it
+    /// with the warnings; the window shows it in the form already, so it is not a toast.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
@@ -168,7 +172,7 @@ pub fn plan(draft: &Draft, context: &PlanContext<'_>) -> Result<Plan, PlanError>
     let before = plan.jobs.len();
     plan.jobs = split_by_limit(std::mem::take(&mut plan.jobs), context.catalog);
     if plan.jobs.len() > before {
-        plan.warnings.push(format!(
+        plan.split_note = Some(format!(
             "{} renders at most {} images per request, so this is sent as several requests.",
             model.title,
             context.catalog.max_images(model)
@@ -273,6 +277,7 @@ pub fn tool_job(
         params: json!({"tool": tool, "settings": settings, "prompt": prompt, "title": title}),
         attempts: 0,
         profile_id: profile_id.to_owned(),
+        timing: Default::default(),
     }
 }
 
@@ -406,6 +411,7 @@ fn job_for(
         }),
         attempts: 0,
         profile_id: context.profile_id.to_owned(),
+        timing: Default::default(),
     })
 }
 

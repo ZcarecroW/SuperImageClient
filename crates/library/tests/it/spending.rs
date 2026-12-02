@@ -49,6 +49,40 @@ fn usage_groups_by_local_day_with_the_utc_offset() {
 }
 
 #[test]
+fn usage_splits_each_day_by_model_and_the_cells_add_up_to_the_day() {
+    let library = Fixture::fresh();
+    let spend = |at: i64, kind: &str, model: &str, credits: f64, gems: f64, images: u32| {
+        let event = SpendEvent { at, profile_id: "p1".into(), kind: kind.into(), model_title: model.into(), credits, gems, images };
+        library.record_spend(&event).unwrap();
+    };
+    spend(utc(10, 9, 0), "generate", "Fluxy", 6.0, 0.0, 2);
+    spend(utc(10, 10, 0), "generate", "Fluxy", 4.0, 0.0, 1);
+    spend(utc(10, 11, 0), "generate", "Sdxl", 12.0, 0.0, 4);
+    spend(utc(10, 12, 0), "upscale", " ", 3.0, 0.0, 1);
+    spend(utc(11, 9, 0), "gem", "Premium", 0.0, 8.0, 1);
+    let report = library.usage(utc(5, 0, 0), 0).unwrap();
+
+    let cells: Vec<(&str, &str, f64, u64)> =
+        report.by_day_model.iter().map(|row| (row.day.as_str(), row.model.as_str(), row.credits, row.jobs)).collect();
+    assert_eq!(
+        cells,
+        vec![
+            ("2026-03-10", "Sdxl", 12.0, 1),
+            ("2026-03-10", "Fluxy", 10.0, 2),
+            ("2026-03-10", "(no model)", 3.0, 1),
+            ("2026-03-11", "Premium", 0.0, 1),
+        ],
+        "by day, then the biggest spender first; a blank model is grouped as no model"
+    );
+    for day in &report.by_day {
+        let cells = report.by_day_model.iter().filter(|row| row.day == day.key);
+        let (credits, gems, images, jobs) =
+            cells.fold((0.0, 0.0, 0, 0), |sum, row| (sum.0 + row.credits, sum.1 + row.gems, sum.2 + row.images, sum.3 + row.jobs));
+        assert_eq!((credits, gems, images, jobs), (day.credits, day.gems, day.images, day.jobs), "the cells of {} add up to the day", day.key);
+    }
+}
+
+#[test]
 fn model_notes_count_uses_and_the_cache_keeps_the_last_value() {
     let library = Fixture::fresh();
     let model = RemoteId::from("m7");

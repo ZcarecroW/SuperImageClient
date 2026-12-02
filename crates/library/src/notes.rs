@@ -1,7 +1,7 @@
 //! Model notes, spending records and the small key-value cache.
 
 use rusqlite::{OptionalExtension, Row, params};
-use superimage_core::library::{ModelNote, SpendEvent, UsageReport, UsageRow};
+use superimage_core::library::{DayModelRow, ModelNote, SpendEvent, UsageReport, UsageRow};
 use superimage_core::{Cost, RemoteId, now_millis};
 
 use crate::{Library, LibraryError};
@@ -30,6 +30,18 @@ fn usage_from_row(row: &Row<'_>) -> rusqlite::Result<UsageRow> {
         gems: row.get(2)?,
         images: u64::try_from(row.get::<_, Option<i64>>(3)?.unwrap_or(0)).unwrap_or(0),
         jobs: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
+    })
+}
+
+/// A row of `SELECT day, model, total(credits), total(gems), sum(images), count(*)`.
+fn day_model_from_row(row: &Row<'_>) -> rusqlite::Result<DayModelRow> {
+    Ok(DayModelRow {
+        day: row.get(0)?,
+        model: row.get(1)?,
+        credits: row.get(2)?,
+        gems: row.get(3)?,
+        images: u64::try_from(row.get::<_, Option<i64>>(4)?.unwrap_or(0)).unwrap_or(0),
+        jobs: u64::try_from(row.get::<_, i64>(5)?).unwrap_or(0),
     })
 }
 
@@ -112,7 +124,13 @@ impl Library {
         let total = single("total", since)?;
         let today_key = chrono::DateTime::from_timestamp_millis(now + offset_ms).map(|day| day.format("%Y-%m-%d").to_string()).unwrap_or_default();
         let today = single(&today_key, start_of_today)?;
-        Ok(UsageReport { by_day, by_model, by_kind, total, today })
+        let by_day_model = {
+            let sql =
+                format!("SELECT {local_day}, {model}, {sums} FROM spend_events WHERE at >= ?1 GROUP BY 1, 2 ORDER BY 1 ASC, 3 DESC, 4 DESC, 2 ASC");
+            let mut statement = conn.prepare(&sql)?;
+            statement.query_map([since], day_model_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        Ok(UsageReport { by_day, by_model, by_kind, total, today, by_day_model })
     }
 
     /// Total spent since `since` (Unix ms), optionally for one profile.

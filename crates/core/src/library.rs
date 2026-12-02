@@ -249,6 +249,20 @@ pub struct UsageRow {
     pub jobs: u64,
 }
 
+/// Spending of one model on one day (the Usage page stacks a day's bar by model).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct DayModelRow {
+    /// The local day, "2026-12-01".
+    pub day: String,
+    /// The model's title, "(no model)" for tools and other spending without one.
+    pub model: String,
+    pub credits: f64,
+    pub gems: f64,
+    pub images: u64,
+    pub jobs: u64,
+}
+
 /// What `stats.usage` answers.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -258,6 +272,8 @@ pub struct UsageReport {
     pub by_kind: Vec<UsageRow>,
     pub total: UsageRow,
     pub today: UsageRow,
+    /// Every (day, model) pair with spending, by day, then biggest first.
+    pub by_day_model: Vec<DayModelRow>,
 }
 
 /// Normalises a user-typed tag: trimmed, lower case, inner whitespace collapsed, at most 48 chars.

@@ -29,12 +29,15 @@ pub(crate) enum Event {
         result: Result<TaskOutput, String>,
     },
     Stream(StreamEvent),
-    /// A Claude request finished and cost this much (US dollars, as the CLI reports it).
-    ClaudeSpent(f64),
+    /// A Claude request finished and cost this much (US dollars, as the CLI reports it), for
+    /// this feature when it ran in a feature's task.
+    ClaudeSpent(f64, Option<superimage_core::ClaudeTask>),
     WatchFound {
         folder: String,
         path: PathBuf,
     },
+    /// Something for the user from a worker thread (a watch folder's problem).
+    Notice(Notice),
     /// The API refused more than `max_images` per request for this model.
     ModelLimit {
         model: RemoteId,

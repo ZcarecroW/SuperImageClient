@@ -1,9 +1,12 @@
 //! Integration tests of the library: real files in a temporary folder and a real SQLite database.
 //! Every test makes its own folder, and removes it when it ends (also when it fails).
 
+mod disk_cache;
 mod edits;
 mod export;
+mod saving;
 mod search;
+mod seen;
 mod spending;
 mod store;
 

@@ -33,7 +33,12 @@ struct Submission<'a> {
     video: bool,
     /// `previousBatchId`: like the real API, the new pictures join that batch.
     chain: Option<&'a RemoteId>,
+    /// `folderId`: the cloud folder the new pictures go into (`0`: none).
+    folder: Option<&'a RemoteId>,
 }
+
+/// Pictures outside folders that a listing without `folderId` shows (the real API's quirk).
+const OUTSIDE_FOLDERS_LISTED: usize = 10;
 
 #[derive(Default)]
 struct Batch {
@@ -69,7 +74,13 @@ struct State {
 pub struct MockApi {
     state: Mutex<State>,
     models: Vec<Model>,
+    /// Makes the bytes a download returns from its URL (default: [`MOCK_PNG`]). Snapshots use
+    /// it to show real-looking pictures.
+    pictures: Mutex<Option<PictureMaker>>,
 }
+
+/// Turns a download URL into image bytes (see [`MockApi::set_pictures`]).
+pub type PictureMaker = Box<dyn Fn(&str) -> Vec<u8> + Send + Sync>;
 
 impl Default for MockApi {
     fn default() -> Self {
@@ -112,7 +123,7 @@ impl MockApi {
             polls_needed: 1,
             ..State::default()
         };
-        Self { state: Mutex::new(state), models }
+        Self { state: Mutex::new(state), models, pictures: Mutex::new(None) }
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
@@ -123,6 +134,13 @@ impl MockApi {
     }
 
     /// How many polls a batch reports "generating" before it completes.
+    /// Downloads return `make(url)` instead of the 1×1 PNG.
+    pub fn set_pictures(&self, make: PictureMaker) {
+        if let Ok(mut pictures) = self.pictures.lock() {
+            *pictures = Some(make);
+        }
+    }
+
     pub fn set_polls_needed(&self, polls: u32) {
         self.with(|state| state.polls_needed = polls);
     }
@@ -167,6 +185,43 @@ impl MockApi {
         })
     }
 
+    /// A finished picture in the gallery, in `folder` (or outside folders), as if made earlier on
+    /// supermachine.art; returns its id.
+    pub fn seed_image(&self, folder: Option<&RemoteId>, prompt: &str) -> RemoteId {
+        self.with(|state| {
+            let batch_id = RemoteId(format!("batch-{}", state.next));
+            let id = RemoteId(format!("img-{}", state.next));
+            state.next += 1;
+            let image = RemoteImage {
+                id: id.clone(),
+                batch_id: batch_id.clone(),
+                url: Some(format!("https://mock.invalid/{id}.png")),
+                status: RemoteStatus::Completed,
+                prompt: prompt.to_owned(),
+                model: "mock-general".into(),
+                width: 512,
+                height: 512,
+                seed: Some(state.next),
+                folder_id: folder.cloned(),
+                created_at: "2026-11-30T12:00:00Z".into(),
+                ..RemoteImage::default()
+            };
+            state.batches.insert(batch_id, Batch { images: vec![image], polls_left: 0, fail: None, video: false });
+            id
+        })
+    }
+
+    /// How many pictures `folder` holds now.
+    fn count_in(state: &State, folder: &RemoteId) -> u64 {
+        state
+            .batches
+            .values()
+            .filter(|batch| !batch.video)
+            .flat_map(|batch| &batch.images)
+            .filter(|image| image.folder_id.as_ref() == Some(folder))
+            .count() as u64
+    }
+
     pub fn set_balance(&self, credits: f64, gems: f64) {
         self.with(|state| {
             state.account.credits = credits;
@@ -184,7 +239,8 @@ impl MockApi {
     }
 
     fn submit(&self, submission: Submission<'_>) -> Result<Submitted, ApiError> {
-        let Submission { kind, detail, count, credits, gems, prompt, model, video, chain } = submission;
+        let Submission { kind, detail, count, credits, gems, prompt, model, video, chain, folder } = submission;
+        let folder = folder.filter(|folder| !folder.is_empty() && folder.as_str() != "0").cloned();
         self.with(|state| {
             Self::require_key(state)?;
             state.calls.push((kind.to_owned(), detail.to_owned()));
@@ -216,6 +272,7 @@ impl MockApi {
                     width: 512,
                     height: 512,
                     seed: Some(state.next),
+                    folder_id: folder.clone(),
                     created_at: "2026-12-01T00:00:00Z".into(),
                     ..RemoteImage::default()
                 });
@@ -269,21 +326,43 @@ impl MockApi {
                 batch.polls_left -= 1;
                 return batch.images.iter().map(|image| RemoteImage { url: None, ..image.clone() }).collect();
             }
-            batch
-                .images
-                .iter()
-                .map(|image| match &batch.fail {
-                    Some(reason) => RemoteImage { status: RemoteStatus::Failed, url: None, error: Some(reason.clone()), ..image.clone() },
-                    None => RemoteImage { status: RemoteStatus::Completed, ..image.clone() },
-                })
-                .collect()
+            batch.images.iter().map(|image| batch.as_listed(image)).collect()
         })
+    }
+}
+
+impl Batch {
+    /// An image as the gallery shows it now: generating while polls are left, then finished.
+    fn as_listed(&self, image: &RemoteImage) -> RemoteImage {
+        if self.polls_left > 0 {
+            return RemoteImage { url: None, ..image.clone() };
+        }
+        match &self.fail {
+            Some(reason) => RemoteImage { status: RemoteStatus::Failed, url: None, error: Some(reason.clone()), ..image.clone() },
+            None => RemoteImage { status: RemoteStatus::Completed, ..image.clone() },
+        }
     }
 }
 
 fn page<T>(items: Vec<T>) -> Page<T> {
     let total = items.len() as u64;
     Page { items, pagination: Pagination { page: 1, per_page: 20, total_items: total, total_pages: Some(1), has_more: None } }
+}
+
+/// Page `page` (1-based) of `items`, `per_page` at a time (20 when 0), like the gallery listing.
+fn paged<T>(items: Vec<T>, page: u32, per_page: u32) -> Page<T> {
+    let per_page = if per_page == 0 { 20 } else { per_page.min(100) };
+    let page = page.max(1);
+    let total = items.len() as u64;
+    let pages = u32::try_from(total.div_ceil(u64::from(per_page))).unwrap_or(u32::MAX).max(1);
+    let start = ((page - 1) as usize).saturating_mul(per_page as usize);
+    let items: Vec<T> = items.into_iter().skip(start).take(per_page as usize).collect();
+    Page { items, pagination: Pagination { page, per_page, total_items: total, total_pages: Some(pages), has_more: None } }
+}
+
+/// The number in a mock id (`img-12`), for newest-first order.
+fn serial(id: &RemoteId) -> u64 {
+    id.as_str().rsplit('-').next().and_then(|digits| digits.parse().ok()).unwrap_or(0)
 }
 
 impl Api for MockApi {
@@ -389,6 +468,7 @@ impl Api for MockApi {
             model: &model.slug,
             video: false,
             chain: request.previous_batch_id.as_ref(),
+            folder: request.folder_id.as_ref(),
         })
     }
     fn dry_run(&self, request: &ClassicRequest) -> Result<DryRun, ApiError> {
@@ -423,6 +503,7 @@ impl Api for MockApi {
             model: &model.slug,
             video,
             chain: None,
+            folder: request.folder_id.as_ref(),
         })
     }
     fn tool(&self, request: &ToolRequest) -> Result<Submitted, ApiError> {
@@ -446,6 +527,7 @@ impl Api for MockApi {
             model: "",
             video: false,
             chain: None,
+            folder: request.folder_id.as_ref(),
         })?;
         submitted.tool = Some(name);
         submitted.credits_cost = Some(request.tool.cost());
@@ -465,26 +547,50 @@ impl Api for MockApi {
         self.with(|state| Self::require_key(state))?;
         match &query.batch_id {
             Some(batch) => Ok(page(self.poll(batch))),
-            None => Ok(page(
-                self.with(|state| state.batches.values().filter(|batch| !batch.video).flat_map(|batch| batch.images.iter().cloned()).collect()),
-            )),
+            // The gallery, newest first: one folder's pictures, or (like the real API) only the
+            // 10 newest pictures outside folders.
+            None => {
+                let mut images: Vec<RemoteImage> = self.with(|state| {
+                    state.calls.push(("images".into(), query.folder_id.as_ref().map(ToString::to_string).unwrap_or_default()));
+                    state
+                        .batches
+                        .values()
+                        .filter(|batch| !batch.video)
+                        .flat_map(|batch| batch.images.iter().map(|image| batch.as_listed(image)))
+                        .filter(|image| image.folder_id == query.folder_id)
+                        .collect()
+                });
+                images.sort_by_key(|image| std::cmp::Reverse(serial(&image.id)));
+                if query.folder_id.is_none() {
+                    images.truncate(OUTSIDE_FOLDERS_LISTED);
+                }
+                Ok(paged(images, query.page, query.per_page))
+            }
         }
     }
     fn image(&self, id: &RemoteId) -> Result<RemoteImage, ApiError> {
-        self.with(|state| state.batches.values().flat_map(|batch| batch.images.iter()).find(|image| &image.id == id).cloned())
-            .ok_or_else(|| ApiError::NotFound(format!("image {id}")))
+        self.with(|state| {
+            state.batches.values().find_map(|batch| batch.images.iter().find(|image| &image.id == id).map(|image| batch.as_listed(image)))
+        })
+        .ok_or_else(|| ApiError::NotFound(format!("image {id}")))
     }
     fn move_image(&self, id: &RemoteId, folder: Option<&RemoteId>) -> Result<(), ApiError> {
         self.with(|state| {
             state.calls.push(("move".into(), format!("{id}->{}", folder.map_or("0", RemoteId::as_str))));
-            if let Some(target) = folder.and_then(|folder| state.folders.iter_mut().find(|candidate| &candidate.id == folder)) {
-                target.image_count += 1;
+            let folder = folder.filter(|folder| !folder.is_empty() && folder.as_str() != "0").cloned();
+            for image in state.batches.values_mut().flat_map(|batch| batch.images.iter_mut()).filter(|image| &image.id == id) {
+                image.folder_id = folder.clone();
             }
         });
         Ok(())
     }
     fn delete_image(&self, id: &RemoteId) -> Result<(), ApiError> {
-        self.with(|state| state.calls.push(("deleteImage".into(), id.to_string())));
+        self.with(|state| {
+            state.calls.push(("deleteImage".into(), id.to_string()));
+            for batch in state.batches.values_mut() {
+                batch.images.retain(|image| &image.id != id);
+            }
+        });
         Ok(())
     }
     fn videos(&self, batch_id: Option<&RemoteId>, _page: u32) -> Result<Page<RemoteVideo>, ApiError> {
@@ -532,7 +638,7 @@ impl Api for MockApi {
     fn folders(&self, sort: FolderSort) -> Result<Vec<Folder>, ApiError> {
         let mut folders = self.with(|state| {
             state.calls.push(("folders".into(), format!("{sort:?}")));
-            state.folders.clone()
+            state.folders.iter().map(|folder| Folder { image_count: Self::count_in(state, &folder.id), ..folder.clone() }).collect::<Vec<_>>()
         });
         match sort {
             FolderSort::Newest => folders.reverse(),
@@ -544,10 +650,14 @@ impl Api for MockApi {
         Ok(folders)
     }
     fn folder(&self, id: &RemoteId) -> Result<Folder, ApiError> {
-        self.with(|state| state.folders.iter().find(|folder| &folder.id == id).cloned()).ok_or_else(|| ApiError::NotFound(format!("folder {id}")))
+        self.with(|state| {
+            state.folders.iter().find(|folder| &folder.id == id).map(|folder| Folder { image_count: Self::count_in(state, id), ..folder.clone() })
+        })
+        .ok_or_else(|| ApiError::NotFound(format!("folder {id}")))
     }
     fn create_folder(&self, name: &str) -> Result<Folder, ApiError> {
         Ok(self.with(|state| {
+            state.calls.push(("createFolder".into(), name.to_owned()));
             let folder = Folder { id: RemoteId(format!("folder-{}", state.next)), name: name.to_owned(), ..Folder::default() };
             state.next += 1;
             state.folders.push(folder.clone());
@@ -563,17 +673,33 @@ impl Api for MockApi {
             None => Err(ApiError::NotFound(format!("folder {id}"))),
         })
     }
-    fn delete_folder(&self, id: &RemoteId, _delete_images: bool) -> Result<(), ApiError> {
-        self.with(|state| state.folders.retain(|folder| &folder.id != id));
+    /// Like the real API: the pictures move outside folders, or are deleted with the folder.
+    fn delete_folder(&self, id: &RemoteId, delete_images: bool) -> Result<(), ApiError> {
+        self.with(|state| {
+            state.folders.retain(|folder| &folder.id != id);
+            for batch in state.batches.values_mut() {
+                if delete_images {
+                    batch.images.retain(|image| image.folder_id.as_ref() != Some(id));
+                } else {
+                    for image in batch.images.iter_mut().filter(|image| image.folder_id.as_ref() == Some(id)) {
+                        image.folder_id = None;
+                    }
+                }
+            }
+        });
         Ok(())
     }
     fn download(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, ApiError> {
         if !url.starts_with("https://") {
             return Err(ApiError::Network("only https downloads are allowed".into()));
         }
-        if (MOCK_PNG.len() as u64) > max_bytes {
+        let bytes = match self.pictures.lock() {
+            Ok(pictures) => pictures.as_ref().map_or_else(|| MOCK_PNG.to_vec(), |make| make(url)),
+            Err(_) => MOCK_PNG.to_vec(),
+        };
+        if (bytes.len() as u64) > max_bytes {
             return Err(ApiError::TooLarge(max_bytes));
         }
-        Ok(MOCK_PNG.to_vec())
+        Ok(bytes)
     }
 }

@@ -12,6 +12,7 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 pub mod catalog;
+mod cloud_folder;
 pub mod commands;
 mod events;
 mod history;
@@ -19,7 +20,10 @@ pub mod planning;
 mod runner;
 mod services;
 mod state;
+/// Cloud sync connections and the cache of cloud pictures.
+pub mod sync;
 mod tasks;
+mod watch;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -41,7 +45,7 @@ use history::History;
 pub use planning::Plan;
 use runner::{Runner, RunnerConfig, Shared};
 pub use services::{RealOptions, Services, library_database, real as real_services};
-pub use state::{ClaudeState, CloudState, DirectorState, Selection};
+pub use state::{ClaudeState, CloudState, DirectorState, FeatureSpend, Selection};
 use tasks::TaskOutput;
 pub use tasks::{TaskId, TaskKind, TaskRecord};
 
@@ -65,6 +69,9 @@ pub enum CommandError {
     /// A budget limit or the balance stops it.
     #[error("{0}")]
     Blocked(String),
+    /// Over the monthly limit: only the user, in the window, can let it through once.
+    #[error("{reason}")]
+    OverMonthlyLimit { command: &'static str, reason: String, cost: Cost },
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
@@ -80,6 +87,7 @@ impl CommandError {
             CommandError::BadParam { .. } => "BAD_PARAM",
             CommandError::NeedsConfirmation { .. } => "NEEDS_CONFIRMATION",
             CommandError::Blocked(_) => "BLOCKED",
+            CommandError::OverMonthlyLimit { .. } => "OVER_MONTHLY_LIMIT",
             CommandError::NotFound(_) => "NOT_FOUND",
             CommandError::Failed(_) => "FAILED",
         }
@@ -109,6 +117,8 @@ pub struct Session {
     next_task: u64,
     pub(crate) claude: ClaudeState,
     pub(crate) cloud: CloudState,
+    /// Cloud sync: statuses, the run in progress, the schedule.
+    pub(crate) sync: sync::SyncState,
     /// Counts account changes: pages that keep their own cloud state reset it when this moves.
     cloud_epoch: u64,
     notices: Vec<Notice>,
@@ -116,6 +126,11 @@ pub struct Session {
     /// Counts recorded spending: `spent` reads the library again only when this or the day moved.
     pub(crate) spend_revision: u64,
     spent_today: std::sync::Mutex<Option<SpentKey>>,
+    /// The user said "this time anyway" in the window for the spend that runs now: the monthly
+    /// limit lets it through. Only the window sets it, around one command (never MCP or CLI).
+    over_limit_once: bool,
+    /// The month warning given last: (start of the budget month, level in %).
+    month_warned: (i64, u8),
     library_revision: u64,
     last_library_check: Option<Instant>,
     latest_library_id: Option<ImageId>,
@@ -153,11 +168,14 @@ impl Session {
             next_task: 1,
             claude: ClaudeState::default(),
             cloud: CloudState::default(),
+            sync: sync::SyncState::default(),
             cloud_epoch: 0,
             notices: settings_notice.into_iter().chain(workspace_notice).collect(),
             spent_session: Cost::ZERO,
             spend_revision: 0,
             spent_today: std::sync::Mutex::new(None),
+            over_limit_once: false,
+            month_warned: (0, 0),
             library_revision: 0,
             last_library_check: None,
             latest_library_id: None,
@@ -370,6 +388,7 @@ impl Session {
             profile_id,
             watch_folders: self.settings.watch_folders.clone(),
             poll_now: !self.services.background,
+            cloud_folder: self.settings.library.cloud_folder.clone(),
         });
     }
 
@@ -514,17 +533,70 @@ impl Session {
     /// Cheap enough to call every frame: the library is asked once per day, profile and spend.
     pub fn spent(&self) -> Spent {
         // The library revision moves when another process (the CLI, the MCP server) added results.
-        let key = (start_of_today(), self.spend_revision, self.library_revision, self.active_profile_id());
+        let month_start = start_of_budget_month(self.settings.budget.month_start_day);
+        let key = (start_of_today(), month_start, self.spend_revision, self.library_revision, self.active_profile_id());
         let mut cache = self.spent_today.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let today = match cache.as_ref() {
-            Some((cached, cost)) if *cached == key => *cost,
+        let (today, month) = match cache.as_ref() {
+            Some((cached, costs)) if *cached == key => *costs,
             _ => {
-                let cost = self.services.library.spent_since(key.0, Some(&key.3)).unwrap_or(Cost::ZERO);
-                *cache = Some((key, cost));
-                cost
+                let today = self.services.library.spent_since(key.0, Some(&key.4)).unwrap_or(Cost::ZERO);
+                let month = self.services.library.spent_since(key.1, Some(&key.4)).unwrap_or(Cost::ZERO);
+                *cache = Some((key, (today, month)));
+                (today, month)
             }
         };
-        Spent { today, session: self.spent_session }
+        Spent { today, session: self.spent_session, month }
+    }
+
+    /// Lets the next guarded spend pass the monthly limit, once: for the window's "this time
+    /// anyway", set around exactly one command and cleared after it. Not a command, so neither
+    /// MCP nor the CLI can reach it.
+    pub fn allow_over_limit_once(&mut self, allow: bool) {
+        self.over_limit_once = allow;
+    }
+
+    pub(crate) fn over_limit_allowed(&self) -> bool {
+        self.over_limit_once
+    }
+
+    /// Warns once per budget month at 75 %, 90 % and 100 % of the monthly limit.
+    fn warn_about_month(&mut self) {
+        let budget = self.settings.budget.clone();
+        let used = self.spent().month;
+        let Some(share) = superimage_core::budget::month_share(&budget, used) else { return };
+        let Some(level) = superimage_core::budget::month_warning(share) else { return };
+        let start = start_of_budget_month(budget.month_start_day);
+        let (warned_start, warned_level) = self.month_warned;
+        if warned_start == start && warned_level >= level {
+            return;
+        }
+        self.month_warned = (start, level);
+        let of = |used: f64, limit: Option<f64>, unit: &str| {
+            limit.map(|limit| format!("{} of {} {unit}", superimage_core::cost::amount(used), superimage_core::cost::amount(limit)))
+        };
+        let detail = [of(used.credits, budget.monthly_credits, "credits"), of(used.gems, budget.monthly_gems, "gems")]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let notice = if level >= 100 {
+            Notice {
+                kind: NoticeKind::Error,
+                title: "This month's limit is reached".into(),
+                body: format!(
+                    "{detail} this budget month. Nothing paid starts unless you say \"this time anyway\"; Settings → Costs changes the limit."
+                ),
+                desktop: true,
+            }
+        } else {
+            Notice {
+                kind: NoticeKind::Info,
+                title: format!("{level} % of this month's limit used"),
+                body: format!("{detail} this budget month. At 100 % nothing paid starts without your OK."),
+                desktop: level >= 90,
+            }
+        };
+        self.notice(notice);
     }
 
     /// Steps the runner once when it has no thread of its own (tests).
@@ -533,6 +605,12 @@ impl Session {
             Some(runner) => runner.tick(),
             None => false,
         }
+    }
+
+    /// Called by background threads (watch folders) after they reported something, so a window
+    /// that is idle looks at it: the desktop app passes `ctx.request_repaint`.
+    pub fn set_waker(&mut self, wake: Box<dyn Fn() + Send>) {
+        self.shared.set_waker(wake);
     }
 
     // --- Background tasks --------------------------------------------------------------------
@@ -552,7 +630,12 @@ impl Session {
             TaskKind::Cloud => "cloud",
             _ => "work",
         };
-        tasks::spawn(self.events_tx.clone(), id, name, move || work(cancel));
+        // What Claude answers on this thread is booked to the feature (Usage page).
+        let feature = if let TaskKind::Claude(task) = &kind { Some(*task) } else { None };
+        tasks::spawn(self.events_tx.clone(), id, name, move || {
+            services::meter_as(feature);
+            work(cancel)
+        });
         id
     }
 
@@ -638,6 +721,7 @@ impl Session {
             }
         }
         self.save_workspace(false);
+        self.warn_about_month();
         changed
     }
 
@@ -679,8 +763,9 @@ impl Session {
             Event::LibraryChanged => self.library_changed(),
             Event::Task { id, result } => self.task_finished(id, result),
             Event::Stream(event) => self.claude.director.log.push(event),
-            Event::ClaudeSpent(cost) => self.claude.cost_usd += cost,
+            Event::ClaudeSpent(cost, feature) => self.claude.book(cost, feature),
             Event::WatchFound { folder, path } => commands::watch_found(self, &folder, path),
+            Event::Notice(notice) => self.notice(notice),
         }
     }
 
@@ -840,9 +925,33 @@ fn load_workspace(dir: &std::path::Path) -> (Workspace, Option<Notice>) {
 }
 
 /// Unix ms of local midnight today.
-/// What `Session::spent` cached: (start of the day, spend and library revisions, profile) and
-/// the amount.
-type SpentKey = ((i64, u64, u64, String), Cost);
+/// What `Session::spent` cached: (start of the day, start of the budget month, spend and library
+/// revisions, profile) and the amounts (today, this budget month).
+type SpentKey = ((i64, i64, u64, u64, String), (Cost, Cost));
+
+/// The budget month that holds `today`: its first and last day, for a month that starts on
+/// `start_day` (the billing day, say; in shorter months it starts on their last day).
+pub fn budget_month(today: chrono::NaiveDate, start_day: u32) -> (chrono::NaiveDate, chrono::NaiveDate) {
+    use chrono::{Datelike as _, Months};
+    let start_in = |month: chrono::NaiveDate| -> chrono::NaiveDate {
+        let length = month.checked_add_months(Months::new(1)).and_then(|next| next.pred_opt()).map_or(28, |last| last.day());
+        month.with_day(start_day.clamp(1, length)).unwrap_or(month)
+    };
+    let this_month = today.with_day(1).unwrap_or(today);
+    let this_start = start_in(this_month);
+    let first = if today >= this_start { this_start } else { this_month.checked_sub_months(Months::new(1)).map_or(this_start, start_in) };
+    let next = first.with_day(1).and_then(|month| month.checked_add_months(Months::new(1))).map_or(first, start_in);
+    (first, next.pred_opt().unwrap_or(next))
+}
+
+/// Unix ms of local midnight on the first day of the current budget month.
+pub fn start_of_budget_month(start_day: u32) -> i64 {
+    let (first, _) = budget_month(chrono::Local::now().date_naive(), start_day);
+    first
+        .and_hms_opt(0, 0, 0)
+        .and_then(|midnight| midnight.and_local_timezone(chrono::Local).earliest())
+        .map_or(0, |midnight| midnight.timestamp_millis())
+}
 
 pub fn start_of_today() -> i64 {
     let now = chrono::Local::now();

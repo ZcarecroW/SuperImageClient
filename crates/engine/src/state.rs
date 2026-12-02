@@ -71,6 +71,9 @@ pub struct ClaudeState {
     pub errors: Vec<(ClaudeTask, String)>,
     /// What Claude cost this session, in US dollars (as the CLI reports it).
     pub cost_usd: f64,
+    /// The same, per feature: what each cost this session and how many answers it got, in
+    /// [`ClaudeTask::ALL`] order. Answers from outside a feature's task count in `cost_usd` only.
+    pub by_feature: Vec<FeatureSpend>,
     /// Images tagged in the last tagging run.
     pub tagged: usize,
     /// "Image to prompt" answers by image.
@@ -90,6 +93,34 @@ impl ClaudeState {
     pub(crate) fn clear_error(&mut self, task: ClaudeTask) {
         self.errors.retain(|(kind, _)| *kind != task);
     }
+
+    /// Books one answer's price, to its feature when known.
+    pub(crate) fn book(&mut self, cost_usd: f64, task: Option<ClaudeTask>) {
+        self.cost_usd += cost_usd;
+        let Some(task) = task else { return };
+        match self.by_feature.iter_mut().find(|spend| spend.task == task) {
+            Some(spend) => {
+                spend.cost_usd += cost_usd;
+                spend.answers += 1;
+            }
+            None => {
+                self.by_feature.push(FeatureSpend { task, cost_usd, answers: 1 });
+                let order = |task: ClaudeTask| ClaudeTask::ALL.iter().position(|known| *known == task);
+                self.by_feature.sort_by_key(|spend| order(spend.task));
+            }
+        }
+    }
+}
+
+/// What one Claude feature cost this session.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FeatureSpend {
+    pub task: ClaudeTask,
+    /// US dollars, as the Claude Code CLI reports them.
+    pub cost_usd: f64,
+    /// Answers received (an agent run is one answer).
+    pub answers: u32,
 }
 
 /// The Supermachine gallery as last listed.

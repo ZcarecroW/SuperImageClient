@@ -90,7 +90,7 @@ SuperImage Studio is free software under the **GNU General Public License v3.0 o
 (`LICENSE`): you may use, study, share and change it; if you distribute it or a changed
 version, you must publish the full source under the same licence.
 
-Bundled assets keep their own licences (see `ATTRIBUTION.md`): the Inter, Archivo and Geist Mono
+Bundled assets keep their own licences (see `ATTRIBUTION.md`): the Geist and Geist Mono
 fonts (SIL OFL 1.1), and **Nucleo icons, which are not open source** and are used under the
 project owner's Nucleo licence — forks that redistribute the app need their own licence or must
 replace them. The interface follows the ArtCraft "Studio" look; it is not affiliated with

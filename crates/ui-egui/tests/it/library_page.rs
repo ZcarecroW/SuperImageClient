@@ -60,6 +60,47 @@ fn searching_narrows_the_grid_to_the_matching_pictures() {
 }
 
 #[test]
+fn ctrl_and_the_mouse_wheel_over_the_grid_make_the_pictures_larger_and_smaller() {
+    let mut harness = library(3);
+    let before = harness.state().ui.thumb_size;
+    // In the empty space below the short grid: still the grid's area.
+    let below = harness.query_all(By::new().role(Role::ListBoxOption)).next().unwrap().rect().center() + egui::vec2(0.0, 400.0);
+    let wheel = |delta: f32| egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: egui::vec2(0.0, delta),
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Unknown,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    harness.input_mut().events.push(egui::Event::PointerMoved(below));
+    harness.input_mut().events.push(wheel(3.0));
+    harness.run_steps(20);
+    let larger = harness.state().ui.thumb_size;
+    assert!(larger > before, "Ctrl+wheel up: {before} → {larger}");
+    harness.input_mut().events.push(wheel(-3.0));
+    harness.run_steps(20);
+    assert!(harness.state().ui.thumb_size < larger, "Ctrl+wheel down makes them smaller again");
+}
+
+#[test]
+fn a_quick_ctrl_click_whose_ctrl_is_released_in_the_same_frame_still_adds() {
+    // Remote desktop and automation press Ctrl, click and release Ctrl within one frame: the
+    // frame ends without Ctrl, but the click's own events carry it.
+    let mut harness = library(3);
+    harness.query_all(By::new().role(Role::ListBoxOption)).next().unwrap().click();
+    harness.run_steps(2);
+    let pos = harness.query_all(By::new().role(Role::ListBoxOption)).nth(1).unwrap().rect().center();
+    let ctrl = egui::Modifiers::COMMAND;
+    let events = &mut harness.input_mut().events;
+    events.push(egui::Event::PointerMoved(pos));
+    events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: ctrl });
+    events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: ctrl });
+    // No ModifiersChanged event: the frame's own modifiers stay empty, as after a quick release.
+    harness.run_steps(2);
+    assert_eq!(harness.state().session.selection().images.len(), 2, "the click's Ctrl counted");
+}
+
+#[test]
 fn ctrl_click_selects_two_and_compare_opens_the_comparison_which_esc_closes() {
     let mut harness = library(3);
     harness.query_all(By::new().role(Role::ListBoxOption)).next().unwrap().click();

@@ -158,7 +158,7 @@ impl HttpApi {
                     debug!("{} {path}: rate limited, retrying in {wait} s", method.name());
                     std::thread::sleep(Duration::from_secs(wait));
                 }
-                ApiError::Server { .. } | ApiError::Network(_) if method.is_read() && get_retries < GET_BACKOFF.len() => {
+                ApiError::Server { .. } | ApiError::Network(_) | ApiError::NoAnswer(_) if method.is_read() && get_retries < GET_BACKOFF.len() => {
                     let wait = GET_BACKOFF[get_retries];
                     get_retries += 1;
                     debug!("{} {path}: {error}; retrying in {} s", method.name(), wait.as_secs());
@@ -500,7 +500,7 @@ impl Api for HttpApi {
                     return Ok(bytes);
                 }
                 // A download is a GET: retrying it cannot charge anything twice.
-                Err(error @ (ApiError::Server { .. } | ApiError::Network(_))) if retries < GET_BACKOFF.len() => {
+                Err(error @ (ApiError::Server { .. } | ApiError::Network(_) | ApiError::NoAnswer(_))) if retries < GET_BACKOFF.len() => {
                     debug!("download failed: {error}; retrying");
                     std::thread::sleep(GET_BACKOFF[retries]);
                     retries += 1;
@@ -666,22 +666,24 @@ pub(crate) fn error_from_response(status: u16, body: &str, retry_after_header: O
     }
 }
 
-/// A transport failure in a short sentence: which part failed, not ureq's internals.
+/// A transport failure in a short sentence: which part failed, not ureq's internals. A failure
+/// while connecting is `Network` (nothing reached Supermachine, so a charged request may go
+/// again); one while waiting for the answer is `NoAnswer` (it may have arrived and been charged).
 pub(crate) fn transport_error(error: ureq::Error) -> ApiError {
     use std::io::ErrorKind;
     match error {
         ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => ApiError::Network("connecting took too long".into()),
-        ureq::Error::Timeout(_) => ApiError::Network("the answer took too long".into()),
+        ureq::Error::Timeout(_) => ApiError::NoAnswer("the answer took too long".into()),
         ureq::Error::HostNotFound => ApiError::Network("the server name could not be found".into()),
         ureq::Error::BodyExceedsLimit(limit) => ApiError::TooLarge(limit),
         ureq::Error::Json(error) => ApiError::Decode(error.to_string()),
         ureq::Error::Io(io) => match io.kind() {
             ErrorKind::ConnectionRefused => ApiError::Network("the connection was refused".into()),
             ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted | ErrorKind::UnexpectedEof | ErrorKind::BrokenPipe => {
-                ApiError::Network("the connection was interrupted".into())
+                ApiError::NoAnswer("the connection was interrupted".into())
             }
             ErrorKind::PermissionDenied => ApiError::Network("the connection was blocked, perhaps by a firewall".into()),
-            ErrorKind::TimedOut => ApiError::Network("the answer took too long".into()),
+            ErrorKind::TimedOut => ApiError::NoAnswer("the answer took too long".into()),
             // Certificate problems arrive as InvalidData wrapping a rustls error.
             ErrorKind::InvalidData => ApiError::Network("the secure connection failed (certificate problem)".into()),
             _ if is_dns_failure(&io) => ApiError::Network("the server name could not be found".into()),
@@ -691,7 +693,7 @@ pub(crate) fn transport_error(error: ureq::Error) -> ApiError {
             ApiError::Network("the secure connection failed".into())
         }
         ureq::Error::ConnectionFailed | ureq::Error::ConnectProxyFailed(_) => ApiError::Network("the connection failed".into()),
-        ureq::Error::Protocol(_) => ApiError::Network("the server sent a malformed answer".into()),
+        ureq::Error::Protocol(_) => ApiError::NoAnswer("the server sent a malformed answer".into()),
         ureq::Error::TooManyRedirects | ureq::Error::RedirectFailed => ApiError::Network("the server redirected the request too often".into()),
         ureq::Error::Http(_) | ureq::Error::BadUri(_) | ureq::Error::RequireHttpsOnly(_) => {
             invalid(format!("The request could not be sent: {error}."))
@@ -820,6 +822,31 @@ mod tests {
 
     fn budget(limit: u32, remaining: u32, reset_at: i64) -> RateBudget {
         RateBudget { limit, remaining, reset_at }
+    }
+
+    #[test]
+    fn a_failure_while_connecting_may_be_sent_again_and_one_while_waiting_may_not() {
+        use std::io::{Error, ErrorKind};
+        let before = [
+            ureq::Error::Timeout(ureq::Timeout::Connect),
+            ureq::Error::HostNotFound,
+            ureq::Error::ConnectionFailed,
+            ureq::Error::Io(Error::from(ErrorKind::ConnectionRefused)),
+            ureq::Error::Io(Error::from(ErrorKind::PermissionDenied)),
+        ];
+        for error in before {
+            let mapped = transport_error(error);
+            assert!(matches!(mapped, ApiError::Network(_)) && mapped.is_retryable(), "{mapped:?}");
+        }
+        let after = [
+            ureq::Error::Timeout(ureq::Timeout::RecvResponse),
+            ureq::Error::Io(Error::from(ErrorKind::ConnectionReset)),
+            ureq::Error::Io(Error::from(ErrorKind::TimedOut)),
+        ];
+        for error in after {
+            let mapped = transport_error(error);
+            assert!(matches!(mapped, ApiError::NoAnswer(_)) && !mapped.is_retryable(), "{mapped:?}");
+        }
     }
 
     #[test]

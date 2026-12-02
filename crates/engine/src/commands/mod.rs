@@ -10,6 +10,8 @@ mod draft;
 mod generate;
 mod library;
 mod models;
+pub mod queue;
+mod watch;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -23,6 +25,9 @@ pub use draft::*;
 pub use generate::*;
 pub use library::*;
 pub use models::*;
+pub use queue::{DRAFT_FROM_JOB, QUEUE_GET, QUEUE_RUN_AGAIN};
+pub(crate) use watch::watch_found;
+pub use watch::{WATCH_ADD, WATCH_LIST, WATCH_REMOVE, WATCH_RESCAN, WATCH_UPDATE};
 
 use crate::tasks::{TaskId, TaskKind, TaskOutput};
 use crate::{CommandError, Session};
@@ -62,8 +67,11 @@ pub fn catalog() -> &'static [CommandSpec] {
         all.extend_from_slice(generate::SPECS);
         all.extend_from_slice(library::SPECS);
         all.extend_from_slice(cloud::SPECS);
+        all.extend_from_slice(crate::sync::SPECS);
         all.extend_from_slice(models::SPECS);
         all.extend_from_slice(claude::SPECS);
+        all.extend_from_slice(queue::SPECS);
+        all.extend_from_slice(watch::SPECS);
         all
     })
 }
@@ -184,6 +192,25 @@ impl<'a> Params<'a> {
         }
     }
 
+    /// A folder to write into: an absolute path (a relative one would depend on where the app or
+    /// the CLI was started). `None` when not given.
+    pub fn opt_folder(&self, name: &'static str) -> Result<Option<PathBuf>, CommandError> {
+        let Some(text) = self.opt_str(name)? else { return Ok(None) };
+        let path = PathBuf::from(text.trim());
+        if text.trim().is_empty() || text.contains('\0') || !path.is_absolute() {
+            return Err(self.bad(name, "an absolute folder path"));
+        }
+        Ok(Some(path))
+    }
+
+    /// A file-name template (see `superimage_core::naming`), else the one in the settings.
+    pub fn template(&self, name: &'static str, session: &Session) -> Result<String, CommandError> {
+        Ok(match self.opt_str(name)? {
+            Some(template) if !template.trim().is_empty() => superimage_core::naming::normalize_template(&template),
+            _ => session.settings.export.name_template.clone(),
+        })
+    }
+
     /// Image ids from `name` (a number or a list), else the selection.
     pub fn images(&self, name: &'static str, session: &Session) -> Result<Vec<ImageId>, CommandError> {
         let ids: Vec<ImageId> = match self.get(name) {
@@ -280,6 +307,15 @@ pub(crate) fn apply_task_output(session: &mut Session, id: TaskId, output: TaskO
                 session.library_changed();
             }
             value
+        }
+        TaskOutput::SavedTo { folder, answer } => {
+            if answer.get("paths").and_then(Value::as_array).is_some_and(|paths| !paths.is_empty()) {
+                library::remember_folder(session, &folder);
+            }
+            if answer.get("libraryChanged").and_then(Value::as_bool) == Some(true) {
+                session.library_changed();
+            }
+            answer
         }
         other => claude::apply(session, id, other),
     })

@@ -36,20 +36,45 @@ open = { version = "5.4", features = ["shellexecute-on-windows"] }
 directories = "6"
 # MIT. Default feature "real-sys" provides the free functions.
 which = "8"
+# MIT OR Apache-2.0 OR Zlib. The window-handle trait of eframe 0.38 / winit 0.30.13 (same 0.6.2),
+# so `start_drag` takes an `eframe::Frame` without this crate knowing about eframe.
+raw-window-handle = "0.6.2"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+# Apache-2.0 OR MIT. Drags files out of the window (Windows: OLE DoDragDrop through windows 0.52,
+# MIT OR Apache-2.0; macOS: NSDraggingSession). Linux would need a GTK window: not used there.
+drag = "2.1.1"
 
 [target.'cfg(windows)'.dependencies]
 # MIT OR Apache-2.0. Windows Credential Manager (generic credentials).
 windows-native-keyring-store = "1.1"
+# MIT OR Apache-2.0. `reveal` = SHOpenFolderAndSelectItems on its own COM thread. Windows only: on
+# Linux the "reveal" feature would pull a second zbus.
+opener = { version = "0.9", features = ["reveal"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # MIT OR Apache-2.0. Generic password in the login keychain.
 apple-native-keyring-store = { version = "1.0", features = ["keychain"] }
+# MIT. `available!` for the macOS 12 check of the "Open with" app list.
+objc2 = "0.6.5"
+# MIT. NSURL / NSArray for NSWorkspace.
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSURL", "NSArray", "NSString", "NSEnumerator"] }
+# Zlib OR Apache-2.0 OR MIT. NSWorkspace: select files in Finder, list the apps that open a file.
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSWorkspace"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # MIT OR Apache-2.0. Secret Service (GNOME Keyring, KWallet, KeePassXC) over pure-Rust zbus, Rust crypto.
 zbus-secret-service-keyring-store = { version = "1.0", features = ["crypto-rust"] }
 # MIT OR Apache-2.0. Kernel keyring fallback for desktops without Secret Service (lost on reboot).
 linux-keyutils-keyring-store = "1.0"
+# MIT. The XDG OpenURI portal's app chooser ("Open with"), over zbus 6 without tokio.
+ashpd = { version = "0.14.3", default-features = false, features = ["open_uri", "async-io"] }
+# MIT. org.freedesktop.FileManager1.ShowItems (select files in the file manager); the same zbus 6 as ashpd.
+zbus = { version = "6", default-features = false, features = ["default-rt"] }
+# MIT OR Apache-2.0. file:// URIs for FileManager1.
+url = "2"
+# MIT OR Apache-2.0. Runs the zbus/ashpd futures on the launch thread.
+pollster = "1"
 
 # One integration binary per crate.
 [[test]]

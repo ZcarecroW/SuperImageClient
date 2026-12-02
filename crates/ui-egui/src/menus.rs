@@ -116,10 +116,20 @@ pub fn parse_shortcut(text: &str) -> Option<KeyboardShortcut> {
 /// Whether the item would do something now.
 pub fn enabled(app: &App, id: &str) -> bool {
     match id {
+        DELETE_SELECTED if cloud_picks(app).is_some() => true,
         DELETE_SELECTED | EXPORT_SELECTED => !app.session.selection().images.is_empty() || app.session.focused_image().is_some(),
         _ if id.starts_with("ui.") => true,
         _ => app.session.enabled(id),
     }
+}
+
+/// The picked cloud pictures, when the cloud tab of the Library is on screen and has some.
+fn cloud_picks(app: &App) -> Option<Vec<superimage_core::RemoteId>> {
+    if app.ui.page != Page::Library || !app.library.cloud_tab() {
+        return None;
+    }
+    let ids: Vec<superimage_core::RemoteId> = app.gallery.cloud.selected.iter().filter_map(crate::gallery::cloud_id).collect();
+    (!ids.is_empty()).then_some(ids)
 }
 
 /// Why the item would not run, for tooltips.
@@ -159,6 +169,10 @@ pub fn invoke(app: &mut App, ctx: &egui::Context, id: &str) {
             app.dialog = Some(Dialog::AddProfile { name: format!("Account {}", app.session.settings().profiles.len() + 1), key: String::new() })
         }
         SAVE_PRESET => app.dialog = Some(Dialog::SavePreset { name: String::new(), scope: Default::default(), description: String::new() }),
+        DELETE_SELECTED if cloud_picks(app).is_some() => {
+            let ids = cloud_picks(app).unwrap_or_default();
+            app.dialog = Some(Dialog::ConfirmCloudDelete { ids, videos: false });
+        }
         DELETE_SELECTED => {
             let mut ids = app.session.selection().images.clone();
             if ids.is_empty() {

@@ -1,11 +1,14 @@
 //! Models, accounts and profiles, settings, statistics, watch folders, and the session summary.
 
+use std::collections::HashMap;
+
 use serde_json::{Value, json};
 use superimage_api::ModelList;
+use superimage_core::first_seen::{Listed, Seen};
 use superimage_core::library::ModelNote;
 use superimage_core::remote::{Account, Category, Model};
-use superimage_core::settings::{Profile, WatchFolder};
-use superimage_core::{ModelKind, RemoteId, Settings, ToolKind, now_millis};
+use superimage_core::settings::Profile;
+use superimage_core::{ModelKind, RemoteId, Settings, now_millis};
 
 use super::{CommandSpec, Params, always, needs_key};
 use crate::tasks::{TaskKind, TaskOutput};
@@ -29,8 +32,6 @@ pub const PROFILE_REMOVE: &str = "profile.remove";
 pub const SETTINGS_GET: &str = "settings.get";
 pub const SETTINGS_UPDATE: &str = "settings.update";
 pub const STATS_USAGE: &str = "stats.usage";
-pub const WATCH_ADD: &str = "watch.add";
-pub const WATCH_REMOVE: &str = "watch.remove";
 pub const SESSION_INSPECT: &str = "session.inspect";
 
 const fn spec(id: &'static str, label: &'static str, group: &'static str, help: &'static str, params: &'static str, run: super::Run) -> CommandSpec {
@@ -55,8 +56,8 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             MODELS_LIST,
             "List models",
             "Models",
-            "The catalog, filtered.",
-            "{kind?: classic|premium|video, category?, text?, favorites?, capability?}",
+            "The catalog, filtered. Each model says when the app first saw it listed (firstSeen, Unix ms; the API has no dates) and whether it is new (first seen in the last 14 days, after the first listing).",
+            "{kind?: classic|premium|video, category?, text?, favorites?, capability?, new?, sort?: name|newest}",
             list_models,
         )
     },
@@ -126,15 +127,6 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         query: true,
         ..spec(STATS_USAGE, "Usage statistics", "Account", "Credits and gems spent per day, model and kind.", "{days?}", usage)
     },
-    spec(
-        WATCH_ADD,
-        "Add watch folder",
-        "Tools",
-        "Sends every new image in a folder through a tool automatically.",
-        "{path, tool, settings?}",
-        add_watch,
-    ),
-    spec(WATCH_REMOVE, "Remove watch folder", "Tools", "Stops watching a folder.", "{id}", remove_watch),
     CommandSpec {
         query: true,
         ..spec(SESSION_INSPECT, "Session summary", "Help", "Account, form, queue, selection and spending at a glance.", "{}", inspect)
@@ -173,6 +165,7 @@ pub(crate) fn catalog_loaded(session: &mut Session, images: Vec<Model>, videos: 
     // A fresh listing is the moment to try models again that were "not found" before.
     session.catalog.limits.unavailable.clear();
     session.save_catalog();
+    let fresh = record_first_seen(session);
     // A fresh form gets a sensible model.
     let missing = session.draft().model_id.as_ref().is_none_or(|id| session.catalog.model(id).is_none());
     if missing && let Some(model) = session.catalog.default_model().cloned() {
@@ -186,7 +179,45 @@ pub(crate) fn catalog_loaded(session: &mut Session, images: Vec<Model>, videos: 
         "classic": session.catalog.count(ModelKind::Classic),
         "premium": session.catalog.count(ModelKind::GemImage),
         "video": session.catalog.count(ModelKind::Video),
+        "new": fresh,
     })
+}
+
+/// Notes the models this listing shows for the first time (the API gives no date) and says so
+/// when there are new ones. Returns their titles.
+fn record_first_seen(session: &mut Session) -> Vec<String> {
+    let listing: Vec<Listed<'_>> =
+        session.catalog.models.iter().map(|model| Listed { id: &model.id, title: &model.title, kind: model.kind() }).collect();
+    let fresh = match session.services.library.record_models_seen(&listing, now_millis()) {
+        Ok(ids) => ids,
+        Err(error) => {
+            log::warn!("couldn't note when the models were first seen: {error}");
+            Vec::new()
+        }
+    };
+    let titles: Vec<String> = fresh.iter().filter_map(|id| session.catalog.model(id)).map(|model| model.title.clone()).collect();
+    if !titles.is_empty() {
+        let title = if titles.len() == 1 { "A new model on Supermachine".to_owned() } else { format!("{} new models on Supermachine", titles.len()) };
+        session.notice(Notice::info(title, format!("{}. Sort the Models page by newest to see them first.", titles.join(", "))));
+    }
+    titles
+}
+
+/// When each model was first listed: the record, else the start-order guess (a catalog loaded
+/// from the cache before this library ever recorded a listing).
+pub fn first_seen_of(session: &Session) -> HashMap<RemoteId, Seen> {
+    let mut seen = session.library().models_seen().unwrap_or_default();
+    for model in &session.catalog.models {
+        seen.entry(model.id.clone()).or_insert_with(|| Seen::assumed(&model.title));
+    }
+    seen
+}
+
+fn seen_json(seen: Option<&Seen>, now: i64) -> Value {
+    match seen {
+        Some(seen) => json!({ "firstSeen": seen.first_seen, "initial": seen.initial, "new": seen.is_new(now) }),
+        None => json!({ "firstSeen": null, "initial": true, "new": false }),
+    }
 }
 
 fn model_of(session: &Session, p: &Params<'_>) -> Result<Model, CommandError> {
@@ -205,11 +236,22 @@ fn list_models(session: &mut Session, params: &Value) -> Result<Value, CommandEr
     let text = p.opt_str("text")?.map(|text| text.to_lowercase());
     let favorites = p.bool_or("favorites", false)?;
     let capability = p.opt_str("capability")?;
+    let only_new = p.bool_or("new", false)?;
+    let newest = match p.opt_str("sort")?.as_deref() {
+        None | Some("name" | "listed") => false,
+        Some("newest") => true,
+        Some(_) => return Err(CommandError::BadParam { command: MODELS_LIST, name: "sort", expected: "name or newest" }),
+    };
+    let seen = first_seen_of(session);
+    let now = now_millis();
     let starred = &session.settings.favorite_models;
-    let models: Vec<Value> = session
-        .catalog
-        .models
-        .iter()
+    let mut models: Vec<&Model> = session.catalog.models.iter().collect();
+    if newest {
+        let time = |model: &Model| seen.get(&model.id).map_or(i64::MIN, |seen| seen.first_seen);
+        models.sort_by(|a, b| time(b).cmp(&time(a)).then_with(|| a.title.to_lowercase().cmp(&b.title.to_lowercase())));
+    }
+    let models: Vec<Value> = models
+        .into_iter()
         .filter(|model| match kind.as_deref() {
             Some("classic") => model.kind() == ModelKind::Classic,
             Some("premium" | "gem") => model.kind() == ModelKind::GemImage,
@@ -219,6 +261,7 @@ fn list_models(session: &mut Session, params: &Value) -> Result<Value, CommandEr
         .filter(|model| category.as_ref().is_none_or(|category| model.categories.iter().any(|c| c.name.to_lowercase() == *category)))
         .filter(|model| text.as_ref().is_none_or(|text| model.title.to_lowercase().contains(text) || model.description.to_lowercase().contains(text)))
         .filter(|model| !favorites || starred.contains(&model.id.0))
+        .filter(|model| !only_new || seen.get(&model.id).is_some_and(|seen| seen.is_new(now)))
         .filter(|model| match capability.as_deref() {
             Some("img2img") => model.capabilities.img2img,
             Some("lora") => model.capabilities.lora,
@@ -227,8 +270,12 @@ fn list_models(session: &mut Session, params: &Value) -> Result<Value, CommandEr
             _ => true,
         })
         .map(|model| {
-            json!({"id": model.id, "slug": model.slug, "title": model.title, "kind": model.kind(), "categories": model.categories.iter().map(|c| &c.name).collect::<Vec<_>>(),
-                   "price": model.price_range(), "capabilities": model.capabilities, "favorite": starred.contains(&model.id.0)})
+            let mut item = json!({"id": model.id, "slug": model.slug, "title": model.title, "kind": model.kind(), "categories": model.categories.iter().map(|c| &c.name).collect::<Vec<_>>(),
+                   "price": model.price_range(), "capabilities": model.capabilities, "favorite": starred.contains(&model.id.0)});
+            if let (Some(item), Value::Object(seen)) = (item.as_object_mut(), seen_json(seen.get(&model.id), now)) {
+                item.extend(seen);
+            }
+            item
         })
         .collect();
     Ok(Value::Array(models))
@@ -237,7 +284,9 @@ fn list_models(session: &mut Session, params: &Value) -> Result<Value, CommandEr
 fn get_model(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let model = model_of(session, &Params::new(MODELS_GET, params))?;
     let note = session.library().model_note(&model.id).unwrap_or_default();
+    let seen = first_seen_of(session).remove(&model.id);
     Ok(json!({ "model": model, "kind": model.kind(), "price": model.price_range(), "note": note,
+               "seen": seen_json(seen.as_ref(), now_millis()),
                "loras": session.catalog.loras.get(&model.id), "characters": session.catalog.characters.get(&model.id) }))
 }
 
@@ -578,44 +627,6 @@ fn usage(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let offset = chrono::Local::now().offset().local_minus_utc() / 60;
     let report = session.library().usage(since, offset).map_err(failed)?;
     Ok(json!({ "days": days, "report": report, "spent": session.spent() }))
-}
-
-fn add_watch(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
-    let p = Params::new(WATCH_ADD, params);
-    let path = p.str("path")?;
-    if !std::path::Path::new(&path).is_dir() {
-        return Err(CommandError::Failed(format!("{path} is not a folder.")));
-    }
-    let tool: ToolKind = serde_json::from_value(Value::from(p.str("tool")?)).map_err(|_| CommandError::BadParam {
-        command: WATCH_ADD,
-        name: "tool",
-        expected: "upscale, removeBackground, instruct or fluxImg2Img",
-    })?;
-    if matches!(tool, ToolKind::FaceSwap | ToolKind::ImageToPrompt) {
-        return Err(CommandError::BadParam {
-            command: WATCH_ADD,
-            name: "tool",
-            expected: "a tool that needs one image (not face swap or image to prompt)",
-        });
-    }
-    let settings = p.get("settings").and_then(Value::as_object).cloned().unwrap_or_default();
-    let id = superimage_platform::random_id();
-    let mut all = session.settings.clone();
-    all.watch_folders.push(WatchFolder { id: id.clone(), path, enabled: true, tool, settings, added_at: now_millis() });
-    session.set_settings(all);
-    Ok(json!({ "id": id }))
-}
-
-fn remove_watch(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
-    let id = Params::new(WATCH_REMOVE, params).str("id")?;
-    let mut settings = session.settings.clone();
-    let before = settings.watch_folders.len();
-    settings.watch_folders.retain(|folder| folder.id != id);
-    if settings.watch_folders.len() == before {
-        return Err(CommandError::NotFound(format!("There is no watch folder \"{id}\".")));
-    }
-    session.set_settings(settings);
-    Ok(Value::Null)
 }
 
 fn inspect(session: &mut Session, _: &Value) -> Result<Value, CommandError> {

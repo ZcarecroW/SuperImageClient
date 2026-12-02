@@ -35,10 +35,20 @@ pub(crate) struct Metered {
 
 impl Metered {
     fn report(&self, response: &superimage_claude::ClaudeResponse) {
-        if response.cost_usd > 0.0 {
-            let _ = self.events.send(crate::events::Event::ClaudeSpent(response.cost_usd));
-        }
+        let feature = FEATURE.with(std::cell::Cell::get);
+        let _ = self.events.send(crate::events::Event::ClaudeSpent(response.cost_usd.max(0.0), feature));
     }
+}
+
+thread_local! {
+    /// The Claude feature the current worker thread runs, so [`Metered`] can book an answer's
+    /// price to it. Set by `Session::start_task` on every task thread (a fresh thread per task).
+    static FEATURE: std::cell::Cell<Option<superimage_core::ClaudeTask>> = const { std::cell::Cell::new(None) };
+}
+
+/// Marks the current worker thread as running `feature` (or none).
+pub(crate) fn meter_as(feature: Option<superimage_core::ClaudeTask>) {
+    FEATURE.with(|current| current.set(feature));
 }
 
 impl ClaudeRunner for Metered {

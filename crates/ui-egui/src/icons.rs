@@ -81,6 +81,7 @@ icons! {
     Credits => "coins",
     Gems => "jewel",
     Video => "video",
+    OpenExternal => "launch",
 }
 
 /// The pixel size to rasterise at: the whole multiple of 16 or 24 nearest to what `points`
@@ -150,7 +151,7 @@ mod tests {
         for icon in Icon::ALL {
             for grid in [16, 24] {
                 let image = rasterise(*icon, grid, grid).unwrap_or_else(|| panic!("{icon:?} at {grid} did not render"));
-                let covered = image.pixels.iter().filter(|pixel| pixel.a() > 0).count();
+                let covered = image.pixels().iter().filter(|pixel| pixel.a() > 0).count();
                 assert!(covered > 4, "{icon:?} at {grid} is empty");
             }
         }

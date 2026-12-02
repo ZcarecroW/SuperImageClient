@@ -12,7 +12,9 @@ fn on_section(section: Section) -> egui_kittest::Harness<'static, superimage_ui_
     let mut harness = crate::harness(with_images(0));
     harness.state_mut().settings.open(section);
     harness.state_mut().go(Page::Settings);
-    harness.run();
+    // Background work (the account, the Claude check) finishes at any moment and may move the
+    // rows: wait for it, so a click lands on the control it names.
+    crate::settle(&mut harness);
     harness
 }
 

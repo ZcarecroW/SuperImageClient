@@ -1,6 +1,6 @@
 ---
 name: rust-desktop-integrations
-description: Use when a Rust desktop app (egui/eframe 0.37, edition 2024, Windows + macOS + Linux X11/Wayland, GPL-compatible deps) must store an API key or other secret in the OS keychain (keyring 4.2 = keyring-core 1.x + one credential-store crate per OS, with Linux headless fallback and an in-memory mock for tests), show a desktop notification (notify-rust 4.19, Windows AppUserModelID), copy/paste text or RGBA images (arboard 3.7, Wayland data-control, egui copy_image/PasteImage), open native file dialogs (rfd 0.18, sync/async, threading rules, Linux portal vs GTK), rasterise Nucleo-style SVG icons to exact pixel sizes for egui textures (resvg/usvg 0.50 + tiny-skia 0.12, currentColor, CSS var() pitfall), open URLs/files/folders or reveal a file (open 5.4), get per-OS config/data/cache dirs (directories 6) or find an executable such as claude / claude.exe / claude.cmd (which 8). Contains verified Cargo.toml lines per target with reasons and licences, compiled code, measured timings, per-OS caveats and what changed since older versions of these crates.
+description: Use when a Rust desktop app (egui/eframe 0.37 and 0.38, edition 2024, Windows + macOS + Linux X11/Wayland, GPL-compatible deps) must store an API key or other secret in the OS keychain (keyring 4.2 = keyring-core 1.x + one credential-store crate per OS, with Linux headless fallback and an in-memory mock for tests), show a desktop notification (notify-rust 4.19, Windows AppUserModelID), copy/paste text or RGBA images (arboard 3.7, Wayland data-control, egui copy_image/PasteImage), open native file dialogs (rfd 0.18, sync/async, threading rules, Linux portal vs GTK), rasterise Nucleo-style SVG icons to exact pixel sizes for egui textures (resvg/usvg 0.50 + tiny-skia 0.12, currentColor, CSS var() pitfall), open URLs/files/folders or reveal a file (open 5.4), get per-OS config/data/cache dirs (directories 6) or find an executable such as claude / claude.exe / claude.cmd (which 8). Contains verified Cargo.toml lines per target with reasons and licences, compiled code, measured timings, per-OS caveats and what changed since older versions of these crates.
 ---
 
 # Rust desktop integrations (keyring 4 · notify-rust 4.19 · arboard 3.7 · rfd 0.18 · resvg 0.50 · open 5.4 · directories 6 · which 8)
@@ -10,7 +10,7 @@ every snippet below compiled, `cargo clippy --all-targets -- -D warnings` clean,
 behaviour marked **[ran]** was executed on that machine. `cargo check` + `cargo clippy -D warnings` also pass for
 `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` (macOS **without notify-rust**: its `mac-notification-sys`
 build script needs Apple clang + SDK, absent on Windows). All ```rust blocks of this file were extracted verbatim
-into a crate and pass clippy `-D warnings` on those targets; the eframe 0.37 glue in §10 is clippy-clean for Windows
+into a crate and pass clippy `-D warnings` on those targets (with egui 0.37; on 0.38 `ColorImage`'s fields are private, so §5 uses `pixels()`); the eframe 0.37 glue in §10 is clippy-clean for Windows
 and `x86_64-unknown-linux-gnu` (eframe default features, no pkg-config needed). Linux and macOS *runtime* behaviour
 is from reading the crates' source, not executed — marked **[source]**.
 
@@ -409,7 +409,8 @@ impl AppClipboard {
 
 /// egui Color32 is PREMULTIPLIED; arboard wants straight alpha.
 pub fn color_image_to_arboard(img: &egui::ColorImage) -> ImageData<'static> {
-    let bytes: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
+    // egui 0.38: the fields are private; `pixels()` (0.37: the `pixels` field).
+    let bytes: Vec<u8> = img.pixels().iter().flat_map(|c| c.to_srgba_unmultiplied()).collect();
     ImageData { width: img.width(), height: img.height(), bytes: bytes.into() }
 }
 pub fn arboard_to_color_image(img: &ImageData<'_>) -> egui::ColorImage {

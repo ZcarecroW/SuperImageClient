@@ -37,7 +37,7 @@ xtask                  `cargo xtask ci | layers | icons`
   file named by an environment variable and never printed.
 - **Studio look via tokens**: no colour or size literals outside `theme.rs`; house widgets from
   `widgets.rs`; only the bundled Nucleo icons (`icons.rs`; at most 100 Nucleo files may be in
-  this public repository — there are 96 now: adding an icon means removing one).
+  this public repository — there are 98 now: at most one more icon fits).
 - **Self-explanatory UI**: every non-obvious control gets an "i" hint; advanced settings are
   collapsed; empty states say what to do.
 - **Accessibility**: every control has a distinct accessible name (kittest fails otherwise),

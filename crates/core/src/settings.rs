@@ -170,6 +170,14 @@ pub struct BudgetSettings {
     /// Stop when this many credits were spent since the app started.
     pub session_credits: Option<f64>,
     pub session_gems: Option<f64>,
+    /// At this many credits spent in the budget month, nothing paid starts unless the user says
+    /// "this time anyway" in the window (agents cannot). Warnings come at 75 % and 90 %.
+    /// `None`: no monthly limit.
+    pub monthly_credits: Option<f64>,
+    pub monthly_gems: Option<f64>,
+    /// The day of the month a budget month starts, such as the billing day (1–31; in shorter
+    /// months the last day).
+    pub month_start_day: u32,
 }
 
 impl Default for BudgetSettings {
@@ -181,6 +189,9 @@ impl Default for BudgetSettings {
             daily_gems: None,
             session_credits: None,
             session_gems: None,
+            monthly_credits: None,
+            monthly_gems: None,
+            month_start_day: 1,
         }
     }
 }
@@ -196,11 +207,49 @@ pub struct LibrarySettings {
     pub thumbnail_size: u32,
     /// The order of the Supermachine folders in the cloud gallery.
     pub cloud_folder_sort: crate::remote::FolderSort,
+    /// Most disk space the cache of cloud pictures takes, in MB (the oldest go first).
+    pub cache_limit_mb: u32,
+    /// The Supermachine folder the app's own new pictures go into (created when missing), so
+    /// the gallery API can list them. Empty: no folder.
+    pub cloud_folder: String,
+    /// Cloud sync connections (Supermachine → this computer).
+    pub sync_connections: Vec<crate::sync::SyncConnection>,
+}
+
+impl LibrarySettings {
+    /// The default cache size: 1 GB.
+    pub const DEFAULT_CACHE_MB: u32 = 1024;
+    /// The smallest and largest cache allowed, in MB.
+    pub const CACHE_MB_RANGE: std::ops::RangeInclusive<u32> = 100..=100_000;
+    /// The default cloud folder for new pictures.
+    pub const DEFAULT_CLOUD_FOLDER: &'static str = "SuperImage Studio";
+    /// Longest cloud folder name kept.
+    pub const MAX_CLOUD_FOLDER_CHARS: usize = 100;
+
+    /// Repairs the cloud and sync fields (hand-edited files, old versions).
+    fn repair_cloud(&mut self) {
+        self.cache_limit_mb = self.cache_limit_mb.clamp(*Self::CACHE_MB_RANGE.start(), *Self::CACHE_MB_RANGE.end());
+        self.cloud_folder =
+            self.cloud_folder.trim().chars().filter(|c| !c.is_control()).take(Self::MAX_CLOUD_FOLDER_CHARS).collect::<String>().trim().to_owned();
+        let mut seen = std::collections::BTreeSet::new();
+        self.sync_connections.retain(|connection| !connection.id.is_empty() && seen.insert(connection.id.clone()));
+        for connection in &mut self.sync_connections {
+            connection.repair();
+        }
+    }
 }
 
 impl Default for LibrarySettings {
     fn default() -> Self {
-        Self { dir: String::new(), embed_metadata: true, thumbnail_size: 384, cloud_folder_sort: crate::remote::FolderSort::default() }
+        Self {
+            dir: String::new(),
+            embed_metadata: true,
+            thumbnail_size: 384,
+            cloud_folder_sort: crate::remote::FolderSort::default(),
+            cache_limit_mb: Self::DEFAULT_CACHE_MB,
+            cloud_folder: Self::DEFAULT_CLOUD_FOLDER.to_owned(),
+            sync_connections: Vec::new(),
+        }
     }
 }
 
@@ -232,11 +281,86 @@ pub struct WatchFolder {
     /// Unix ms when it was added: files created after it count as new on the first scan, even
     /// before the queue runner has looked at the folder.
     pub added_at: i64,
+    /// A folder each result is saved into as well ("" = none). Never the watched folder itself:
+    /// the results would be processed again.
+    pub output_folder: String,
+    /// Keeps the results in the library. Off needs an output folder.
+    pub to_library: bool,
+    /// The names of the files in the output folder, as a `naming` template ("" = the default
+    /// [`WatchFolder::DEFAULT_TEMPLATE`]). A prefix or suffix is a template around `{name}`.
+    pub name_template: String,
+    /// What happens to the original picture once its result is saved.
+    pub original: WatchOriginal,
+    /// Watches the folders inside it too.
+    pub subfolders: bool,
+    /// Network drive: lists the folder every [`WatchFolder::poll_secs`] seconds instead of
+    /// waiting for change events, which shares (SMB, NFS) do not deliver reliably.
+    pub poll: bool,
+    pub poll_secs: u32,
+}
+
+/// What happens to a watch folder's original picture after its result is saved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WatchOriginal {
+    /// It stays where it is.
+    #[default]
+    Leave,
+    /// It moves into the subfolder `processed` of the watched folder.
+    Processed,
+    /// It goes to the recycle bin (the trash), from where it can be restored.
+    RecycleBin,
+}
+
+impl WatchOriginal {
+    pub const ALL: [WatchOriginal; 3] = [WatchOriginal::Leave, WatchOriginal::Processed, WatchOriginal::RecycleBin];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WatchOriginal::Leave => "Leave it",
+            WatchOriginal::Processed => "Move to processed",
+            WatchOriginal::RecycleBin => "Recycle bin",
+        }
+    }
+}
+
+impl WatchFolder {
+    /// File names in the output folder when no template is set: `photo.png` → `photo_upscaled.png`.
+    pub const DEFAULT_TEMPLATE: &str = "{name}_{tool}";
+    /// The subfolder originals move into.
+    pub const PROCESSED: &str = "processed";
+    /// Seconds between two looks at a network folder when none is set, and the allowed range.
+    pub const POLL_SECS: u32 = 5;
+    pub const POLL_RANGE: std::ops::RangeInclusive<u32> = 2..=60;
+
+    /// The output file-name template in effect.
+    pub fn template(&self) -> &str {
+        if self.name_template.trim().is_empty() { Self::DEFAULT_TEMPLATE } else { self.name_template.trim() }
+    }
+
+    /// Seconds between two looks at a network folder, within [`WatchFolder::POLL_RANGE`].
+    pub fn poll_interval(&self) -> u32 {
+        if self.poll_secs == 0 { Self::POLL_SECS } else { self.poll_secs.clamp(*Self::POLL_RANGE.start(), *Self::POLL_RANGE.end()) }
+    }
 }
 
 impl Default for WatchFolder {
     fn default() -> Self {
-        Self { id: String::new(), path: String::new(), enabled: true, tool: ToolKind::Upscale, settings: Map::new(), added_at: 0 }
+        Self {
+            id: String::new(),
+            path: String::new(),
+            enabled: true,
+            tool: ToolKind::Upscale,
+            settings: Map::new(),
+            added_at: 0,
+            output_folder: String::new(),
+            to_library: true,
+            name_template: String::new(),
+            original: WatchOriginal::Leave,
+            subfolders: false,
+            poll: false,
+            poll_secs: Self::POLL_SECS,
+        }
     }
 }
 
@@ -257,6 +381,67 @@ impl Default for GenerationSettings {
     fn default() -> Self {
         Self { poll_secs: 3, video_poll_secs: 12, timeout_minutes: 20, parallel_jobs: 4 }
     }
+}
+
+/// How images leave the library: file names and the folders saved to recently.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ExportSettings {
+    /// File-name template (see `naming::PLACEHOLDERS`), e.g. `{prompt}_{date}_{n}`.
+    pub name_template: String,
+    /// Folders saved to recently, newest first, at most [`ExportSettings::MAX_RECENT_FOLDERS`].
+    pub recent_folders: Vec<String>,
+}
+
+impl Default for ExportSettings {
+    fn default() -> Self {
+        Self { name_template: crate::naming::DEFAULT_TEMPLATE.to_owned(), recent_folders: Vec::new() }
+    }
+}
+
+impl ExportSettings {
+    pub const MAX_RECENT_FOLDERS: usize = 5;
+
+    /// Puts `folder` first in the recent folders (moving it if it is already listed, also when
+    /// it is written differently: a trailing separator, or other letter case on Windows).
+    /// Returns whether anything changed.
+    pub fn remember_folder(&mut self, folder: &str) -> bool {
+        let folder = trim_folder(folder);
+        if folder.is_empty() {
+            return false;
+        }
+        let before = self.recent_folders.clone();
+        self.recent_folders.retain(|known| !same_folder(known, folder));
+        self.recent_folders.insert(0, folder.to_owned());
+        self.recent_folders.truncate(Self::MAX_RECENT_FOLDERS);
+        self.recent_folders != before
+    }
+
+    fn repair(&mut self) {
+        self.name_template = crate::naming::normalize_template(&self.name_template);
+        let mut folders: Vec<String> = Vec::new();
+        for folder in &self.recent_folders {
+            let folder = trim_folder(folder);
+            if !folder.is_empty() && !folders.iter().any(|known| same_folder(known, folder)) {
+                folders.push(folder.to_owned());
+            }
+        }
+        folders.truncate(Self::MAX_RECENT_FOLDERS);
+        self.recent_folders = folders;
+    }
+}
+
+/// A folder path without surrounding white space or trailing separators (a root such as `/` or
+/// `C:\` keeps its separator).
+fn trim_folder(folder: &str) -> &str {
+    let folder = folder.trim();
+    let trimmed = folder.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() || trimmed.ends_with(':') { folder } else { trimmed }
+}
+
+fn same_folder(a: &str, b: &str) -> bool {
+    // Windows and macOS file systems ignore case by default; Linux does not.
+    if cfg!(any(windows, target_os = "macos")) { a.to_lowercase() == b.to_lowercase() } else { a == b }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -288,6 +473,7 @@ pub struct Settings {
     pub watch_folders: Vec<WatchFolder>,
     pub generation: GenerationSettings,
     pub updates: UpdateSettings,
+    pub export: ExportSettings,
     /// Models the user starred, by id.
     pub favorite_models: Vec<String>,
 }
@@ -305,6 +491,7 @@ impl Default for Settings {
             watch_folders: Vec::new(),
             generation: GenerationSettings::default(),
             updates: UpdateSettings::default(),
+            export: ExportSettings::default(),
             favorite_models: Vec::new(),
         }
     }
@@ -359,9 +546,11 @@ impl Settings {
         generation.timeout_minutes = generation.timeout_minutes.clamp(1, 180);
         generation.parallel_jobs = generation.parallel_jobs.clamp(1, 10);
         self.library.thumbnail_size = self.library.thumbnail_size.clamp(128, 1024);
+        self.library.repair_cloud();
         self.claude.image_max_side = self.claude.image_max_side.clamp(256, 2048);
         self.claude.timeout_secs = self.claude.timeout_secs.clamp(20, 1800);
         self.claude.idea_count = self.claude.idea_count.clamp(1, 12);
+        self.export.repair();
         let budget = &mut self.budget;
         for value in [&mut budget.confirm_above_credits, &mut budget.confirm_above_gems] {
             if !value.is_finite() || *value < 0.0 {
@@ -421,6 +610,44 @@ mod tests {
         assert_eq!(patched.budget.daily_credits, Some(50.0));
         assert_eq!(patched.claude, settings.claude);
         assert!(settings.patched(&serde_json::json!({"generation": {"pollSecs": "fast"}})).is_err());
+    }
+
+    #[test]
+    fn settings_files_without_the_export_section_still_load_with_its_defaults() {
+        let old = br#"{"version": 1, "library": {"dir": "D:/Pictures"}, "favoriteModels": ["m1"]}"#;
+        let settings = Settings::from_json(old).unwrap();
+        assert_eq!(settings.export, ExportSettings::default());
+        assert_eq!(settings.library.dir, "D:/Pictures", "the rest still loads");
+        let written = Settings::from_json(&settings.to_json()).unwrap();
+        assert_eq!(written, settings, "the new section survives a round trip");
+    }
+
+    #[test]
+    fn recent_folders_keep_the_newest_first_without_duplicates() {
+        let mut export = ExportSettings::default();
+        for n in 0..8 {
+            assert!(export.remember_folder(&format!("C:/out/{n}")));
+        }
+        assert_eq!(export.recent_folders.len(), ExportSettings::MAX_RECENT_FOLDERS);
+        assert_eq!(export.recent_folders[0], "C:/out/7");
+        assert!(export.remember_folder("C:/out/5/"), "an older one moves to the front");
+        assert_eq!(export.recent_folders[0], "C:/out/5");
+        assert_eq!(export.recent_folders.iter().filter(|folder| folder.starts_with("C:/out/5")).count(), 1);
+        assert!(!export.remember_folder("C:/out/5"), "already first: nothing changes");
+        assert!(!export.remember_folder("   "));
+        assert_eq!(export.recent_folders.len(), ExportSettings::MAX_RECENT_FOLDERS);
+    }
+
+    #[test]
+    fn a_hostile_export_section_is_repaired() {
+        let long = "x".repeat(5000);
+        let json = format!(r#"{{"export": {{"nameTemplate": "  ", "recentFolders": ["", "/a", "/a/", "/b", "/c", "/d", "/e", "/f", "{long}"]}}}}"#);
+        let settings = Settings::from_json(json.as_bytes()).unwrap();
+        assert_eq!(settings.export.name_template, crate::naming::DEFAULT_TEMPLATE);
+        assert_eq!(settings.export.recent_folders, ["/a", "/b", "/c", "/d", "/e"]);
+        let patched = settings.patched(&serde_json::json!({"export": {"nameTemplate": long}})).unwrap();
+        assert_eq!(patched.export.name_template.chars().count(), crate::naming::MAX_TEMPLATE_CHARS);
+        assert!(settings.patched(&serde_json::json!({"export": {"recentFolders": "C:/"}})).is_err());
     }
 
     #[test]

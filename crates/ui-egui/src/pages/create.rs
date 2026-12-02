@@ -9,8 +9,8 @@ use superimage_core::remote::{FieldKind, Model, ModelKind, SchemaField};
 use superimage_core::request::{CONTROLNET_TYPES, SAMPLERS};
 use superimage_core::wildcards::WildcardMode;
 use superimage_core::{ClaudeTask, ComposeMode, Draft, JobState, LibraryImage, LibraryQuery};
+use superimage_engine::TaskKind;
 use superimage_engine::commands as c;
-use superimage_engine::{NoticeKind, TaskKind};
 
 use crate::app::{App, Dialog};
 use crate::icons::{self, Icon};
@@ -21,13 +21,39 @@ use crate::widgets::{self, Variant};
 const FEED_LIMIT: u32 = 120;
 /// Gap between feed tiles.
 const FEED_GAP: f32 = 6.0;
-/// Room the floating prompt box keeps below the feed.
+/// Room the floating prompt box keeps below the feed until its height is known.
 const PROMPT_ROOM: f32 = 170.0;
+/// Side of the model's picture on its card.
+const MODEL_THUMB: f32 = 48.0;
+/// How strongly the brand colours tint the picture of a model that has none, over the well:
+/// in the dark theme, and in the light one (where the well is white).
+const PLACEHOLDER_TINT_DARK: f32 = 0.55;
+const PLACEHOLDER_TINT_LIGHT: f32 = 0.88;
+/// Gradient samples between two brand stops of that placeholder.
+const PLACEHOLDER_STEPS: usize = 4;
+/// Generate is at least this wide where the footer has room.
+const GENERATE_WIDTH: f32 = 140.0;
+/// Width of the bar while Claude is at work on the prompt.
+const BUSY_BAR: f32 = 40.0;
+/// The chip that holds the helpers that do not fit, and the least widths of its menu, of the
+/// Improve menu and of its instruction field.
+const MORE: &str = "More";
+const MORE_MENU_WIDTH: f32 = 160.0;
+const IMPROVE_MENU_WIDTH: f32 = 240.0;
+const INSTRUCTION_WIDTH: f32 = 170.0;
+/// The button that puts Claude's rewrite or translation into the prompt.
+const SUGGESTION: &str = "Use Claude's version";
 
 /// Form revision, catalog time, settings revision.
 type EstimateKey = (u64, i64, u64);
-/// The price line and the plan's warnings.
-type PriceLine = (String, Vec<String>);
+
+/// The price of the form: its line from longest to shortest (all of it; without the job count;
+/// the price alone), and the plan's warnings (shown on hover).
+#[derive(Clone, Debug)]
+struct PriceLine {
+    variants: Vec<String>,
+    warnings: Vec<String>,
+}
 
 #[derive(Default)]
 pub struct CreatePage {
@@ -42,11 +68,12 @@ pub struct CreatePage {
     seed_text: Option<String>,
     grid_x: Option<String>,
     grid_y: Option<String>,
-    /// The cost line for the current form, by workspace revision.
-    /// The price line and what it was computed from: form revision, catalog time, settings revision.
-    /// The price line and the plan's warnings (shown on hover), or why there is no plan.
+    /// The form's price, or why there is no plan, and what it was computed from.
     estimate: Option<(EstimateKey, Result<PriceLine, String>)>,
     feed: Option<(u64, Vec<LibraryImage>)>,
+    /// Height of the floating prompt box when last drawn (0: not yet): the feed scrolls its last
+    /// row clear of it.
+    prompt_height: f32,
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
@@ -59,19 +86,19 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| settings(app, ui, &t));
         });
-    if app.ui.show_inspector && app.session.focused_image().is_some() {
-        egui::Panel::right("create-inspector")
-            .default_size(t.size.inspector)
-            .size_range(280.0..=560.0)
-            .resizable(true)
-            .frame(Frame::NONE.fill(t.surface.panel))
-            .show(ui, |ui| super::inspector::show(app, ui));
-    }
-    egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.background)).show(ui, |ui| {
-        let area = ui.max_rect();
+    let floating = crate::gallery::details::dock(app, ui, crate::gallery::Source::Local, "create-inspector", 0.0);
+    let central = egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
+        let mut area = ui.max_rect();
+        if floating {
+            // The results and the prompt stay left of the floating details panel.
+            area.max.x -= crate::gallery::details::float_width(&t, area);
+        }
         feed(app, ui, &t, area);
         prompt_box(app, ui, &t, area);
     });
+    if floating {
+        crate::gallery::details::float(app, ui.ctx(), central.response.rect, crate::gallery::Source::Local, "create-inspector-float");
+    }
     if app.create.model_picker {
         model_picker(app, ui.ctx(), &t);
     }
@@ -132,13 +159,19 @@ fn model_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                let (rect, _) = ui.allocate_exact_size(vec2(48.0, 48.0), Sense::hover());
-                ui.painter().rect_filled(rect, CornerRadius::same(t.radius.control), t.surface.sunken);
-                if let Some(url) = model.as_ref().and_then(|model| model.featured_image.clone())
-                    && let Some(texture) = app.images.web(&url)
-                {
-                    let [w, h] = texture.size().map(|v| v as f32);
-                    ui.painter().image(texture.id(), rect, super::cover_uv(w, h), Color32::WHITE);
+                let (rect, _) = ui.allocate_exact_size(vec2(MODEL_THUMB, MODEL_THUMB), Sense::hover());
+                let radius = CornerRadius::same(t.radius.surface);
+                let texture = model.as_ref().and_then(|model| model.featured_image.as_deref()).and_then(|url| app.images.web(url));
+                match (&model, texture) {
+                    (_, Some(texture)) => {
+                        let uv = crate::fx::tiles::cover_uv(texture.resolution_vec2(), rect.size());
+                        ui.painter().add(crate::fx::tiles::rounded_image(rect, radius, texture.id(), uv, Color32::WHITE));
+                    }
+                    (Some(model), None) => model_placeholder(ui, t, rect, radius, model),
+                    (None, None) => {
+                        ui.painter().rect(rect, radius, t.state.wash, Stroke::new(1.0, t.line.control_edge), egui::StrokeKind::Inside);
+                        icons::paint(ui, rect, Icon::Models, t.size.icon_md, t.text.faint);
+                    }
                 }
                 ui.vertical(|ui| match &model {
                     Some(model) => {
@@ -178,6 +211,32 @@ fn model_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, "Choose model"));
     if response.on_hover_text("Choose model").clicked() {
         app.create.model_picker = true;
+    }
+}
+
+/// The picture of a model that has none: a soft wash of the brand colours with the model's
+/// initials, so the card never shows an empty box.
+fn model_placeholder(ui: &Ui, t: &Tokens, rect: Rect, radius: CornerRadius, model: &Model) {
+    use crate::fx::foundations::mix_oklab;
+    use crate::fx::gradients::{LinearGradient, linear_gradient_mesh};
+    let tint = if t.fx.dark { PLACEHOLDER_TINT_DARK } else { PLACEHOLDER_TINT_LIGHT };
+    let stops: Vec<(f32, Color32)> = t.fx.brand_stops().iter().map(|(at, color)| (*at, mix_oklab(t.surface.sunken, *color, tint))).collect();
+    let gradient = LinearGradient::new(t.fx.brand_angle, &stops);
+    ui.painter().add(linear_gradient_mesh(ui.ctx(), rect, radius, &gradient, PLACEHOLDER_STEPS));
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, t.line.divider), egui::StrokeKind::Inside);
+    let font = egui::FontId::new(t.font.title, theme::semibold());
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initials(&model.title), font, t.fx.ink_on_color);
+}
+
+/// "MG" for "Mock General", "Fl" for "Flux": the first letters of the first two words (without
+/// the "Supermachine" every title starts with), or the first two of a single word.
+pub fn initials(title: &str) -> String {
+    let title = title.strip_prefix("Supermachine ").unwrap_or(title);
+    let words: Vec<&str> = title.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    match words.as_slice() {
+        [] => "?".to_owned(),
+        [word] => word.chars().take(2).collect(),
+        [first, second, ..] => first.chars().take(1).chain(second.chars().take(1)).flat_map(char::to_uppercase).collect(),
     }
 }
 
@@ -233,6 +292,7 @@ fn classic_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model
             }
         }
     });
+    split_hint(app, ui, t, draft, model);
     seed_row(app, ui, t, draft);
     // LoRA style and character, when the model supports them.
     if model.capabilities.lora {
@@ -242,11 +302,49 @@ fn classic_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model
         character_row(app, ui, draft, model);
     }
     ui.add_space(t.space.item);
-    let header = egui::CollapsingHeader::new(RichText::new("ADVANCED").family(theme::hud()).size(t.font.hud).color(t.text.faint))
+    let header = egui::CollapsingHeader::new(RichText::new("Advanced").family(theme::semibold()).size(t.font.label).color(t.text.muted))
         .id_salt("advanced")
         .default_open(app.create.advanced_open);
     let response = header.show(ui, |ui| advanced(app, ui, t, draft, model));
     app.create.advanced_open = response.fully_open();
+}
+
+/// The hint under the image count when `model` makes fewer images per request than asked for:
+/// the planner sends such a request as several jobs (`Catalog::max_images`, from the measured
+/// and the learned per-model limits). `None` when one job makes them all.
+pub fn split_hint_text(model_title: &str, max: u32, count: u32, mode: ComposeMode) -> Option<String> {
+    if max == 0 || count <= max {
+        return None;
+    }
+    let name = model_title.strip_prefix("Supermachine ").unwrap_or(model_title);
+    let jobs = count.div_ceil(max);
+    let at_once = if max == 1 { "one image at a time".to_owned() } else { format!("at most {max} at once") };
+    Some(match mode {
+        ComposeMode::Single => format!("{name} makes {at_once}: {count} images run as {jobs} jobs"),
+        ComposeMode::Batch | ComposeMode::Grid => format!("{name} makes {at_once}: each request of {count} images runs as {jobs} jobs"),
+    })
+}
+
+/// One quiet tinted line with an "i" under the image count; see [`split_hint_text`].
+fn split_hint(app: &App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model) {
+    let max = app.session.catalog().max_images(model);
+    let Some(text) = split_hint_text(&model.title, max, draft.images_per_job(Some(model)), draft.mode) else { return };
+    ui.add_space(t.space.tight);
+    Frame::new()
+        .fill(t.accent.soft)
+        .corner_radius(CornerRadius::same(t.radius.control))
+        .inner_margin(Margin::symmetric(t.space.pad_control as i8, t.space.inline as i8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = t.space.inline;
+                widgets::info(
+                    ui,
+                    "Supermachine refuses more images per request for this model, so the app sends the rest as extra jobs. The price stays the same, and every job shows in the Queue.",
+                );
+                ui.add(egui::Label::new(RichText::new(text).size(t.font.caption).color(t.text.normal)).wrap());
+            });
+        });
 }
 
 fn seed_row(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
@@ -389,6 +487,7 @@ fn advanced(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model
             app.run(c::DRAFT_SET, json!({"sampler": sampler}));
         }
     });
+    super::library::cloud_folder_row(app, ui, draft.folder_id.as_ref());
     if model.capabilities.img2img {
         image_slot(
             app,
@@ -488,7 +587,7 @@ fn image_slot(app: &mut App, ui: &mut Ui, t: &Tokens, slot: &str, label: &str, h
             if let ImageRef::Library(id) = image
                 && let Some(texture) = app.images.thumb(*id)
             {
-                let [w, h] = texture.size().map(|v| v as f32);
+                let [w, h] = texture.resolution().map(|v| v as f32);
                 ui.painter().image(texture.id(), rect, super::cover_uv(w, h), Color32::WHITE);
             } else {
                 icons::paint(ui, rect, Icon::Library, 16.0, t.text.muted);
@@ -501,18 +600,12 @@ fn image_slot(app: &mut App, ui: &mut Ui, t: &Tokens, slot: &str, label: &str, h
         None => {
             let choose = widgets::icon_text_button(ui, Icon::Folder, "Choose…", Variant::Secondary);
             if widgets::named(choose, &format!("Choose the {}…", label.to_lowercase()))
-                .on_hover_text("Or drop an image on the window, or paste one (Ctrl+V).")
+                .on_hover_text("Recent pictures, the library, your cloud gallery or a file. Or drop an image on the window, or paste one (Ctrl+V).")
                 .clicked()
             {
-                let picked = app.platform.pick_images.as_ref().map(|pick| pick(false)).unwrap_or_default();
-                if let Some(path) = picked.first() {
-                    app.run(c::DRAFT_SET_IMAGE, json!({"slot": slot, "image": path.to_string_lossy()}));
-                }
-            }
-            if let Some(focused) = app.session.focused_image()
-                && widgets::button(ui, "Use selected", Variant::Ghost).on_hover_text("The image shown in the inspector").clicked()
-            {
-                app.run(c::DRAFT_SET_IMAGE, json!({"slot": slot, "image": focused.0}));
+                // The one image picker (gallery::picker) sets the slot.
+                let target = crate::gallery::picker::Target::Draft { slot: slot.to_owned(), append: false };
+                crate::gallery::picker::open(app, target, &format!("the {}", label.to_lowercase()));
             }
         }
     });
@@ -764,7 +857,7 @@ fn grid_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
             }
         }
     }
-    widgets::faint(ui, format!("{} picture(s) in the grid.", draft.grid.cell_count()));
+    widgets::faint(ui, format!("{} in the grid.", crate::widgets::count(draft.grid.cell_count(), "picture", "pictures")));
 }
 
 fn presets(app: &mut App, ui: &mut Ui, t: &Tokens) {
@@ -820,10 +913,13 @@ fn feed(app: &mut App, ui: &mut Ui, t: &Tokens, area: Rect) {
         .map(|job| (job.label.clone(), job.expected, matches!(job.state, JobState::Queued | JobState::Held { .. })))
         .collect();
     let inner = area.shrink2(vec2(t.space.pad_panel, 0.0));
-    let mut feed_ui = ui.new_child(
-        egui::UiBuilder::new().max_rect(Rect::from_min_max(inner.min + vec2(0.0, t.space.pad_panel), pos2(inner.max.x, inner.max.y - PROMPT_ROOM))),
-    );
+    // The prompt box floats over the feed's bottom: the feed scrolls under it, and its last row
+    // can scroll clear of it (the box's height, its gap to the bottom and one above it).
+    let room = if app.create.prompt_height > 0.0 { app.create.prompt_height + 2.0 * t.space.pad_panel } else { PROMPT_ROOM };
+    let top = inner.min.y + t.space.pad_panel;
     if images.is_empty() && running.is_empty() {
+        let above = Rect::from_min_max(pos2(inner.min.x, top), pos2(inner.max.x, inner.max.y - room));
+        let mut feed_ui = ui.new_child(egui::UiBuilder::new().max_rect(above));
         let has_key = app.session.has_key();
         let (title, body) = if has_key {
             ("Nothing made yet", "Write a prompt below and press Generate (Ctrl+Enter). Your pictures appear here and in the Library.")
@@ -835,12 +931,13 @@ fn feed(app: &mut App, ui: &mut Ui, t: &Tokens, area: Rect) {
         }
         return;
     }
-    let side = app.ui.thumb_size.clamp(96.0, 360.0);
+    let mut feed_ui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(pos2(inner.min.x, top), inner.max)));
+    let side = app.ui.thumb_size.clamp(crate::gallery::tile::THUMB_MIN, crate::gallery::tile::THUMB_MAX);
     egui::ScrollArea::vertical().id_salt("feed").auto_shrink([false, false]).show(&mut feed_ui, |ui| {
         let columns = ((ui.available_width() + FEED_GAP) / (side + FEED_GAP)).floor().max(1.0) as usize;
         let side = (ui.available_width() - FEED_GAP * (columns as f32 - 1.0)) / columns as f32;
-        let order: Vec<superimage_core::ImageId> = images.iter().map(|image| image.id).collect();
-        let selection = app.session.selection().images.clone();
+        let order: Vec<crate::gallery::Key> = images.iter().map(|image| crate::gallery::Key::Local(image.id)).collect();
+        let grid = crate::gallery::tile::Grid::new(app, crate::gallery::Source::Local, order, columns);
         let mut tiles: Vec<Tile> =
             running.iter().flat_map(|(label, expected, waiting)| (0..*expected).map(|_| Tile::Pending(label.clone(), *waiting))).collect();
         tiles.extend(images.iter().cloned().map(|image| Tile::Done(Box::new(image))));
@@ -851,22 +948,16 @@ fn feed(app: &mut App, ui: &mut Ui, t: &Tokens, area: Rect) {
                     match tile {
                         Tile::Pending(label, waiting) => pending_tile(ui, t, side, label, *waiting),
                         Tile::Done(image) => {
-                            let response = super::image_tile(app, ui, image, side, selection.contains(&image.id));
-                            if response.clicked() {
-                                super::select_click(app, ui, image.id, &order);
-                                app.ui.show_inspector = true;
-                            }
-                            if response.double_clicked() {
-                                app.run(c::DRAFT_FROM_IMAGE, json!({"id": image.id.0}));
-                            }
-                            tile_menu(app, &response, image);
+                            let item = crate::gallery::Item::Local(image.clone());
+                            crate::gallery::tile::tile(app, ui, &item, side, &grid);
                         }
                     }
                 }
             });
             ui.add_space(FEED_GAP);
         }
-        ui.add_space(t.space.section);
+        crate::gallery::tile::keyboard(app, ui, &grid);
+        ui.add_space(room);
     });
 }
 
@@ -875,72 +966,45 @@ enum Tile {
     Done(Box<LibraryImage>),
 }
 
+/// A picture still being made: a rounded placeholder with a soft shimmer (still while waiting
+/// for its turn), at the size the picture will have.
 fn pending_tile(ui: &mut Ui, t: &Tokens, side: f32, label: &str, waiting: bool) {
+    use crate::fx::tiles::{SkeletonStyle, paint_skeleton, skeleton_phase};
     let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::ZERO, t.surface.sunken);
-    ui.painter().rect_stroke(rect.shrink(0.5), CornerRadius::ZERO, Stroke::new(1.0, t.line.dashed), egui::StrokeKind::Inside);
-    let time = ui.input(|input| input.time) as f32;
-    let pulse = 0.5 + 0.5 * (time * 2.0).sin();
-    let color = if waiting { t.text.faint } else { t.accent.solid.gamma_multiply(0.5 + 0.5 * pulse) };
-    icons::paint(ui, rect, Icon::Create, 24.0, color);
-    let text = if waiting { "Waiting" } else { "Generating" };
+    let radius = CornerRadius::same(t.radius.surface);
+    ui.painter().rect_filled(rect, radius, t.surface.sunken);
+    let (style, phase) = if waiting { (SkeletonStyle::Pulse, 0.0) } else { (SkeletonStyle::Shimmer, skeleton_phase(ui, &t.fx)) };
+    paint_skeleton(ui.painter(), rect, radius, style, phase, &t.fx);
+    ui.painter().rect_stroke(rect, radius, Stroke::new(1.0, t.line.divider), egui::StrokeKind::Inside);
+    let text = if waiting { "Waiting for its turn" } else { "Generating…" };
+    icons::paint(
+        ui,
+        Rect::from_center_size(rect.center() - vec2(0.0, 10.0), vec2(24.0, 24.0)),
+        Icon::Create,
+        22.0,
+        if waiting { t.text.faint } else { t.accent.solid },
+    );
     ui.painter().text(
-        rect.center_bottom() + vec2(0.0, -14.0),
+        rect.center() + vec2(0.0, 16.0),
         egui::Align2::CENTER_CENTER,
         text,
-        egui::FontId::new(t.font.hud, theme::hud()),
-        t.text.faint,
+        egui::FontId::new(t.font.caption, theme::medium()),
+        t.text.muted,
     );
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(60));
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, format!("{text}: {label}")));
-}
-
-/// Right-click menu of a result.
-pub fn tile_menu(app: &mut App, response: &egui::Response, image: &LibraryImage) {
-    response.context_menu(|ui| {
-        if ui.button("Remix (load its settings)").clicked() {
-            app.run(c::DRAFT_FROM_IMAGE, json!({"id": image.id.0}));
-            ui.close();
-        }
-        if ui.button("Variations").clicked() {
-            app.run(c::GENERATE_VARIATIONS, json!({"id": image.id.0}));
-            ui.close();
-        }
-        if ui.button("Upscale ×2").clicked() {
-            app.run(c::TOOL_RUN, json!({"tool": "upscale", "image": image.id.0, "settings": {"factor": 2.0}}));
-            ui.close();
-        }
-        if ui.button("Remove background").clicked() {
-            app.run(c::TOOL_RUN, json!({"tool": "removeBackground", "image": image.id.0}));
-            ui.close();
-        }
-        if ui.button(if image.favorite { "Unmark favourite" } else { "Mark favourite" }).clicked() {
-            app.run(c::LIBRARY_FAVORITE, json!({"ids": [image.id.0], "favorite": !image.favorite}));
-            ui.close();
-        }
-        if ui.button("Copy prompt").clicked() {
-            ui.ctx().copy_text(image.prompt.clone());
-            app.toast(NoticeKind::Success, "Copied", "The prompt is on the clipboard.");
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("Delete…").clicked() {
-            app.dialog = Some(Dialog::ConfirmDelete { ids: vec![image.id], cloud: false });
-            ui.close();
-        }
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, format!("{text} {label}")));
 }
 
 // --- Prompt box ----------------------------------------------------------------------------------
 
 fn prompt_box(app: &mut App, ui: &mut Ui, t: &Tokens, area: Rect) {
     let width = (area.width() - 2.0 * t.space.pad_panel).min(860.0);
+    // A floating surface: raised fill, a stronger hairline, layered soft shadows (painted below
+    // the frame once its size is known).
     let frame = Frame::new()
         .fill(t.surface.raised)
-        .stroke(Stroke::new(1.0, t.line.divider))
+        .stroke(Stroke::new(1.0, t.line.control_edge))
         .corner_radius(CornerRadius::same(t.radius.prompt))
-        .shadow(egui::epaint::Shadow { offset: [0, 8], blur: 24, spread: 0, color: t.surface.shadow })
-        .inner_margin(Margin::symmetric(14, 12));
+        .inner_margin(Margin::symmetric(12, 10));
     egui::Area::new(egui::Id::unique("prompt-box"))
         .order(egui::Order::Middle)
         .fixed_pos(pos2(area.center().x - width / 2.0, area.bottom()))
@@ -948,10 +1012,20 @@ fn prompt_box(app: &mut App, ui: &mut Ui, t: &Tokens, area: Rect) {
         .constrain(false)
         .show(ui.ctx(), |ui| {
             ui.set_width(width);
-            frame.show(ui, |ui| {
-                ui.set_width(width - 28.0);
+            let shadows = ui.painter().add(egui::Shape::Noop);
+            let shown = frame.show(ui, |ui| {
+                ui.set_width(width - 24.0);
                 prompt_contents(app, ui, t);
             });
+            let height = shown.response.rect.height();
+            if (height - app.create.prompt_height).abs() > 0.5 {
+                // The feed below planned its room with the old height.
+                app.create.prompt_height = height;
+                ui.ctx().request_repaint();
+            }
+            let radius = CornerRadius::same(t.radius.prompt);
+            let layers: Vec<egui::Shape> = t.fx.elevation.dialog.iter().map(|layer| layer.as_shape(shown.response.rect, radius).into()).collect();
+            ui.painter().set(shadows, egui::Shape::Vec(layers));
             ui.add_space(t.space.pad_panel);
         });
 }
@@ -1009,124 +1083,362 @@ fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
             app.session.commit_gesture();
         }
     }
-    ui.add_space(6.0);
-    let mut cost_fits = true;
-    ui.horizontal(|ui| {
-        if classic
-            && widgets::chip(ui, "Avoid", app.create.negative_open).on_hover_text("Negative prompt: what should not be in the picture").clicked()
-        {
-            app.create.negative_open = !app.create.negative_open;
+    ui.add_space(t.space.item);
+    footer(app, ui, t, &draft, classic);
+}
+
+/// A helper under the prompt, in the order they are shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Helper {
+    Avoid,
+    Snippets,
+    Ideas,
+    Improve,
+    Translate,
+}
+
+impl Helper {
+    fn label(self) -> &'static str {
+        match self {
+            Helper::Avoid => "Avoid",
+            Helper::Snippets => "Snippets",
+            Helper::Ideas => "Ideas",
+            Helper::Improve => "Improve",
+            Helper::Translate => "Translate",
         }
-        if widgets::chip(ui, "Snippets", app.create.snippets_open).on_hover_text("Ready-made prompt pieces and wildcard lists").clicked() {
-            app.create.snippets_open = !app.create.snippets_open;
+    }
+
+    /// Why one would use it; `busy`: Claude is at work on it.
+    fn help(self, busy: bool) -> &'static str {
+        match self {
+            Helper::Avoid => "Negative prompt: what should not be in the picture",
+            Helper::Snippets => "Ready-made prompt pieces and wildcard lists",
+            Helper::Ideas if busy => "Claude is writing prompts…",
+            Helper::Ideas => "Claude turns a few words (in any language) into ready prompts",
+            Helper::Improve => "Claude rewrites your prompt: choose how",
+            Helper::Translate => "Claude translates the prompt into English (image models understand English best)",
         }
-        ui.add_space(4.0);
-        claude_buttons(app, ui, t);
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            // A form the planner refuses (a grid without values …) cannot be generated: the reason
-            // is the price line's error, shown beside the button.
-            let plan_error = app.create.estimate.as_ref().and_then(|(_, line)| line.as_ref().err().cloned());
-            let enabled = app.session.enabled(c::GENERATE_RUN) && !draft.prompt.trim().is_empty() && plan_error.is_none();
-            let label = match draft.mode {
-                ComposeMode::Single => "Generate",
-                ComposeMode::Batch => "Generate batch",
-                ComposeMode::Grid => "Generate grid",
-            };
-            let response = ui.add_enabled_ui(enabled, |ui| widgets::button_full(ui, Some(Icon::Create), label, Variant::Primary, 140.0)).inner;
-            let why = app.session.disabled_reason(c::GENERATE_RUN).map(|why| why.to_string()).or(plan_error);
-            let response = match why {
-                Some(why) => response.on_disabled_hover_text(why),
-                None => response.on_hover_text("Ctrl+Enter"),
-            };
-            if response.clicked() {
-                app.run(c::GENERATE_RUN, json!({}));
-            }
-            cost_fits = cost_line(app, ui, t);
-        });
-    });
-    if !cost_fits {
-        // A narrow window: the price goes on a row of its own under the buttons.
-        let row = vec2(ui.available_width(), ui.spacing().interact_size.y);
-        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-            cost_line(app, ui, t);
-        });
+    }
+
+    /// The Claude task behind it, for Claude's helpers.
+    fn task(self) -> Option<ClaudeTask> {
+        match self {
+            Helper::Avoid | Helper::Snippets => None,
+            Helper::Ideas => Some(ClaudeTask::Ideas),
+            Helper::Improve => Some(ClaudeTask::Enhance),
+            Helper::Translate => Some(ClaudeTask::Translate),
+        }
     }
 }
 
-fn claude_buttons(app: &mut App, ui: &mut Ui, t: &Tokens) {
-    let settings = app.session.settings().claude.clone();
-    if !settings.enabled {
-        return;
-    }
-    let busy = |app: &App, task| app.session.busy(&TaskKind::Claude(task));
-    if settings.is_enabled(ClaudeTask::Ideas) {
-        let help = if busy(app, ClaudeTask::Ideas) {
-            "Claude is writing prompts…"
-        } else {
-            "Claude turns a few words (in any language) into ready prompts"
-        };
-        if widgets::chip(ui, "Ideas", app.create.ideas_open).on_hover_text(help).clicked() {
-            app.create.ideas_open = !app.create.ideas_open;
+/// The helpers offered now: Avoid for models with a negative prompt, Claude's when switched on.
+fn helpers(app: &App, classic: bool) -> Vec<Helper> {
+    let claude = &app.session.settings().claude;
+    [Helper::Avoid, Helper::Snippets, Helper::Ideas, Helper::Improve, Helper::Translate]
+        .into_iter()
+        .filter(|helper| match helper.task() {
+            None => *helper != Helper::Avoid || classic,
+            Some(task) => claude.enabled && claude.is_enabled(task),
+        })
+        .collect()
+}
+
+/// What Claude is doing or what went wrong, shown after the helpers.
+enum Status {
+    Busy,
+    Failed(String),
+}
+
+impl Status {
+    fn width(&self, t: &Tokens) -> f32 {
+        match self {
+            Status::Busy => BUSY_BAR,
+            Status::Failed(_) => t.size.icon_md,
         }
     }
-    if settings.is_enabled(ClaudeTask::Enhance) {
-        let response = ui
-            .add_enabled_ui(!busy(app, ClaudeTask::Enhance), |ui| widgets::chip(ui, "Improve", false))
-            .inner
-            .on_hover_text("Claude rewrites your prompt: choose how");
-        egui::Popup::menu(&response).show(|ui| {
-            ui.set_min_width(240.0);
-            widgets::hud(ui, "How should Claude change it?");
-            for preset in ["More detail", "Shorter", "More cinematic", "As a watercolor", "Photorealistic", "For the chosen model"] {
-                if ui.button(preset).clicked() {
-                    app.create.instruction = preset.to_owned();
-                    app.run(c::CLAUDE_ENHANCE, json!({"instruction": preset}));
-                    ui.close();
-                }
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                widgets::text_field(ui, &mut app.create.instruction, "Your own instruction", 170.0);
-                if widgets::button(ui, "Go", Variant::Secondary).clicked() {
-                    app.run(c::CLAUDE_ENHANCE, json!({"instruction": app.create.instruction}));
-                    ui.close();
-                }
-            });
-        });
-    }
-    if settings.is_enabled(ClaudeTask::Translate) {
-        let response = ui
-            .add_enabled_ui(!busy(app, ClaudeTask::Translate), |ui| widgets::chip(ui, "Translate", false))
-            .inner
-            .on_hover_text("Claude translates the prompt into English (image models understand English best)");
-        if response.clicked() {
-            app.run(c::CLAUDE_TRANSLATE, json!({}));
-        }
-    }
-    // Claude's latest rewrite or translation, offered once.
-    let suggestion = app
-        .session
-        .claude()
-        .rewrite
-        .as_ref()
-        .map(|rewrite| ("rewrite", rewrite.prompt.clone(), rewrite.changes.clone()))
-        .or_else(|| app.session.claude().translation.clone().map(|text| ("translation", text, "Translated".to_owned())));
-    if let Some((what, text, note)) = suggestion
-        && text != app.session.draft().prompt
-    {
-        let response = widgets::button(ui, "Use Claude's version", Variant::Accent).on_hover_text(format!("{note}\n\n{text}"));
-        if response.clicked() {
-            app.run(c::CLAUDE_APPLY, json!({"what": what}));
-        }
+}
+
+fn statuses(app: &App) -> Vec<Status> {
+    let mut statuses = Vec::new();
+    if !app.session.settings().claude.enabled {
+        return statuses;
     }
     for task in [ClaudeTask::Enhance, ClaudeTask::Translate, ClaudeTask::Ideas] {
-        if busy(app, task) {
-            widgets::progress(ui, None, 40.0);
+        if app.session.busy(&TaskKind::Claude(task)) {
+            statuses.push(Status::Busy);
             break;
         }
         if let Some(error) = app.session.claude().error(task) {
-            icons::show(ui, Icon::Warning, 16.0, t.status.bad.fg).on_hover_text(error.to_owned());
+            statuses.push(Status::Failed(error.to_owned()));
         }
+    }
+    statuses
+}
+
+/// Claude's latest rewrite or translation, offered once while it differs from the prompt:
+/// what it is, its text, and what changed.
+fn suggestion(app: &App) -> Option<(&'static str, String, String)> {
+    if !app.session.settings().claude.enabled {
+        return None;
+    }
+    let claude = app.session.claude();
+    let (what, text, note) = claude
+        .rewrite
+        .as_ref()
+        .map(|rewrite| ("rewrite", rewrite.prompt.clone(), rewrite.changes.clone()))
+        .or_else(|| claude.translation.clone().map(|text| ("translation", text, "Translated".to_owned())))?;
+    (text != app.session.draft().prompt).then_some((what, text, note))
+}
+
+/// The label of the Generate button for the form's mode.
+fn generate_label(mode: ComposeMode) -> &'static str {
+    match mode {
+        ComposeMode::Single => "Generate",
+        ComposeMode::Batch => "Generate batch",
+        ComposeMode::Grid => "Generate grid",
+    }
+}
+
+/// The width of the first `count` helpers side by side (Claude's a little apart), and of a
+/// "More" chip after them when `more` is given.
+fn helpers_width(helpers: &[Helper], widths: &[f32], count: usize, more: Option<f32>, spacing: f32, apart: f32) -> f32 {
+    let shown = &helpers[..count.min(helpers.len())];
+    let mut width: f32 = widths.iter().take(shown.len()).sum::<f32>() + spacing * shown.len().saturating_sub(1) as f32;
+    if shown.iter().any(|helper| helper.task().is_none()) && shown.iter().any(|helper| helper.task().is_some()) {
+        width += apart;
+    }
+    if let Some(more) = more {
+        width += more + if shown.is_empty() { 0.0 } else { spacing };
+    }
+    width
+}
+
+/// The footer under the prompt: the helpers, Claude's suggestion and status, the price, and
+/// Generate. One row when all of it fits; else the helpers get a row (those that do not fit go
+/// into a "More" menu) and the price and Generate the next, the price shortened before it would
+/// be cut ("4 credits · 4 images · 2 jobs", "4 credits · 4 images", "4 credits"). Nothing wraps,
+/// is cut off or overlaps, and the price stays beside Generate down to the narrowest box.
+fn footer(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, classic: bool) {
+    let helpers = helpers(app, classic);
+    let suggestion = suggestion(app);
+    let statuses = statuses(app);
+    let price = price(app);
+    let spacing = ui.spacing().item_spacing.x;
+    let full = ui.available_width();
+    let label = generate_label(draft.mode);
+    let generate = [widgets::button_width(ui, true, label).max(GENERATE_WIDTH), widgets::button_width(ui, true, label)];
+    let widths: Vec<f32> = helpers.iter().map(|helper| widgets::chip_width(ui, helper.label())).collect();
+    let suggestion_width = suggestion.as_ref().map_or(0.0, |_| widgets::button_width(ui, false, SUGGESTION) + spacing);
+    let status_width: f32 = statuses.iter().map(|status| status.width(t) + spacing).sum();
+    let (texts, font) = price_texts(&price, t);
+    let price_widths: Vec<f32> = texts.iter().map(|text| ui.painter().layout_no_wrap(text.clone(), font.clone(), t.text.muted).size().x).collect();
+    let all = helpers_width(&helpers, &widths, helpers.len(), None, spacing, t.space.inline) + suggestion_width + status_width;
+    if all + t.space.section + price_widths[0] + spacing + generate[0] <= full {
+        ui.horizontal(|ui| {
+            helper_row(app, ui, t, &helpers, helpers.len());
+            suggestion_button(app, ui, suggestion.as_ref());
+            status_items(ui, t, &statuses);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                generate_button(app, ui, draft, generate[0]);
+                price_label(ui, t, &price, 0);
+            });
+        });
+        return;
+    }
+    // Claude's suggestion gets a row of its own when it would leave no room for "More".
+    let more = widgets::menu_chip_width(ui, MORE);
+    let own_row = suggestion_width + status_width + more > full;
+    if own_row {
+        suggestion_button(app, ui, suggestion.as_ref());
+        ui.add_space(t.space.inline);
+    }
+    let room = full - status_width - if own_row { 0.0 } else { suggestion_width };
+    let fits = |count: usize, more: Option<f32>| helpers_width(&helpers, &widths, count, more, spacing, t.space.inline) <= room;
+    let shown = if fits(helpers.len(), None) { helpers.len() } else { (0..helpers.len()).rev().find(|count| fits(*count, Some(more))).unwrap_or(0) };
+    ui.horizontal(|ui| {
+        ui.set_min_height(t.size.control_sm);
+        helper_row(app, ui, t, &helpers, shown);
+        if shown < helpers.len() {
+            more_menu(app, ui, &helpers[shown..]);
+        }
+        if !own_row {
+            suggestion_button(app, ui, suggestion.as_ref());
+        }
+        status_items(ui, t, &statuses);
+    });
+    ui.add_space(t.space.inline);
+    // The longest price that fits beside the widest Generate that leaves room for it.
+    let choice =
+        (0..texts.len()).flat_map(|text| generate.map(|button| (text, button))).find(|(text, button)| price_widths[*text] + spacing + button <= full);
+    let row = vec2(full, t.size.control_md);
+    match choice {
+        Some((text, button)) => {
+            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+                generate_button(app, ui, draft, button);
+                price_label(ui, t, &price, text);
+            });
+        }
+        None => {
+            // Not even the price alone fits beside the button: it gets a row of its own above it.
+            match &price {
+                Ok(_) => {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| price_label(ui, t, &price, texts.len() - 1));
+                }
+                Err(error) => {
+                    ui.add(egui::Label::new(RichText::new(error).size(t.font.caption).color(t.status.warn.fg)).wrap());
+                }
+            }
+            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| generate_button(app, ui, draft, generate[1]));
+        }
+    }
+}
+
+/// The first `count` helpers as chips; Claude's stand a little apart.
+fn helper_row(app: &mut App, ui: &mut Ui, t: &Tokens, helpers: &[Helper], count: usize) {
+    let mut before = None;
+    for helper in helpers.iter().take(count) {
+        if before.is_some_and(|previous: Helper| previous.task().is_none()) && helper.task().is_some() {
+            ui.add_space(t.space.inline);
+        }
+        helper_chip(app, ui, *helper);
+        before = Some(*helper);
+    }
+}
+
+fn claude_busy(app: &App, helper: Helper) -> bool {
+    helper.task().is_some_and(|task| app.session.busy(&TaskKind::Claude(task)))
+}
+
+/// Switches a panel helper (Avoid, Snippets, Ideas) on or off.
+fn toggle_helper(app: &mut App, helper: Helper) {
+    let open = match helper {
+        Helper::Avoid => &mut app.create.negative_open,
+        Helper::Snippets => &mut app.create.snippets_open,
+        Helper::Ideas => &mut app.create.ideas_open,
+        Helper::Improve | Helper::Translate => return,
+    };
+    *open = !*open;
+}
+
+fn helper_open(app: &App, helper: Helper) -> bool {
+    match helper {
+        Helper::Avoid => app.create.negative_open,
+        Helper::Snippets => app.create.snippets_open,
+        Helper::Ideas => app.create.ideas_open,
+        Helper::Improve | Helper::Translate => false,
+    }
+}
+
+fn helper_chip(app: &mut App, ui: &mut Ui, helper: Helper) {
+    let busy = claude_busy(app, helper);
+    match helper {
+        Helper::Avoid | Helper::Snippets | Helper::Ideas => {
+            if widgets::chip(ui, helper.label(), helper_open(app, helper)).on_hover_text(helper.help(busy)).clicked() {
+                toggle_helper(app, helper);
+            }
+        }
+        Helper::Improve => {
+            let response = ui.add_enabled_ui(!busy, |ui| widgets::chip(ui, helper.label(), false)).inner.on_hover_text(helper.help(busy));
+            // Clicks inside (the instruction field) keep it open; a choice closes it.
+            egui::Popup::menu(&response).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| improve_menu(app, ui));
+        }
+        Helper::Translate => {
+            let response = ui.add_enabled_ui(!busy, |ui| widgets::chip(ui, helper.label(), false)).inner.on_hover_text(helper.help(busy));
+            if response.clicked() {
+                app.run(c::CLAUDE_TRANSLATE, json!({}));
+            }
+        }
+    }
+}
+
+/// "More": the helpers that do not fit the row, as a menu.
+fn more_menu(app: &mut App, ui: &mut Ui, hidden: &[Helper]) {
+    let id = ui.make_persistent_id("prompt-more");
+    let open = egui::Popup::is_id_open(ui.ctx(), id);
+    let names: Vec<&str> = hidden.iter().map(|helper| helper.label()).collect();
+    let response = widgets::menu_chip(ui, MORE, "More prompt helpers", open).on_hover_text(format!("{} (no room for them here)", names.join(", ")));
+    egui::Popup::menu(&response).id(id).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        ui.set_min_width(MORE_MENU_WIDTH);
+        for helper in hidden {
+            let busy = claude_busy(app, *helper);
+            match helper {
+                Helper::Avoid | Helper::Snippets | Helper::Ideas => {
+                    let on = helper_open(app, *helper);
+                    if ui.add(egui::Button::selectable(on, helper.label())).on_hover_text(helper.help(busy)).clicked() {
+                        toggle_helper(app, *helper);
+                        ui.close();
+                    }
+                }
+                Helper::Improve => {
+                    ui.add_enabled_ui(!busy, |ui| ui.menu_button(helper.label(), |ui| improve_menu(app, ui)));
+                }
+                Helper::Translate => {
+                    if ui.add_enabled(!busy, egui::Button::new(helper.label())).on_hover_text(helper.help(busy)).clicked() {
+                        app.run(c::CLAUDE_TRANSLATE, json!({}));
+                        ui.close();
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// How Claude should rewrite the prompt: ready instructions, or one of the user's own.
+fn improve_menu(app: &mut App, ui: &mut Ui) {
+    ui.set_min_width(IMPROVE_MENU_WIDTH);
+    widgets::hud(ui, "How should Claude change it?");
+    for preset in ["More detail", "Shorter", "More cinematic", "As a watercolor", "Photorealistic", "For the chosen model"] {
+        if ui.button(preset).clicked() {
+            app.create.instruction = preset.to_owned();
+            app.run(c::CLAUDE_ENHANCE, json!({"instruction": preset}));
+            ui.close();
+        }
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        widgets::text_field(ui, &mut app.create.instruction, "Your own instruction", INSTRUCTION_WIDTH);
+        if widgets::button(ui, "Go", Variant::Secondary).clicked() {
+            app.run(c::CLAUDE_ENHANCE, json!({"instruction": app.create.instruction}));
+            ui.close();
+        }
+    });
+}
+
+/// "Use Claude's version": Claude's latest rewrite or translation into the prompt.
+fn suggestion_button(app: &mut App, ui: &mut Ui, suggestion: Option<&(&'static str, String, String)>) {
+    let Some((what, text, note)) = suggestion else { return };
+    if widgets::button(ui, SUGGESTION, Variant::Accent).on_hover_text(format!("{note}\n\n{text}")).clicked() {
+        app.run(c::CLAUDE_APPLY, json!({"what": what}));
+    }
+}
+
+fn status_items(ui: &mut Ui, t: &Tokens, statuses: &[Status]) {
+    for status in statuses {
+        match status {
+            Status::Busy => {
+                widgets::progress(ui, None, BUSY_BAR);
+            }
+            Status::Failed(error) => {
+                icons::show(ui, Icon::Warning, t.size.icon_md, t.status.bad.fg).on_hover_text(error.clone());
+            }
+        }
+    }
+}
+
+/// The one loud button, at least `least` wide. A form the planner refuses (a grid without
+/// values …) cannot be generated: the reason is the price line's error, shown in the tooltip.
+fn generate_button(app: &mut App, ui: &mut Ui, draft: &Draft, least: f32) {
+    let plan_error = app.create.estimate.as_ref().and_then(|(_, line)| line.as_ref().err().cloned());
+    let enabled = app.session.enabled(c::GENERATE_RUN) && !draft.prompt.trim().is_empty() && plan_error.is_none();
+    let response =
+        ui.add_enabled_ui(enabled, |ui| widgets::button_full(ui, Some(Icon::Create), generate_label(draft.mode), Variant::Primary, least)).inner;
+    let why = app.session.disabled_reason(c::GENERATE_RUN).map(|why| why.to_string()).or(plan_error);
+    let response = match why {
+        Some(why) => response.on_disabled_hover_text(why),
+        None => response.on_hover_text("Ctrl+Enter"),
+    };
+    if response.clicked() {
+        app.run(c::GENERATE_RUN, json!({}));
     }
 }
 
@@ -1209,51 +1521,72 @@ fn snippets_panel(app: &mut App, ui: &mut Ui, t: &Tokens) {
     ui.separator();
 }
 
-/// "≈ 6 credits · 4 images", from `generate.estimate`, cached per form revision. Returns false
-/// (and draws nothing) when the row has no room for the whole line: the caller then gives it a
-/// row of its own, because the price must always be readable.
-fn cost_line(app: &mut App, ui: &mut Ui, t: &Tokens) -> bool {
+/// The price of the form from `generate.estimate`, cached per form revision, catalog and
+/// settings: its line from longest to shortest, or why there is no plan.
+fn price(app: &mut App) -> Result<PriceLine, String> {
     // The price depends on the form, the catalog, and the settings (a key added or removed).
     let key = (app.session.revision(), app.session.catalog().fetched_at, app.session.settings_revision());
-    if app.create.estimate.as_ref().is_none_or(|(computed, _)| *computed != key) {
-        let line = match app.session.execute(c::GENERATE_ESTIMATE, &json!({})) {
-            Ok(plan) => {
-                let estimate: superimage_core::Estimate = serde_json::from_value(plan["estimate"].clone()).unwrap_or_default();
-                let images = plan["images"].as_u64().unwrap_or(0);
-                let jobs = plan["jobCount"].as_u64().unwrap_or(0);
-                let noun = if app.session.draft_model().is_some_and(|model| model.kind() == ModelKind::Video) { "video" } else { "image" };
-                let mut line = format!("{} · {images} {noun}{}", estimate.describe(), if images == 1 { "" } else { "s" });
-                if jobs > 1 {
-                    line.push_str(&format!(" · {jobs} jobs"));
-                }
-                let warnings: Vec<String> =
-                    plan["warnings"].as_array().map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
-                Ok((line, warnings))
-            }
-            Err(error) => Err(error.to_string()),
-        };
-        app.create.estimate = Some((key, line));
+    if let Some((computed, line)) = &app.create.estimate
+        && *computed == key
+    {
+        return line.clone();
     }
-    let mut hover = "Price from the model's list. Supermachine charges when the job is accepted.".to_owned();
-    let (text, font, ink) = match app.create.estimate.as_ref().map(|(_, line)| line.clone()) {
-        Some(Ok((line, warnings))) => {
-            for warning in warnings {
-                hover.push_str("\n\n");
-                hover.push_str(&warning);
+    let line = match app.session.execute(c::GENERATE_ESTIMATE, &json!({})) {
+        Ok(plan) => {
+            let estimate: superimage_core::Estimate = serde_json::from_value(plan["estimate"].clone()).unwrap_or_default();
+            let images = plan["images"].as_u64().unwrap_or(0);
+            let jobs = plan["jobCount"].as_u64().unwrap_or(0);
+            let noun = if app.session.draft_model().is_some_and(|model| model.kind() == ModelKind::Video) { "video" } else { "image" };
+            let cost = estimate.describe();
+            let with_images = format!("{cost} · {images} {noun}{}", if images == 1 { "" } else { "s" });
+            let mut variants = Vec::new();
+            if jobs > 1 {
+                variants.push(format!("{with_images} · {jobs} jobs"));
             }
-            (line, egui::FontId::new(t.font.mono, egui::FontFamily::Monospace), t.text.muted)
+            variants.push(with_images);
+            variants.push(cost);
+            let warnings: Vec<String> =
+                plan["warnings"].as_array().map(|list| list.iter().filter_map(Value::as_str).map(str::to_owned).collect()).unwrap_or_default();
+            Ok(PriceLine { variants, warnings })
         }
-        Some(Err(error)) => (error, egui::FontId::new(t.font.caption, egui::FontFamily::Proportional), t.status.warn.fg),
-        None => return true,
+        Err(error) => Err(error.to_string()),
     };
-    let width = ui.painter().layout_no_wrap(text.clone(), font.clone(), ink).size().x;
-    if width > ui.available_width() {
-        return false;
+    app.create.estimate = Some((key, line.clone()));
+    line
+}
+
+/// The texts the price can be shown as, longest first, and their font.
+fn price_texts(price: &Result<PriceLine, String>, t: &Tokens) -> (Vec<String>, egui::FontId) {
+    match price {
+        Ok(line) => (line.variants.clone(), egui::FontId::new(t.font.mono, egui::FontFamily::Monospace)),
+        Err(error) => (vec![error.clone()], egui::FontId::new(t.font.caption, egui::FontFamily::Proportional)),
     }
-    if let Some(response) = widgets::fitted(ui, &text, font, ink) {
-        response.on_hover_text(hover);
+}
+
+/// The price as its `variant`-th text ("≈ 6 credits · 4 images", shorter ones when room is
+/// short). Hovering shows all of it and the plan's warnings; its accessible name is all of it.
+fn price_label(ui: &mut Ui, t: &Tokens, price: &Result<PriceLine, String>, variant: usize) {
+    let (texts, font) = price_texts(price, t);
+    let ink = if price.is_ok() { t.text.muted } else { t.status.warn.fg };
+    let Some(text) = texts.get(variant).or(texts.last()) else { return };
+    let whole = texts.first().cloned().unwrap_or_default();
+    let galley = ui.painter().layout_no_wrap(text.clone(), font, ink);
+    let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+    ui.painter().galley(rect.min, galley, ink);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &whole));
+    let mut hover = String::new();
+    if *text != whole {
+        hover.push_str(&whole);
+        hover.push_str("\n\n");
     }
-    true
+    hover.push_str("Price from the model's list. Supermachine charges when the job is accepted.");
+    if let Ok(line) = price {
+        for warning in &line.warnings {
+            hover.push_str("\n\n");
+            hover.push_str(warning);
+        }
+    }
+    response.on_hover_text(hover);
 }
 
 // --- Model picker --------------------------------------------------------------------------------
@@ -1333,7 +1666,16 @@ fn model_picker(app: &mut App, ctx: &egui::Context, t: &Tokens) {
 
 #[cfg(test)]
 mod tests {
-    use super::aspect_label;
+    use super::{aspect_label, initials};
+
+    #[test]
+    fn a_model_without_a_picture_shows_its_initials() {
+        assert_eq!(initials("Mock General"), "MG");
+        assert_eq!(initials("Supermachine Flux Pro"), "FP", "the prefix every title has says nothing");
+        assert_eq!(initials("Flux"), "Fl");
+        assert_eq!(initials("realistic-vision v6"), "RV");
+        assert_eq!(initials("  "), "?");
+    }
 
     #[test]
     fn real_supermachine_sizes_fall_into_the_common_shapes() {

@@ -115,6 +115,12 @@ const MIGRATIONS: &[&str] = &[
         value     TEXT    NOT NULL,
         stored_at INTEGER NOT NULL
      );",
+    // v2: when each model was first listed (`seen.rs`); the API gives models no date.
+    "CREATE TABLE model_seen (
+        model_id   TEXT    PRIMARY KEY,
+        first_seen INTEGER NOT NULL,
+        initial    INTEGER NOT NULL DEFAULT 0
+     ) WITHOUT ROWID;",
 ];
 
 /// Opens the database with WAL (readers never block the writer, and the app and the CLI can work

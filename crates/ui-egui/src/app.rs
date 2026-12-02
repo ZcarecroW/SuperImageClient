@@ -88,6 +88,8 @@ impl Page {
 pub struct UiState {
     pub appearance: Appearance,
     pub density: Density,
+    /// Animations off: every transition jumps to its end.
+    pub reduced_motion: bool,
     pub page: Page,
     pub show_chat: bool,
     pub show_inspector: bool,
@@ -102,11 +104,12 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             appearance: Appearance::System,
-            density: Density::Comfortable,
+            density: Density::Compact,
+            reduced_motion: false,
             page: Page::Create,
             show_chat: false,
             show_inspector: true,
-            thumb_size: 180.0,
+            thumb_size: 220.0,
             welcomed: false,
             chat_with_image: false,
         }
@@ -137,6 +140,12 @@ pub enum Dialog {
         params: Value,
         reason: String,
     },
+    /// Over the monthly limit: the user may let this one spend through.
+    ConfirmOverLimit {
+        command: String,
+        params: Value,
+        reason: String,
+    },
     AddProfile {
         name: String,
         key: String,
@@ -159,6 +168,13 @@ pub enum Dialog {
     ConfirmCloudDelete {
         ids: Vec<superimage_core::RemoteId>,
         videos: bool,
+    },
+    /// A Supermachine folder to delete, asked for by an agent (the Library's folder list has a
+    /// dialog of its own).
+    ConfirmCloudFolderDelete {
+        id: superimage_core::RemoteId,
+        name: String,
+        delete_images: bool,
     },
     /// One line of text for a command: `param` gets the text.
     Text {
@@ -190,6 +206,17 @@ impl Dialog {
             _ => None,
         }
     }
+
+    /// A deletion: the red button, and Enter does not confirm it (that takes a click).
+    fn is_destructive(&self) -> bool {
+        matches!(
+            self,
+            Dialog::ConfirmDelete { .. }
+                | Dialog::ConfirmCloudDelete { .. }
+                | Dialog::ConfirmCloudFolderDelete { .. }
+                | Dialog::ConfirmOverLimit { .. }
+        )
+    }
 }
 
 struct Toast {
@@ -204,7 +231,13 @@ pub struct App {
     pub ui: UiState,
     pub platform: Platform,
     pub images: ImageCache,
+    /// Pictures across pages: the cloud picks, the large view, actions waiting for downloads.
+    pub gallery: crate::gallery::State,
+    /// The app's cache folder (downloads, cloud pictures fetched for copy and open-with).
+    pub cache_dir: PathBuf,
     pub dialog: Option<Dialog>,
+    /// The image picker, when open (`gallery::picker`).
+    pub picker: Option<crate::gallery::picker::Picker>,
     pub palette: Palette,
     pub create: pages::create::CreatePage,
     pub library: pages::library::LibraryPage,
@@ -219,7 +252,7 @@ pub struct App {
     /// The key dialog's check with Supermachine: running task, or why the key was refused.
     key_check: KeyCheck,
     toasts: Vec<Toast>,
-    applied: Option<(Mode, Density)>,
+    applied: Option<(Mode, Density, bool)>,
     control: Option<Receiver<ControlRequest>>,
     focused: bool,
     last_account_refresh: Option<Instant>,
@@ -233,19 +266,26 @@ impl App {
         let mut app = Self::headless(&cc.egui_ctx, session, ui);
         app.platform = platform;
         app.control = control;
+        // Watch folders report from their own thread: an idle window looks at once.
+        let ctx = cc.egui_ctx.clone();
+        app.session.set_waker(Box::new(move || ctx.request_repaint()));
         app
     }
 
     /// The app without the window's platform services: tests and offscreen rendering.
     pub fn headless(ctx: &egui::Context, session: Session, ui: UiState) -> Self {
         let services = session.services();
-        let images = ImageCache::new(services.library.clone(), services.api.clone(), services.data_dir.join("cache"), ctx.clone());
+        let cache_dir = services.data_dir.join("cache");
+        let images = ImageCache::new(services.library.clone(), services.api.clone(), cache_dir.clone(), ctx.clone());
         Self {
             session,
             ui,
             platform: Platform::default(),
             images,
+            gallery: crate::gallery::State::default(),
+            cache_dir,
             dialog: None,
+            picker: None,
             palette: Palette::default(),
             create: Default::default(),
             library: Default::default(),
@@ -277,6 +317,15 @@ impl App {
             Ok(answer) => Some(answer),
             Err(CommandError::NeedsConfirmation { reason, .. }) => {
                 self.dialog = Some(Dialog::ConfirmSpend { command: id.to_owned(), params, reason });
+                None
+            }
+            Err(CommandError::OverMonthlyLimit { reason, .. }) => {
+                self.dialog = Some(Dialog::ConfirmOverLimit { command: id.to_owned(), params, reason });
+                None
+            }
+            // Not possible right now (no prompt yet, already paused): a hint, not a red error.
+            Err(CommandError::Disabled { why, .. }) => {
+                self.toast(NoticeKind::Info, "Not right now", why);
                 None
             }
             Err(error) => {
@@ -317,9 +366,9 @@ impl App {
     /// The part of a frame that is not drawing.
     pub fn step(&mut self, ctx: &egui::Context) {
         let mode = self.ui.appearance.mode(ctx.system_theme());
-        if self.applied != Some((mode, self.ui.density)) {
-            theme::apply(ctx, mode, self.ui.density);
-            self.applied = Some((mode, self.ui.density));
+        if self.applied != Some((mode, self.ui.density, self.ui.reduced_motion)) {
+            theme::apply(ctx, mode, self.ui.density, self.ui.reduced_motion);
+            self.applied = Some((mode, self.ui.density, self.ui.reduced_motion));
         }
         if !self.started {
             self.started = true;
@@ -328,8 +377,15 @@ impl App {
         if self.session.pump() {
             ctx.request_repaint();
         }
+        // Automatic cloud sync and the cache limit (looks once a second).
+        superimage_engine::sync::tick(&mut self.session);
         self.images.pump(ctx);
-        self.focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
+        let focused = ctx.input(|input| input.viewport().focused.unwrap_or(true));
+        // Back in the window: look in the watch folders for what the system did not report.
+        if focused && !self.focused && !self.session.settings().watch_folders.is_empty() {
+            let _ = self.session.execute(c::WATCH_RESCAN, &Value::Null);
+        }
+        self.focused = focused;
         for notice in self.session.take_notices() {
             self.show_notice(notice);
         }
@@ -425,8 +481,74 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 Ok(json!({"shown": true}))
             }
+            "ui.confirmDelete" => self.ask_to_delete(ctx, params),
             other => Err(("UNKNOWN_METHOD".into(), format!("the app has no method {other}"))),
         }
+    }
+
+    /// After a confirmed "Run again" or "Retry", the Queue's details show the new job, as they do
+    /// when no question was asked.
+    fn follow_new_job(&mut self, command: &str, answer: Option<&Value>) {
+        if command != c::QUEUE_RUN_AGAIN && command != c::QUEUE_RETRY {
+            return;
+        }
+        if let Some(job) = answer.and_then(|answer| answer.get("jobs")).and_then(|jobs| jobs.get(0)).and_then(Value::as_u64) {
+            self.queue.select(Some(superimage_core::JobId(job)));
+        }
+    }
+
+    /// An agent asks to delete from the Supermachine gallery (MCP `run_command`): the window
+    /// puts the question to the user, and only their "Delete" runs it. Nothing runs here.
+    fn ask_to_delete(&mut self, ctx: &egui::Context, params: &Value) -> ControlReply {
+        if self.dialog.is_some() {
+            return Err(("BUSY".into(), "Another question is open in the SuperImage Studio window; ask again once the user answered it.".into()));
+        }
+        let command = params.get("command").and_then(Value::as_str).unwrap_or_default();
+        let inner = params.get("params").cloned().unwrap_or(Value::Null);
+        let bad = |what: &str| Err(("BAD_PARAM".to_owned(), format!("{command} needs {what}.")));
+        let dialog = match command {
+            c::CLOUD_DELETE => {
+                let ids: Vec<superimage_core::RemoteId> = inner
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().filter_map(|id| id.as_str().map(|id| superimage_core::RemoteId(id.to_owned()))).collect())
+                    .unwrap_or_default();
+                if ids.is_empty() {
+                    return bad("ids: the remote ids to delete");
+                }
+                Dialog::ConfirmCloudDelete { ids, videos: inner.get("videos").and_then(Value::as_bool).unwrap_or(false) }
+            }
+            c::CLOUD_DELETE_FOLDER => {
+                let Some(id) = inner.get("id").and_then(Value::as_str).map(|id| superimage_core::RemoteId(id.to_owned())) else {
+                    return bad("id: the folder's remote id");
+                };
+                let name =
+                    self.session.cloud().folders.iter().find(|folder| folder.id == id).map_or_else(|| id.0.clone(), |folder| folder.name.clone());
+                Dialog::ConfirmCloudFolderDelete { id, name, delete_images: inner.get("deleteImages").and_then(Value::as_bool).unwrap_or(false) }
+            }
+            c::LIBRARY_DELETE => {
+                let ids: Vec<ImageId> = inner
+                    .get("ids")
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().filter_map(Value::as_i64).map(ImageId).collect())
+                    .unwrap_or_default();
+                if ids.is_empty() {
+                    return bad("ids: the library ids to delete");
+                }
+                Dialog::ConfirmDelete { ids, cloud: true }
+            }
+            other => return Err(("BAD_PARAM".into(), format!("{other} is not a deletion the window asks about."))),
+        };
+        self.dialog = Some(dialog);
+        self.toast(
+            NoticeKind::Info,
+            "An agent asks to delete",
+            "Claude (through MCP) wants to delete from your Supermachine gallery. Nothing happens unless you confirm.",
+        );
+        // A minimised window comes back before it is focused.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        Ok(json!({"asked": true}))
     }
 
     /// Images dropped on the window or pasted: into the library, then where they are useful.
@@ -442,25 +564,45 @@ impl App {
                 path.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ["png", "jpg", "jpeg", "webp"].contains(&ext.to_lowercase().as_str()))
             })
             .collect();
-        if !images.is_empty() {
+        // The open image picker takes a drop or a paste as its pick.
+        if !images.is_empty() && !crate::gallery::picker::take_drop(self, &images) {
             pages::dropped_files(self, images);
         }
         for image in pasted {
             let rgba = superimage_library::Rgba {
-                width: image.size[0] as u32,
-                height: image.size[1] as u32,
-                pixels: image.pixels.iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect(),
+                width: image.resolution()[0] as u32,
+                height: image.resolution()[1] as u32,
+                pixels: image.pixels().iter().flat_map(|pixel| pixel.to_srgba_unmultiplied()).collect(),
             };
             match superimage_library::encode_png(&rgba) {
+                Ok(png) if crate::gallery::picker::take_paste(self, &png) => {}
                 Ok(png) => pages::pasted_image(self, png),
                 Err(error) => self.toast(NoticeKind::Error, "Couldn't paste the image", error.to_string()),
             }
         }
     }
 
+    /// The page in the central area.
+    fn page(&mut self, ui: &mut Ui) {
+        match self.ui.page {
+            Page::Create => pages::create::show(self, ui),
+            Page::Library => pages::library::show(self, ui),
+            Page::Models => pages::models::show(self, ui),
+            Page::Queue => pages::queue::show(self, ui),
+            Page::Tools => pages::tools::show(self, ui),
+            Page::Assistant => pages::assistant::show(self, ui),
+            Page::Stats => pages::stats::show(self, ui),
+            Page::Settings => pages::settings::show(self, ui),
+        }
+    }
+
     pub fn draw(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         let t = Tokens::get(&ctx);
+        // egui leaves a 1 px gap beside each docked panel for its separator line, and no frame
+        // fills it: without this the window's clear colour (near-black) shows through, which
+        // reads as a black hairline in light mode.
+        ui.painter().rect_filled(ui.max_rect(), 0.0, t.surface.chrome);
         egui::Panel::top("title-bar")
             .exact_size(t.size.bar_title)
             .resizable(false)
@@ -484,17 +626,17 @@ impl App {
                 .frame(Frame::NONE.fill(t.surface.panel))
                 .show(ui, |ui| pages::chat::show(self, ui));
         }
-        egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.background)).show(ui, |ui| match self.ui.page {
-            Page::Create => pages::create::show(self, ui),
-            Page::Library => pages::library::show(self, ui),
-            Page::Models => pages::models::show(self, ui),
-            Page::Queue => pages::queue::show(self, ui),
-            Page::Tools => pages::tools::show(self, ui),
-            Page::Assistant => pages::assistant::show(self, ui),
-            Page::Stats => pages::stats::show(self, ui),
-            Page::Settings => pages::settings::show(self, ui),
+        // Before the page: the picker keeps the keys it uses from the page's grid.
+        crate::gallery::picker::show(self, &ctx);
+        egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.background)).show(ui, |ui| {
+            // Studio Glow: a faint blue light at the top of the work area (docked panels cover it).
+            crate::fx::depth::panel_ambient_glow(ui.painter(), ui.max_rect(), &t.fx);
+            self.page(ui);
         });
+        crate::gallery::lightbox::show(self, &ctx);
+        crate::gallery::actions::pump(self, ui);
         crate::palette::show(self, &ctx);
+
         self.dialogs(&ctx, &t);
         self.show_toasts(&ctx, &t);
         window::window_edges(&ctx);
@@ -761,6 +903,15 @@ impl App {
         let mut confirm_label = "OK";
         let mut confirm_enabled = true;
         match dialog {
+            Dialog::ConfirmOverLimit { reason, .. } => {
+                title(ui, "This month's limit is reached");
+                ui.label(RichText::new(reason.as_str()).color(t.text.normal));
+                widgets::faint(
+                    ui,
+                    "You can let this one through. Nothing else changes: the next paid start asks again. Settings → Costs changes the limit.",
+                );
+                confirm_label = "This time anyway";
+            }
             Dialog::ConfirmSpend { reason, .. } => {
                 title(ui, "Spend credits?");
                 ui.label(RichText::new(reason.as_str()).color(t.text.normal));
@@ -802,10 +953,16 @@ impl App {
             }
             Dialog::ConfirmDelete { ids, cloud } => {
                 title(ui, if ids.len() == 1 { "Delete this image?" } else { "Delete these images?" });
-                let what = if ids.len() == 1 { "The image and its file".to_owned() } else { format!("{} images and their files", ids.len()) };
-                widgets::muted(ui, format!("{what} will be deleted from the library. This cannot be undone."));
+                let (what, file, it) =
+                    if ids.len() == 1 { ("The image leaves", "Its file goes", "it") } else { ("The images leave", "Their files go", "them") };
+                widgets::muted(ui, format!("{what} the library. {file} to the recycle bin, so you can still restore {it} from there."));
                 ui.add_space(t.space.item);
-                widgets::toggle(ui, cloud, "Also delete them from the Supermachine gallery");
+                let label = if ids.len() == 1 {
+                    "Also delete it from the Supermachine gallery (for good)"
+                } else {
+                    "Also delete them from the Supermachine gallery (for good)"
+                };
+                widgets::toggle(ui, cloud, label);
                 confirm_label = "Delete";
             }
             Dialog::ConfirmCloudDelete { ids, videos } => {
@@ -824,6 +981,16 @@ impl App {
                     ),
                 );
                 confirm_label = "Delete from Supermachine";
+            }
+            Dialog::ConfirmCloudFolderDelete { name, delete_images, .. } => {
+                title(ui, &format!("Delete the folder \"{name}\"?"));
+                widgets::muted(
+                    ui,
+                    "The folder is removed from your Supermachine gallery for good. Its pictures stay in the gallery, outside any folder, unless you delete them too. Your library on this computer is not touched.",
+                );
+                ui.add_space(t.space.item);
+                widgets::toggle(ui, delete_images, "Also delete its pictures from the gallery");
+                confirm_label = "Delete folder";
             }
             Dialog::Text { title: heading, label, value, .. } => {
                 title(ui, heading);
@@ -866,7 +1033,7 @@ impl App {
         let mut outcome = DialogOutcome::Open;
         let footer = vec2(ui.available_width(), t.size.control_md);
         ui.allocate_ui_with_layout(footer, Layout::right_to_left(Align::Center), |ui| {
-            let destructive = matches!(dialog, Dialog::ConfirmDelete { .. } | Dialog::ConfirmCloudDelete { .. });
+            let destructive = dialog.is_destructive();
             let variant = if destructive { Variant::Danger } else { Variant::Primary };
             ui.add_enabled_ui(confirm_enabled, |ui| {
                 if widgets::button_full(ui, None, confirm_label, variant, t.size.dialog_button).clicked() {
@@ -879,7 +1046,7 @@ impl App {
             }
         });
         // Enter never confirms a deletion: that takes a click.
-        let destructive = matches!(dialog, Dialog::ConfirmDelete { .. } | Dialog::ConfirmCloudDelete { .. });
+        let destructive = dialog.is_destructive();
         if outcome == DialogOutcome::Open && enter && confirm_enabled && !destructive {
             outcome = DialogOutcome::Confirm;
         }
@@ -893,7 +1060,19 @@ impl App {
                     params = json!({});
                 }
                 params["confirm"] = json!(true);
-                self.run(&command, params);
+                let answer = self.run(&command, params);
+                self.follow_new_job(&command, answer.as_ref());
+            }
+            Dialog::ConfirmOverLimit { command, mut params, .. } => {
+                if !params.is_object() {
+                    params = json!({});
+                }
+                // Saying "this time anyway" also answers the usual question about the price.
+                params["confirm"] = json!(true);
+                self.session.allow_over_limit_once(true);
+                let answer = self.run(&command, params);
+                self.session.allow_over_limit_once(false);
+                self.follow_new_job(&command, answer.as_ref());
             }
             // Checked with Supermachine first: see `start_key_check`.
             Dialog::AddProfile { .. } | Dialog::Welcome { .. } | Dialog::ChangeKey { .. } => {}
@@ -906,8 +1085,14 @@ impl App {
             Dialog::ConfirmCloudDelete { ids, videos } => {
                 let count = ids.len();
                 if self.run(c::CLOUD_DELETE, json!({"ids": ids, "videos": videos})).is_some() {
-                    let noun = if videos { "video(s)" } else { "picture(s)" };
-                    self.toast(NoticeKind::Info, "Deleting", format!("{count} {noun} are being deleted from Supermachine."));
+                    let what =
+                        if videos { crate::widgets::count(count, "video", "videos") } else { crate::widgets::count(count, "picture", "pictures") };
+                    self.toast(NoticeKind::Info, "Deleting", format!("Removing {what} from your Supermachine gallery."));
+                }
+            }
+            Dialog::ConfirmCloudFolderDelete { id, name, delete_images } => {
+                if self.run(c::CLOUD_DELETE_FOLDER, json!({"id": id, "deleteImages": delete_images})).is_some() {
+                    self.toast(NoticeKind::Info, "Deleting", format!("The folder \"{name}\" is being deleted from Supermachine."));
                 }
             }
             Dialog::ConfirmDelete { ids, cloud } => {
@@ -916,7 +1101,11 @@ impl App {
                     for id in &ids {
                         self.images.forget(ImageId(*id));
                     }
-                    self.toast(NoticeKind::Success, "Deleted", format!("{} image(s)", answer["deleted"]));
+                    self.toast(
+                        NoticeKind::Success,
+                        "Deleted",
+                        format!("{} moved to the recycle bin.", crate::widgets::count(answer["deleted"].as_u64().unwrap_or(0), "image", "images")),
+                    );
                 }
             }
             Dialog::Text { value, command, param, extra, .. } => {
@@ -1020,8 +1209,14 @@ impl eframe::App for App {
         }
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.draw(ui);
+        let ctx = ui.ctx().clone();
+        crate::gallery::drag::start_if_requested(self, &ctx, frame);
+    }
+
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        crate::gallery::drag::raw_input_hook(self, ctx, raw_input);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {

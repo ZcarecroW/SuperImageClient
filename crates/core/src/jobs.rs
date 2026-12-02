@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::cost::Estimate;
+use crate::cost::{Cost, Estimate};
 use crate::draft::ImageRef;
 use crate::ids::{ImageId, JobId, RemoteId};
 use crate::library::{GridRef, MediaKind};
@@ -136,6 +136,32 @@ impl JobState {
     }
 }
 
+/// When a job was accepted and finished, and what it was charged (the Queue's details, the
+/// CLI and MCP show them). Filled in by [`Job::enter`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct JobTiming {
+    /// Unix milliseconds when Supermachine accepted the job.
+    pub started_at: Option<i64>,
+    /// Unix milliseconds when it ended (done, failed or cancelled).
+    pub finished_at: Option<i64>,
+    /// What Supermachine took when it accepted the job: its own figure where the answer names
+    /// one (tools), else the price-list estimate. `None` while nothing was charged.
+    pub charged: Option<Cost>,
+}
+
+impl JobTiming {
+    /// Milliseconds between being queued (`created_at`) and being accepted.
+    pub fn waited_ms(&self, created_at: i64) -> Option<i64> {
+        self.started_at.map(|started| (started - created_at).max(0))
+    }
+
+    /// Milliseconds the job took from being accepted to its end (to `now` while it runs).
+    pub fn took_ms(&self, now: i64) -> Option<i64> {
+        self.started_at.map(|started| (self.finished_at.unwrap_or(now) - started).max(0))
+    }
+}
+
 /// One job in the queue.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -170,12 +196,32 @@ pub struct Job {
     pub attempts: u32,
     #[serde(default)]
     pub profile_id: String,
+    /// When it was accepted and finished, and what it was charged.
+    #[serde(default)]
+    pub timing: JobTiming,
 }
 
 impl Job {
     /// Whether the job may still be cancelled.
     pub fn cancellable(&self) -> bool {
         !self.state.is_finished()
+    }
+
+    /// Moves the job to `state` at `now` (Unix ms), noting when it was accepted and when it
+    /// ended. Being accepted again (a restored job polled anew) keeps the first time.
+    pub fn enter(&mut self, state: JobState, now: i64) {
+        if matches!(state, JobState::Running { .. }) && self.timing.started_at.is_none() {
+            self.timing.started_at = Some(now);
+        }
+        if state.is_finished() && !self.state.is_finished() {
+            self.timing.finished_at = Some(now);
+        }
+        self.state = state;
+    }
+
+    /// The job as it is queued again (retry, run again): waiting, with no history.
+    pub fn fresh(&self, now: i64) -> Job {
+        Job { state: JobState::Queued, attempts: 0, created_at: now, timing: JobTiming::default(), ..self.clone() }
     }
 }
 
@@ -211,10 +257,41 @@ mod tests {
             params: Value::Null,
             attempts: 0,
             profile_id: "p".into(),
+            timing: JobTiming { started_at: Some(5), finished_at: None, charged: Some(Cost::credits(2.0)) },
         };
         let text = serde_json::to_string(&job).unwrap();
         assert_eq!(serde_json::from_str::<Job>(&text).unwrap(), job);
         assert_eq!(job.request.media_kind(), MediaKind::Upscaled);
         assert_eq!(job.request.spend_kind(), "upscale");
+    }
+
+    #[test]
+    fn a_job_saved_before_timing_existed_still_loads() {
+        let text = r#"{"id":3,"label":"x","request":{"type":"tool","request":{"tool":"upscale","image":""},"image":{"from":"library","value":1}},
+                      "state":{"state":"queued"},"estimate":{},"expected":1,"createdAt":1}"#;
+        let job: Job = serde_json::from_str(text).unwrap();
+        assert_eq!(job.timing, JobTiming::default());
+    }
+
+    #[test]
+    fn entering_states_records_when_it_started_and_ended() {
+        let mut job: Job = serde_json::from_str(
+            r#"{"id":1,"label":"x","request":{"type":"tool","request":{"tool":"upscale","image":""},"image":{"from":"library","value":1}},
+                "state":{"state":"queued"},"estimate":{},"expected":1,"createdAt":100}"#,
+        )
+        .unwrap();
+        job.enter(JobState::Submitting, 150);
+        assert_eq!(job.timing.started_at, None, "sending is not being accepted");
+        job.enter(JobState::Running { batch_id: "b".into(), since: 200 }, 200);
+        job.enter(JobState::Running { batch_id: "b".into(), since: 900 }, 900);
+        assert_eq!(job.timing.started_at, Some(200), "a second acceptance keeps the first time");
+        assert_eq!(job.timing.waited_ms(job.created_at), Some(100));
+        assert_eq!(job.timing.took_ms(1200), Some(1000), "a running job counts to now");
+        job.enter(JobState::Done { images: Vec::new(), text: None }, 1500);
+        job.enter(JobState::Cancelled, 1700);
+        assert_eq!(job.timing.finished_at, Some(1500), "the first end counts");
+        assert_eq!(job.timing.took_ms(9999), Some(1300));
+        let again = job.fresh(2000);
+        assert_eq!((again.state, again.timing, again.created_at), (JobState::Queued, JobTiming::default(), 2000));
     }
 }

@@ -30,25 +30,35 @@ const INTERNAL_ERROR: i64 = -32603;
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 /// Longest wait for a generation before the tool returns the job ids instead.
 const DEFAULT_WAIT: Duration = Duration::from_secs(300);
+/// Longest wait for a background command started through `run_command` (a sync, a download).
+const COMMAND_WAIT: Duration = Duration::from_secs(120);
 /// Largest preview side sent back to the model.
 const PREVIEW_SIDE: u32 = 768;
 /// Most previews returned by one call.
 const MAX_PREVIEWS: usize = 4;
 
-/// Commands the generic `run_command` tool refuses: spending goes through the typed tools
-/// (which apply the limits), and agents must not touch files, accounts, settings or Claude.
-const BLOCKED_PREFIXES: &[&str] = &[
-    "profile.",
-    "settings.",
-    "claude.",
-    "watch.",
-    "library.import",
-    "library.export",
-    "library.contactSheet",
-    "library.delete",
-    // Deleting from the Supermachine gallery cannot be undone (pictures, videos, folders).
-    "cloud.delete",
-];
+/// Commands the generic `run_command` tool refuses (reading is always allowed). Spending goes
+/// through the typed tools, which apply the limits. API keys and accounts, Claude's features
+/// (they use the user's Claude plan) and watch folders (they spend on their own) stay with the
+/// user. Everything else the window can do, agents can do too: local deletions go to the
+/// recycle bin, and deletions from the Supermachine gallery are confirmed in the window.
+const BLOCKED_PREFIXES: &[&str] = &["profile.", "claude.", "watch.add", "watch.update"];
+
+/// Settings an agent may not change through `settings.update`: the spending limits and the
+/// confirmation threshold are the user's alone, and so are the accounts, Claude and the watch
+/// folders (see [`BLOCKED_PREFIXES`]).
+const USER_ONLY_SETTINGS: &[&str] = &["budget", "profiles", "activeProfile", "claude", "watchFolders"];
+
+/// Whether `command` with `params` deletes from the Supermachine gallery, which cannot be undone.
+fn deletes_in_cloud(command: &str, params: &Value) -> bool {
+    matches!(command, "cloud.delete" | "cloud.deleteFolder")
+        || (command == "library.delete" && params.get("cloud").and_then(Value::as_bool) == Some(true))
+}
+
+/// Whether `run_command` lets an agent run `spec` at all.
+fn offered(spec: &superimage_engine::CommandSpec) -> bool {
+    spec.query || (!spec.spends && !BLOCKED_PREFIXES.iter().any(|prefix| spec.id.starts_with(prefix)))
+}
 
 /// Limits for one agent run, from the command line.
 #[derive(Clone, Debug, Default)]
@@ -651,10 +661,52 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
         let id = args.get("id").and_then(Value::as_str).ok_or_else(|| BackendError::new("BAD_PARAM", "Give the command id."))?;
         let spec =
             superimage_engine::find(id).ok_or_else(|| BackendError::new("UNKNOWN_COMMAND", format!("Unknown command {id}; see list_commands.")))?;
-        if spec.spends || BLOCKED_PREFIXES.iter().any(|prefix| id.starts_with(prefix)) {
-            return Err(BackendError::new("NOT_ALLOWED", format!("{id} is not available through run_command; use the typed tools.")));
+        if !offered(spec) {
+            let why = if spec.spends {
+                "it spends credits or gems: use the typed tools (generate_image, run_tool, describe_image), which apply the limits"
+            } else {
+                "API keys and accounts, Claude's features and watch folders stay with the user"
+            };
+            return Err(BackendError::new("NOT_ALLOWED", format!("{id} is not available through run_command: {why}.")));
         }
-        self.backend.run(id, args.get("params").cloned().unwrap_or(Value::Null)).map(text_result)
+        let params = args.get("params").cloned().unwrap_or(Value::Null);
+        if id == "settings.update"
+            && let Some(key) = USER_ONLY_SETTINGS.iter().find(|key| params.pointer(&format!("/patch/{key}")).is_some())
+        {
+            return Err(BackendError::new("NOT_ALLOWED", format!("The user changes `{key}` themselves, in the app's Settings.")));
+        }
+        if deletes_in_cloud(id, &params) {
+            // Nothing is deleted here: the window asks the user, who may say no.
+            return self
+                .backend
+                .ui("ui.confirmDelete", json!({"command": id, "params": params}))
+                .map(|_| {
+                    text_result(json!({
+                        "asked": true,
+                        "note": "Deleting from the Supermachine gallery cannot be undone, so the user was asked in the SuperImage Studio window. Nothing is deleted unless they confirm there; check later with cloud.images or library.search."
+                    }))
+                })
+                .map_err(|error| match error.code.as_str() {
+                    "NO_WINDOW" => BackendError::new(
+                        "CONFIRM_IN_APP",
+                        "Deleting from the Supermachine gallery cannot be undone, so the user confirms it in the SuperImage Studio window. The app is not running: ask the user to start it, then call again.",
+                    ),
+                    _ => error,
+                });
+        }
+        let answer = self.backend.run(id, params)?;
+        // A command that works in the background answers with its task: wait for the result,
+        // so the agent gets what the window would show (and not just a task number).
+        match task_of(&answer) {
+            Some(task) => match self.backend.wait_task(task, COMMAND_WAIT) {
+                Ok(result) => Ok(text_result(json!({ "task": task, "result": result }))),
+                Err(error) if error.code == "TIMEOUT" => {
+                    Ok(text_result(json!({ "task": task, "running": true, "note": "Still running in the app; its results arrive there." })))
+                }
+                Err(error) => Err(error),
+            },
+            None => Ok(text_result(answer)),
+        }
     }
 
     fn view_image(&mut self, args: &Map<String, Value>) -> Result<Value, BackendError> {
@@ -678,7 +730,7 @@ impl<B: Backend> ListCommands for B {
     fn ui_or_list(&mut self) -> Result<Value, BackendError> {
         let all: Vec<Value> = superimage_engine::command_catalog()
             .iter()
-            .filter(|spec| !spec.spends && !BLOCKED_PREFIXES.iter().any(|prefix| spec.id.starts_with(prefix)))
+            .filter(|spec| offered(spec))
             .map(|spec| json!({"id": spec.id, "label": spec.label, "help": spec.help, "params": spec.params, "query": spec.query}))
             .collect();
         Ok(Value::Array(all))
@@ -752,6 +804,8 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         calls: Vec<(String, Value)>,
+        /// Window requests (`Backend::ui`), such as asking the user to confirm a deletion.
+        ui_calls: Vec<(String, Value)>,
     }
 
     impl Backend for Fake {
@@ -761,6 +815,7 @@ mod tests {
                 "generate.quote" => json!({"estimate": {"cost": {"credits": 3.0, "gems": 0.0}}, "images": 2}),
                 "generate.request" => json!({"jobs": [1]}),
                 "models.list" => json!([{"id": "m"}]),
+                "cache.status" => json!({"task": 7}),
                 "settings.get" => json!({"budget": {"confirmAboveCredits": 20.0, "confirmAboveGems": 1.0}}),
                 _ => json!({}),
             })
@@ -769,13 +824,14 @@ mod tests {
             progress(1, 1);
             Ok(json!([{"id": 1, "label": "x", "state": {"state": "done", "images": [5, 6]}}]))
         }
-        fn wait_task(&mut self, _id: u64, _timeout: Duration) -> Result<Value, BackendError> {
-            Ok(json!({}))
+        fn wait_task(&mut self, id: u64, _timeout: Duration) -> Result<Value, BackendError> {
+            Ok(json!({"finished": id}))
         }
         fn preview(&mut self, id: i64, _max_side: u32) -> Result<(Vec<u8>, String), BackendError> {
             Ok((vec![0xFF, 0xD8, 0xFF], format!("/lib/{id}.png")))
         }
-        fn ui(&mut self, _method: &str, _params: Value) -> Result<Value, BackendError> {
+        fn ui(&mut self, method: &str, params: Value) -> Result<Value, BackendError> {
+            self.ui_calls.push((method.to_owned(), params));
             Ok(json!({}))
         }
         fn describe(&self) -> &'static str {
@@ -835,7 +891,65 @@ mod tests {
         assert!(ok["result"].get("isError").is_none(), "{ok}");
         let (blocked, _) = call(&mut server, "run_command", json!({"id": "generate.run"}));
         assert_eq!(blocked["result"]["isError"], true);
-        let (blocked, _) = call(&mut server, "run_command", json!({"id": "settings.update", "params": {}}));
-        assert_eq!(blocked["result"]["isError"], true);
+        let (blocked, _) =
+            call(&mut server, "run_command", json!({"id": "settings.update", "params": {"patch": {"budget": {"dailyCredits": 1000}}}}));
+        assert_eq!(blocked["result"]["isError"], true, "the spending limits are the user's");
+    }
+
+    #[test]
+    fn agents_reach_what_the_window_does_except_keys_claude_watch_folders_and_limits() {
+        let mut server = McpServer::new(Fake::default(), Limits::default());
+        let listed = server.backend.ui_or_list().unwrap();
+        let ids: Vec<&str> = listed.as_array().unwrap().iter().filter_map(|command| command["id"].as_str()).collect();
+        for id in ["library.saveTo", "cloud.download", "library.delete", "cloud.delete", "sync.run", "cache.clear", "settings.get", "settings.update"]
+        {
+            assert!(ids.contains(&id), "{id} is offered: {ids:?}");
+        }
+        for id in ["profile.add", "profile.setKey", "claude.enhance", "watch.add", "generate.run", "queue.retry"] {
+            assert!(superimage_engine::find(id).is_some(), "{id} exists");
+            assert!(!ids.contains(&id), "{id} is not offered");
+            let (blocked, _) = call(&mut server, "run_command", json!({"id": id, "params": {}}));
+            assert_eq!(blocked["result"]["isError"], true, "{id}");
+        }
+        // Settings other than the user's own (limits, accounts, Claude, watch folders) can change.
+        let (ok, _) = call(&mut server, "run_command", json!({"id": "settings.update", "params": {"patch": {"notifications": {"enabled": false}}}}));
+        assert!(ok["result"].get("isError").is_none(), "{ok}");
+        for key in USER_ONLY_SETTINGS {
+            let (blocked, _) = call(&mut server, "run_command", json!({"id": "settings.update", "params": {"patch": {*key: {}}}}));
+            assert_eq!(blocked["result"]["isError"], true, "{key}");
+        }
+        let ran: Vec<&str> = server.backend.calls.iter().map(|(command, _)| command.as_str()).collect();
+        assert_eq!(ran, ["settings.update"], "only the allowed patch ran");
+    }
+
+    #[test]
+    fn a_background_command_answers_with_its_result_not_just_a_task_number() {
+        let mut server = McpServer::new(Fake::default(), Limits::default());
+        let (answer, _) = call(&mut server, "run_command", json!({"id": "cache.status"}));
+        assert!(answer["result"].get("isError").is_none(), "{answer}");
+        let text = answer["result"]["content"][0]["text"].as_str().unwrap_or_default();
+        assert!(text.contains("\"finished\":7"), "the task's result came back: {text}");
+    }
+
+    #[test]
+    fn deleting_from_the_cloud_is_put_to_the_user_in_the_window_and_never_run_by_the_agent() {
+        let mut server = McpServer::new(Fake::default(), Limits::default());
+        let asks = [
+            ("cloud.delete", json!({"ids": ["r1"]})),
+            ("cloud.deleteFolder", json!({"id": "f1", "deleteImages": true})),
+            ("library.delete", json!({"ids": [1], "cloud": true})),
+        ];
+        for (id, params) in &asks {
+            let (answer, _) = call(&mut server, "run_command", json!({"id": id, "params": params}));
+            assert!(answer["result"].get("isError").is_none(), "{answer}");
+            assert!(answer.to_string().contains("asked"), "the agent learns that the user decides: {answer}");
+        }
+        assert!(server.backend.calls.is_empty(), "nothing was deleted by the agent: {:?}", server.backend.calls);
+        let asked: Vec<&str> = server.backend.ui_calls.iter().filter_map(|(_, params)| params["command"].as_str()).collect();
+        assert_eq!(asked, ["cloud.delete", "cloud.deleteFolder", "library.delete"]);
+        // A local deletion (its files go to the recycle bin) runs at once.
+        call(&mut server, "run_command", json!({"id": "library.delete", "params": {"ids": [1]}}));
+        assert_eq!(server.backend.calls.len(), 1);
+        assert_eq!(server.backend.ui_calls.len(), 3);
     }
 }

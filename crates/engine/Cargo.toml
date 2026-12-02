@@ -23,6 +23,11 @@ thiserror.workspace = true
 log.workspace = true
 base64.workspace = true
 chrono.workspace = true
+# Watch folders: the image header check of a new file before it is processed.
+image.workspace = true
+# Watch folders (desktop-file-handoff skill): native change events, or polling for network drives.
+# MIT OR Apache-2.0; re-exports notify 9 (CC0-1.0), which is used through it.
+notify-debouncer-full = "0.8"
 
 [dev-dependencies]
 superimage-api = { workspace = true, features = ["mock"] }

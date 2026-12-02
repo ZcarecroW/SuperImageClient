@@ -92,6 +92,12 @@ pub(crate) enum TaskOutput {
         path: String,
         version: String,
     },
+    /// Files written into a folder the user chose; the folder joins the recent folders when at
+    /// least one file was written (`answer.paths`).
+    SavedTo {
+        folder: std::path::PathBuf,
+        answer: Value,
+    },
     /// Anything else: a JSON answer for scripts (folder created, images imported …).
     Done(Value),
 }

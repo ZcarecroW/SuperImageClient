@@ -22,6 +22,10 @@ pub enum ApiError {
     Server { status: u16, message: String },
     #[error("Couldn't reach Supermachine: {0}")]
     Network(String),
+    /// The request went out, but no answer came (a timeout or a broken connection while
+    /// waiting). Supermachine may have received it, and may have charged it.
+    #[error("Supermachine did not answer: {0}")]
+    NoAnswer(String),
     #[error("Supermachine sent an answer this app does not understand: {0}")]
     Decode(String),
     #[error("The file is larger than allowed ({0} bytes).")]
@@ -31,9 +35,11 @@ pub enum ApiError {
 }
 
 impl ApiError {
-    /// Whether trying again later may succeed (rate limits, server errors, network trouble).
+    /// Whether sending a charged request (a generation POST) again later may succeed without
+    /// paying twice: rate limits and network trouble. A server error (5xx) is not: the request
+    /// may have been accepted and charged before the server failed.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, ApiError::RateLimited { .. } | ApiError::Server { .. } | ApiError::Network(_))
+        matches!(self, ApiError::RateLimited { .. } | ApiError::Network(_))
     }
 
     /// The API's error code, or a local one: for scripts and the MCP server.
@@ -49,6 +55,7 @@ impl ApiError {
             ApiError::RateLimited { .. } => "RATE_LIMITED",
             ApiError::Server { .. } => "INTERNAL_ERROR",
             ApiError::Network(_) => "NETWORK",
+            ApiError::NoAnswer(_) => "NO_ANSWER",
             ApiError::Decode(_) => "DECODE",
             ApiError::TooLarge(_) => "TOO_LARGE",
             ApiError::Cancelled => "CANCELLED",

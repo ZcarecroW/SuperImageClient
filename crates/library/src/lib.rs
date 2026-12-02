@@ -15,26 +15,35 @@
 //!
 //! The implementation is split by concern: `db` (schema, rows), `store` (adding and reading
 //! files), `query` (lookups and search), `edit` (ratings, tags, deletion), `notes` (model notes,
-//! spending, cache), `export` (ZIP and contact sheet), `pictures` (decoding and encoding) and
-//! `files` (paths and atomic writes).
+//! spending, cache), `seen` (when each model was first listed), `export` (ZIP and contact sheet), `saving` (copies in a folder the user picked,
+//! never overwriting), `pictures` (decoding and encoding) and `files` (paths and atomic writes).
+//! `disk_cache` is the capped cache of cloud pictures; `sync_files` the recycle bin and cloud
+//! folders for cloud sync.
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
 mod db;
+mod disk_cache;
 mod edit;
 mod export;
 mod files;
 mod notes;
 mod pictures;
 mod query;
+mod saving;
+mod seen;
 mod store;
+mod sync_files;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
+pub use disk_cache::{CacheUsage, DiskCache};
 use rusqlite::Connection;
+pub use saving::{SaveError, SaveReport, SaveSource, create_unique, local_date_time, name_fields, save_file};
 use superimage_core::LibraryImage;
+pub use sync_files::Leftovers;
 
 /// Largest image accepted for decoding (pixels per side).
 pub const MAX_IMAGE_SIDE: u32 = 16_384;
@@ -89,6 +98,19 @@ pub struct Rgba {
     pub pixels: Vec<u8>,
 }
 
+/// A library inside the system's temporary folder (a test, a throwaway run in an isolated
+/// folder) recycles into a `.recycle` folder of its own: such runs must never fill the recycle
+/// bin of the person at the computer. Every other library uses the system's recycle bin.
+fn own_recycle_dir(root: &Path) -> Option<PathBuf> {
+    let temp = std::env::temp_dir();
+    let inside = |path: &Path| std::fs::canonicalize(path).ok();
+    match (inside(root), inside(&temp)) {
+        (Some(root_real), Some(temp_real)) if root_real.starts_with(&temp_real) => Some(root.join(".recycle")),
+        _ if root.starts_with(&temp) => Some(root.join(".recycle")),
+        _ => None,
+    }
+}
+
 /// The library: a folder of files plus its SQLite index. `Send + Sync`; share it with `Arc`.
 pub struct Library {
     root: PathBuf,
@@ -96,6 +118,9 @@ pub struct Library {
     /// connection; SQLite's locking with `busy_timeout` serialises the writers.
     conn: Mutex<Connection>,
     thumbnail_size: AtomicU32,
+    /// Where [`Library::recycle`] puts files instead of the system's recycle bin (tests, and
+    /// libraries inside the system's temporary folder: see [`own_recycle_dir`]).
+    recycle_dir: Mutex<Option<PathBuf>>,
 }
 
 impl Library {
@@ -107,7 +132,12 @@ impl Library {
             files::create_dir(parent)?;
         }
         let conn = db::open(database)?;
-        Ok(Library { root: root.to_owned(), conn: Mutex::new(conn), thumbnail_size: AtomicU32::new(DEFAULT_THUMBNAIL_SIZE) })
+        Ok(Library {
+            root: root.to_owned(),
+            conn: Mutex::new(conn),
+            thumbnail_size: AtomicU32::new(DEFAULT_THUMBNAIL_SIZE),
+            recycle_dir: Mutex::new(own_recycle_dir(root)),
+        })
     }
 
     pub fn root(&self) -> &Path {

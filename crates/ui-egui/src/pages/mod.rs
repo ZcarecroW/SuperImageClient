@@ -33,7 +33,7 @@ pub fn image_tile(app: &mut App, ui: &mut Ui, image: &LibraryImage, side: f32, s
     painter.rect_filled(rect, CornerRadius::ZERO, t.surface.sunken);
     match app.images.thumb(image.id) {
         Some(texture) => {
-            let [w, h] = texture.size().map(|v| v as f32);
+            let [w, h] = texture.resolution().map(|v| v as f32);
             painter.image(texture.id(), rect, cover_uv(w, h), Color32::WHITE);
         }
         None if app.images.failed(crate::images::ImageKey::Thumb(image.id)) => {
@@ -145,7 +145,7 @@ fn import_paths(app: &mut App, paths: Vec<PathBuf>) {
     let count = paths.len();
     let paths: Vec<String> = paths.into_iter().map(|path| path.to_string_lossy().into_owned()).collect();
     if app.run(c::LIBRARY_IMPORT, json!({"paths": paths})).is_some() {
-        app.toast(NoticeKind::Info, "Importing", format!("{count} image(s) go into the library."));
+        app.toast(NoticeKind::Info, "Importing", format!("{} into the library.", crate::widgets::count(count, "image", "images")));
     }
 }
 
@@ -165,7 +165,7 @@ pub fn export_selection(app: &mut App) {
     }
     let Some(path) = app.platform.pick_save.as_ref().and_then(|pick| pick("superimage-export.zip", "zip")) else { return };
     if app.run(c::LIBRARY_EXPORT_ZIP, json!({"ids": ids, "path": path})).is_some() {
-        app.toast(NoticeKind::Info, "Exporting", format!("{} image(s) → {}", ids.len(), path.display()));
+        app.toast(NoticeKind::Info, "Exporting", format!("{} → {}", crate::widgets::count(ids.len(), "image", "images"), path.display()));
     }
 }
 

@@ -35,6 +35,8 @@ const LABEL_COLUMN: f32 = 150.0;
 const LIMIT_COLUMN: f32 = 240.0;
 /// Width of a number field.
 const NUMBER_FIELD: f32 = 96.0;
+/// Width of the budget month's start day choice ("the 31st").
+const MONTH_DAY_FIELD: f32 = 120.0;
 /// Width of a slider in a settings row.
 const SLIDER: f32 = 220.0;
 /// Width of a path or name field.
@@ -130,7 +132,7 @@ impl Section {
             Section::Claude => "Claude features run through Claude Code on this computer. Each one can be switched off and given its own model.",
             Section::Notifications => "Desktop notifications when jobs finish.",
             Section::Integrations => "Use SuperImage Studio from Claude Code and scripts.",
-            Section::Appearance => "Light or dark, roomy or compact.",
+            Section::Appearance => "Light or dark, compact or roomy, motion.",
             Section::Updates => "New versions from the project's GitHub releases.",
             Section::About => "Version, licence, credits, and where the app keeps its files.",
         }
@@ -185,12 +187,14 @@ pub fn show(app: &mut App, ui: &mut Ui) {
             ui.add_space(t.space.item);
             ui.spacing_mut().item_spacing.y = t.space.tight;
             for section in Section::ALL {
-                if widgets::list_row(ui, Some(section.icon()), section.label(), "", app.settings.section == section).clicked() {
+                let selected = app.settings.section == section;
+                let row = widgets::list_row(ui, Some(section.icon()), section.label(), "", selected);
+                if row.clicked() {
                     app.settings.section = section;
                 }
             }
         });
-    egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.background)).show(ui, |ui| {
+    egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
         egui::ScrollArea::vertical().id_salt("settings-content").auto_shrink([false, false]).show(ui, |ui| {
             Frame::NONE.inner_margin(Margin::same(t.space.pad_dialog as i8)).show(ui, |ui| {
                 ui.set_max_width(ui.available_width().min(CONTENT_MAX));
@@ -351,7 +355,8 @@ fn slider_setting(app: &mut App, ui: &mut Ui, slide: Slide<'_>) -> Option<f32> {
     row(ui, slide.label, Some(slide.help), |ui, _| {
         let dragged = app.settings.sliding.as_ref().filter(|(key, _)| key == slide.key).map(|(_, value)| *value);
         let mut value = dragged.unwrap_or(slide.value);
-        let response = widgets::slider(ui, &mut value, slide.range.clone(), slide.step, SLIDER, slide.label);
+        // The groove starts on the value column, like the fields and dropdowns of other rows.
+        let response = widgets::slider_flush(ui, &mut value, slide.range.clone(), slide.step, SLIDER, slide.label);
         if response.drag_stopped() {
             app.settings.sliding = None;
             if (value - slide.value).abs() > f32::EPSILON {
@@ -560,24 +565,41 @@ fn costs(app: &mut App, ui: &mut Ui, t: &Tokens) {
         ("sessionGems", "Limit gems per session", "Gems per session", budget.session_gems, 5.0),
     ];
     for (field, toggle_label, field_label, value, suggestion) in limits {
-        ui.horizontal(|ui| {
-            let column = egui::vec2(LIMIT_COLUMN, t.size.control_md);
-            let flipped = ui.allocate_ui_with_layout(column, egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                ui.set_min_width(LIMIT_COLUMN);
-                switch(ui, value.is_some(), toggle_label, None)
-            });
-            if let Some(on) = flipped.inner {
-                let value = if on { json!(suggestion) } else { Value::Null };
-                patch(app, json!({"budget": {field: value}}));
-            }
-            if let Some(limit) = value
-                && let Some(changed) = number_field(app, ui, &format!("limit-{field}"), field_label, limit, 0.0..=10_000_000.0)
-            {
-                patch(app, json!({"budget": {field: changed}}));
-            }
-        });
+        limit_row(app, ui, t, (field, toggle_label, field_label), value, suggestion);
     }
     widgets::faint(ui, "A day starts at midnight on this computer. A session starts when the app starts.");
+
+    ui.add_space(t.space.section);
+    widgets::section(
+        ui,
+        "Monthly limit",
+        Some(
+            "A budget that starts again every month, on the day you choose (your billing day, say). Warnings come at 75 % and 90 %. At 100 % nothing paid starts unless you say \"this time anyway\" in this window; agents (through MCP) cannot.",
+        ),
+    );
+    let monthly = [
+        ("monthlyCredits", "Limit credits per month", "Credits per month", budget.monthly_credits, 1000.0),
+        ("monthlyGems", "Limit gems per month", "Gems per month", budget.monthly_gems, 50.0),
+    ];
+    for (field, toggle_label, field_label, value, suggestion) in monthly {
+        limit_row(app, ui, t, (field, toggle_label, field_label), value, suggestion);
+    }
+    let today = chrono::Local::now().date_naive();
+    let (first, last) = superimage_engine::budget_month(today, budget.month_start_day);
+    // In the column of the limit fields above, so the section reads as one table.
+    ui.horizontal(|ui| {
+        let column = egui::vec2(LIMIT_COLUMN, t.size.control_md);
+        ui.allocate_ui_with_layout(column, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(LIMIT_COLUMN);
+            ui.label(RichText::new("Month starts on").size(t.font.body).color(t.text.normal));
+            widgets::info(ui, "The day each budget month begins, such as your billing day. In a shorter month, a later day falls on its last day.");
+        });
+        let days: Vec<(u32, String)> = (1..=31).map(|day| (day, format!("the {}", ordinal(day)))).collect();
+        if let Some(day) = widgets::dropdown(ui, "month-start-day", "Budget month starts on", &budget.month_start_day, &days, MONTH_DAY_FIELD) {
+            patch(app, json!({"budget": {"monthStartDay": day}}));
+        }
+        widgets::faint(ui, format!("now {} – {}", first.format("%-d %b"), last.format("%-d %b %Y")));
+    });
 
     ui.add_space(t.space.section);
     widgets::section(
@@ -589,6 +611,41 @@ fn costs(app: &mut App, ui: &mut Ui, t: &Tokens) {
     let describe = |cost: Cost| if cost.is_zero() { "nothing yet".to_owned() } else { cost.describe() };
     fact(ui, "Today", &describe(spent.today));
     fact(ui, "This session", &describe(spent.session));
+    let share = superimage_core::budget::month_share(&budget, spent.month)
+        .map_or_else(String::new, |share| format!(" · {} % of the limit", (share * 100.0).round()));
+    fact(ui, "This budget month", &format!("{}{share}", describe(spent.month)));
+}
+
+/// One limit: a switch that turns it on (with `suggestion`) or off, and its value.
+fn limit_row(app: &mut App, ui: &mut Ui, t: &Tokens, (field, toggle_label, field_label): (&str, &str, &str), value: Option<f64>, suggestion: f64) {
+    ui.horizontal(|ui| {
+        let column = egui::vec2(LIMIT_COLUMN, t.size.control_md);
+        let flipped = ui.allocate_ui_with_layout(column, egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.set_min_width(LIMIT_COLUMN);
+            switch(ui, value.is_some(), toggle_label, None)
+        });
+        if let Some(on) = flipped.inner {
+            let value = if on { json!(suggestion) } else { Value::Null };
+            patch(app, json!({"budget": {field: value}}));
+        }
+        if let Some(limit) = value
+            && let Some(changed) = number_field(app, ui, &format!("limit-{field}"), field_label, limit, 0.0..=10_000_000.0)
+        {
+            patch(app, json!({"budget": {field: changed}}));
+        }
+    });
+}
+
+/// 1st, 2nd, 3rd, 4th … 21st, 22nd, 23rd … 31st.
+fn ordinal(day: u32) -> String {
+    let suffix = match (day % 10, day % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{day}{suffix}")
 }
 
 // --- Generation ------------------------------------------------------------------------------------
@@ -668,22 +725,12 @@ fn library(app: &mut App, ui: &mut Ui, t: &Tokens) {
             &format!("Changes to {} after a restart. Pictures already in the library stay where they are.", pending.display()),
         );
     }
-    ui.horizontal(|ui| {
-        if app.platform.pick_folder.is_some() && widgets::icon_text_button(ui, Icon::Folder, "Change…", Variant::Secondary).clicked() {
-            let picked = app.platform.pick_folder.as_ref().and_then(|pick| pick());
-            if let Some(folder) = picked
-                && patch(app, json!({"library": {"dir": folder.to_string_lossy()}}))
-            {
-                app.toast(NoticeKind::Info, "Library folder changed", "It takes effect after a restart.");
-            }
-        }
-        if !settings.dir.trim().is_empty() && widgets::button(ui, "Use the default folder", Variant::Ghost).clicked() {
-            patch(app, json!({"library": {"dir": ""}}));
-        }
-        if app.platform.desktop && widgets::button(ui, "Open the library folder", Variant::Ghost).clicked() {
-            reveal(app, &root);
-        }
-    });
+    // Only a row with a button in it: an empty one would leave a gap like a missing line.
+    let (pick, reset, open) = (app.platform.pick_folder.is_some(), !settings.dir.trim().is_empty(), app.platform.desktop);
+    if pick || reset || open {
+        folder_buttons(app, ui, &settings, &root);
+    }
+    cloud_settings(app, ui, t, &settings);
 
     ui.add_space(t.space.section);
     widgets::section(ui, "Files", None);
@@ -705,6 +752,118 @@ fn library(app: &mut App, ui: &mut Ui, t: &Tokens) {
     }
 }
 
+/// Change the library folder, go back to the default one, open it in the file manager.
+fn folder_buttons(app: &mut App, ui: &mut Ui, settings: &superimage_core::settings::LibrarySettings, root: &Path) {
+    ui.horizontal(|ui| {
+        if app.platform.pick_folder.is_some() && widgets::icon_text_button(ui, Icon::Folder, "Change…", Variant::Secondary).clicked() {
+            let picked = app.platform.pick_folder.as_ref().and_then(|pick| pick());
+            if let Some(folder) = picked
+                && patch(app, json!({"library": {"dir": folder.to_string_lossy()}}))
+            {
+                app.toast(NoticeKind::Info, "Library folder changed", "It takes effect after a restart.");
+            }
+        }
+        if !settings.dir.trim().is_empty() && widgets::button(ui, "Use the default folder", Variant::Ghost).clicked() {
+            patch(app, json!({"library": {"dir": ""}}));
+        }
+        if app.platform.desktop && widgets::button(ui, "Open the library folder", Variant::Ghost).clicked() {
+            reveal(app, root);
+        }
+    });
+}
+
+/// Cache sizes offered, in MB.
+const CACHE_SIZES: [u32; 6] = [256, 512, 1024, 2048, 5120, 10240];
+/// Width of the cache size dropdown.
+const CACHE_DROPDOWN: f32 = 120.0;
+/// Width of the cache fill bar.
+const CACHE_BAR: f32 = 160.0;
+
+/// "312 MB", "1.5 GB".
+fn size_text(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    let mb = bytes as f64 / MB;
+    if mb >= 1024.0 { format!("{} GB", amount((mb / 1024.0 * 10.0).round() / 10.0)) } else { format!("{} MB", amount(mb.round())) }
+}
+
+/// Settings → Library, the cloud part: the cache of cloud pictures, the cloud folder for new
+/// pictures, and the way to the sync connections.
+fn cloud_settings(app: &mut App, ui: &mut Ui, t: &Tokens, settings: &superimage_core::settings::LibrarySettings) {
+    ui.add_space(t.space.section);
+    widgets::section(
+        ui,
+        "Cloud",
+        Some(
+            "Supermachine keeps every picture in your online gallery. These settings decide what this computer keeps of it and where new pictures go there.",
+        ),
+    );
+    // The size is measured once off the UI thread; after that it is known at once.
+    let usage = app.session.cache_usage();
+    let asked = egui::Id::unique("settings-cache-asked");
+    let now = ui.input(|input| input.time);
+    let last: f64 = ui.ctx().data(|data| data.get_temp(asked)).unwrap_or(f64::NEG_INFINITY);
+    // At most every few seconds: the size is unknown for a moment while the cache is busy.
+    if usage.is_none() && !app.session.busy(&TaskKind::Other("cache".into())) && now - last > 5.0 {
+        ui.ctx().data_mut(|data| data.insert_temp(asked, now));
+        app.run(superimage_engine::sync::CACHE_STATUS, json!({}));
+    }
+    let cache_help = "Cloud thumbnails and the cloud pictures you looked at are kept here, so they show at once next time. When the cache is full, the pictures used longest ago are removed first. Clearing it removes nothing from your library or from Supermachine.";
+    row(ui, "Cache", Some(cache_help), |ui, _| {
+        let limit = u64::from(settings.cache_limit_mb) * 1024 * 1024;
+        match usage {
+            Some(usage) => {
+                widgets::progress(ui, Some(usage.bytes as f32 / limit.max(1) as f32), CACHE_BAR);
+                widgets::mono(ui, format!("{} of {}", size_text(usage.bytes), size_text(limit)));
+            }
+            None => {
+                widgets::faint(ui, "Measuring…");
+            }
+        }
+    });
+    row(ui, "Cache size", None, |ui, _| {
+        let mut sizes: Vec<(u32, String)> = CACHE_SIZES.iter().map(|mb| (*mb, size_text(u64::from(*mb) * 1024 * 1024))).collect();
+        if !CACHE_SIZES.contains(&settings.cache_limit_mb) {
+            sizes.push((settings.cache_limit_mb, size_text(u64::from(settings.cache_limit_mb) * 1024 * 1024)));
+        }
+        if let Some(mb) = widgets::dropdown(ui, "cache-size", "Cache size", &settings.cache_limit_mb, &sizes, CACHE_DROPDOWN) {
+            patch(app, json!({"library": {"cacheLimitMb": mb}}));
+        }
+        let busy = app.session.busy(&TaskKind::Other("cache".into()));
+        let empty = usage.is_some_and(|usage| usage.files == 0);
+        let clear = ui.add_enabled(!busy && !empty, |ui: &mut Ui| widgets::button(ui, "Clear cache", Variant::Secondary));
+        let clear = if busy {
+            clear.on_disabled_hover_text("Working on the cache…")
+        } else if empty {
+            clear.on_disabled_hover_text("The cache is empty.")
+        } else {
+            clear.on_hover_text("Deletes the cached cloud pictures now; they are downloaded again when shown.")
+        };
+        if clear.clicked() && app.run(superimage_engine::sync::CACHE_CLEAR, json!({})).is_some() {
+            app.toast(NoticeKind::Success, "Cache cleared", "Cloud pictures are downloaded again when shown.");
+        }
+    });
+    let folder_help = "New pictures from this app (generations and tools) go into this folder of your Supermachine gallery; it is created when missing. Supermachine lists only the 10 newest pictures outside folders, so a folder keeps them easy to find, browse and sync. Leave it empty for no folder. Create can choose another folder per job (Advanced).";
+    row(ui, "Cloud folder", Some(folder_help), |ui, _| {
+        if let Some(name) = text_setting(app, ui, "cloud-folder", "Cloud folder for new pictures (empty: none)", &settings.cloud_folder, WIDE_FIELD) {
+            patch(app, json!({"library": {"cloudFolder": name}}));
+        }
+    });
+    let connections = app.session.sync_connections();
+    let sync_help = "Copies your Supermachine gallery to this computer, into the library or a folder: at start, every 15 minutes and after each generation. One way only: the API cannot upload.";
+    row(ui, "Cloud sync", Some(sync_help), |ui, _| {
+        let summary = match connections.len() {
+            0 => "Not set up".to_owned(),
+            1 => "1 connection".to_owned(),
+            count => format!("{count} connections"),
+        };
+        widgets::muted(ui, summary);
+        if widgets::named(widgets::button(ui, "Open sync…", Variant::Ghost), "Open the cloud sync settings…").clicked() {
+            app.library.show_cloud_sync();
+            app.go(crate::app::Page::Library);
+        }
+    });
+}
+
 // --- Claude ----------------------------------------------------------------------------------------
 
 /// A task's key in the settings file ("ideas", "critique" …).
@@ -719,6 +878,38 @@ fn save_task(app: &mut App, task: ClaudeTask, change: impl FnOnce(&mut ClaudeTas
     change(&mut settings);
     let key = task_key(task);
     patch(app, json!({"claude": {"tasks": {key: {"enabled": settings.enabled, "model": settings.model, "effort": settings.effort}}}}));
+}
+
+/// What Claude can and cannot judge in a picture, for the features that send pictures. From
+/// Anthropic's documentation on vision (platform.claude.com, "Vision": limitations, resolution;
+/// read 2026-12-02).
+fn judging_pictures(ui: &mut Ui, t: &Tokens) {
+    widgets::section(
+        ui,
+        "How well Claude judges pictures",
+        Some("From Anthropic's documentation on Claude's vision. It matters for the features marked \"Sends images\" above."),
+    );
+    ui.add_space(t.space.tight);
+    let points = [
+        ("Good at", "composition, light, colour, style and mood, what a picture shows, and whether it matches its prompt."),
+        (
+            "Less reliable",
+            "on very small pictures (under about 200 px), blurry or rotated ones, exact counts of many small things, and exact positions.",
+        ),
+        ("Cannot", "tell whether a picture was made by AI, or name the people in it."),
+        (
+            "Large pictures",
+            "are scaled down to 1568 px (2576 px on the newest models) before Claude sees them: sending more costs more and shows nothing new.",
+        ),
+    ];
+    for (label, text) in points {
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space.tight;
+            ui.label(RichText::new(label).family(theme::semibold()).size(t.font.label).color(t.text.normal));
+            ui.label(RichText::new(text).size(t.font.label).color(t.text.muted));
+        });
+    }
+    widgets::faint(ui, "Treat Claude's verdict as a second opinion: look before you delete or rate many pictures by it.");
 }
 
 fn claude(app: &mut App, ui: &mut Ui, t: &Tokens) {
@@ -751,11 +942,14 @@ fn claude(app: &mut App, ui: &mut Ui, t: &Tokens) {
     ui.add_enabled_ui(settings.enabled, |ui| claude_tasks(app, ui, t));
 
     ui.add_space(t.space.section);
+    judging_pictures(ui, t);
+
+    ui.add_space(t.space.section);
     widgets::section(ui, "Requests", None);
     let slide = Slide {
         key: "claude-image",
         label: "Image size",
-        help: "Pictures are made smaller before Claude sees them (longest side, in pixels). Smaller costs fewer tokens; 768 is plenty to judge a picture.",
+        help: "Pictures are made smaller before Claude sees them (longest side, in pixels). Smaller costs fewer tokens; 768 is plenty to judge composition and style. Under about 200 px Claude makes more mistakes, and above 1568 px (2576 px on the newest models) Claude scales a picture down itself.",
         value: settings.image_max_side as f32,
         range: 256.0..=2048.0,
         step: 64.0,
@@ -1129,10 +1323,21 @@ fn appearance(app: &mut App, ui: &mut Ui) {
             }
         }
     });
+    widgets::section(
+        ui,
+        "Motion",
+        Some(
+            "Hover highlights, panels and new pictures fade and move softly (a quarter of a second at most). Reduced motion turns every animation off.",
+        ),
+    );
+    let mut reduced = app.ui.reduced_motion;
+    if widgets::toggle(ui, &mut reduced, "Reduced motion").changed() {
+        app.ui.reduced_motion = reduced;
+    }
     widgets::section(ui, "Pictures", None);
     row(ui, "Tile size", Some("How large pictures are shown in the Create feed and the Library."), |ui, _| {
         let mut size = app.ui.thumb_size;
-        if widgets::slider(ui, &mut size, 96.0..=360.0, 4.0, SLIDER, "Tile size").changed() {
+        if widgets::slider_flush(ui, &mut size, 96.0..=360.0, 4.0, SLIDER, "Tile size").changed() {
             app.ui.thumb_size = size;
         }
         widgets::mono(ui, format!("{}", size.round()));

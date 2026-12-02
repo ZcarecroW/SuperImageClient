@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Key, Modifiers};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable as _;
+use egui_kittest::kittest::{NodeT as _, Queryable as _};
 use serde_json::json;
 use superimage_api::MockApi;
 use superimage_claude::{ClaudeError, ClaudeRequest, ClaudeResponse, ClaudeRunner, MockClaude, StreamEvent};
@@ -95,7 +95,7 @@ fn ideas_are_asked_for_with_the_typed_idea_and_shown_to_use_and_to_generate() {
     harness.get_by_label("Generate all 2…").click();
     harness.run();
     assert!(harness.state().session.jobs().is_empty(), "nothing is queued before the yes");
-    harness.get_by_label_contains("2 request(s) with");
+    harness.get_by_label_contains("2 requests with");
     harness.get_by_label("Queue them").scroll_to_me();
     harness.run();
     harness.get_by_label("Queue them").click();
@@ -206,6 +206,70 @@ fn stopping_the_director_ends_its_run() {
     assert!(!director.running);
     assert!(director.error.is_some(), "a stopped run says so");
     assert!(director.report.is_none());
+}
+
+#[test]
+fn the_page_starts_with_a_card_per_feature_that_says_what_it_costs() {
+    let mut harness = crate::harness(session_with(Arc::new(MockClaude::default())));
+    harness.state_mut().go(Page::Assistant);
+    harness.run();
+    assert!(harness.state().assistant.on_overview(), "the start page comes first");
+    for tab in Tab::ALL {
+        harness.get_by_label(&format!("Try {}", tab.label()));
+        harness.get_by_label(&format!("Open {}", tab.label()));
+    }
+    // An example result per card, described for screen readers, and the price of each.
+    harness.get_by_label_contains("six connected scenes of one story");
+    harness.get_by_label("No credits: nothing is generated");
+    harness.get_by_label("Spends credits: at most the budget you set");
+    assert_eq!(crate::duplicate_control_names(&harness), Vec::<String>::new());
+
+    // A card opens its feature as it is; "Overview" leads back.
+    harness.get_by_label("Open Model advisor").click();
+    harness.run();
+    assert!(!harness.state().assistant.on_overview());
+    assert_eq!(harness.state().assistant.tab(), Tab::Advisor);
+    let goal = egui_kittest::kittest::By::new()
+        .role(egui::accesskit::Role::MultilineTextInput)
+        .label("Your goal, e.g. product photos of shoes on white, cheap and sharp");
+    assert!(harness.get(goal).accesskit_node().value().unwrap_or_default().is_empty(), "opening fills nothing in");
+    harness.get_by_label("Overview").click();
+    harness.run();
+    assert!(harness.state().assistant.on_overview());
+}
+
+#[test]
+fn try_it_fills_in_the_example_runs_nothing_and_what_is_this_leads_back_to_the_card() {
+    let claude = Arc::new(MockClaude::default());
+    claude.push_structured(json!({"prompts": [{"title": "Snow fox", "prompt": "a red fox in fresh snow, loose watercolor"}]}));
+    let mut harness = crate::harness(session_with(claude.clone()));
+    harness.state_mut().go(Page::Assistant);
+    harness.run();
+    harness.get_by_label("Try Storyboard").click();
+    harness.run();
+    assert_eq!(harness.state().assistant.tab(), Tab::Storyboard);
+    let story = egui_kittest::kittest::By::new()
+        .role(egui::accesskit::Role::MultilineTextInput)
+        .label("The story or brief, e.g. a lighthouse keeper's day from dawn to night");
+    let filled = harness.get(story).accesskit_node().value().unwrap_or_default();
+    assert!(filled.contains("lighthouse keeper"), "the card's example is filled in: {filled:?}");
+    assert!(claude.requests().is_empty(), "Try it asks Claude nothing");
+    assert!(harness.state().session.jobs().is_empty(), "and spends nothing");
+
+    // "What is this?" goes back to the overview, to the card it belongs to.
+    harness.get_by_label("What is this?").click();
+    harness.run();
+    assert!(harness.state().assistant.on_overview());
+
+    // The example is real input: Ideas with it asks Claude for exactly that.
+    harness.get_by_label("Try Ideas").click();
+    harness.run();
+    harness.get_by_label("Write prompts").click();
+    harness.run();
+    until(&mut harness, |app| !app.session.busy(&TaskKind::Claude(ClaudeTask::Ideas)));
+    let requests = claude.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].prompt.contains("a fox in the snow, watercolour"), "{}", requests[0].prompt);
 }
 
 #[test]

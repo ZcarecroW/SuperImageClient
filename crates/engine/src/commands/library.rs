@@ -22,6 +22,7 @@ pub const LIBRARY_SET_TITLE: &str = "library.setTitle";
 pub const LIBRARY_SET_NOTES: &str = "library.setNotes";
 pub const LIBRARY_DELETE: &str = "library.delete";
 pub const LIBRARY_IMPORT: &str = "library.import";
+pub const LIBRARY_SAVE_TO: &str = "library.saveTo";
 pub const LIBRARY_EXPORT_ZIP: &str = "library.exportZip";
 pub const LIBRARY_CONTACT_SHEET: &str = "library.contactSheet";
 pub const LIBRARY_LINEAGE: &str = "library.lineage";
@@ -59,12 +60,19 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         ..spec(
             LIBRARY_DELETE,
             "Delete images",
-            "Removes images from the library and deletes their files. With cloud: true also from the Supermachine gallery.",
+            "Removes images from the library and moves their files to the recycle bin (keepFiles: true leaves them where they are). With cloud: true also from the Supermachine gallery, for good.",
             "{ids?, keepFiles?, cloud?}",
             delete,
         )
     },
     spec(LIBRARY_IMPORT, "Import images", "Copies image files into the library.", "{paths}", import),
+    spec(
+        LIBRARY_SAVE_TO,
+        "Save to folder",
+        "Copies images into a folder, named by the file-name template (Settings → Export, or `template`). Never overwrites: a taken name gets \" (2)\". The folder joins the recent folders.",
+        "{ids?, folder: absolute path, template?}",
+        save_to,
+    ),
     spec(
         LIBRARY_EXPORT_ZIP,
         "Export as ZIP",
@@ -211,7 +219,28 @@ fn delete(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
     } else {
         Vec::new()
     };
-    let deleted = session.library().delete(&ids, !keep_files).map_err(failed)?;
+    // Files go to the recycle bin, never away for good: the entries go at once, the files on a
+    // background thread (the system's recycle bin is slow on Windows).
+    let deleted = if keep_files {
+        session.library().delete(&ids, false).map_err(failed)?
+    } else {
+        let (deleted, leftovers) = session.library().remove_for_recycling(&ids).map_err(failed)?;
+        let library = session.services.library.clone();
+        let count = leftovers.files.len();
+        session.start_task(TaskKind::Other("recycle".into()), "Moving pictures to the recycle bin", move |_| {
+            let errors = library.recycle_leftovers(&leftovers);
+            if errors.is_empty() {
+                Ok(TaskOutput::Done(json!({ "recycled": count })))
+            } else {
+                Err(format!(
+                    "{} of {count} file(s) could not go to the recycle bin and stay in the library folder: {}",
+                    errors.len(),
+                    errors.join("; ")
+                ))
+            }
+        });
+        deleted
+    };
     session.selection.images.retain(|id| !ids.contains(id));
     if session.selection.focus.is_some_and(|focus| ids.contains(&focus)) {
         session.selection.focus = None;
@@ -257,6 +286,52 @@ fn import(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
         Ok(TaskOutput::Done(json!({ "imported": imported, "errors": errors, "libraryChanged": true })))
     });
     Ok(json!({ "task": id }))
+}
+
+fn save_to(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(LIBRARY_SAVE_TO, params);
+    let ids = p.images("ids", session)?;
+    let folder =
+        p.opt_folder("folder")?.ok_or(CommandError::BadParam { command: LIBRARY_SAVE_TO, name: "folder", expected: "an absolute folder path" })?;
+    let template = p.template("template", session)?;
+    let library = session.services.library.clone();
+    let label = if ids.len() == 1 { "Saving an image".to_owned() } else { format!("Saving {} images", ids.len()) };
+    let id = session.start_task(TaskKind::Other("export".into()), &label, move |cancel| {
+        let report = library.save_to(&ids, &folder, &template, &cancel).map_err(|error| error.to_string())?;
+        if report.written.is_empty() && !report.errors.is_empty() {
+            return Err(summarize(&report.errors));
+        }
+        let answer = json!({
+            "folder": folder.to_string_lossy(),
+            "paths": paths_json(&report.written),
+            "errors": report.errors,
+            "cancelled": report.cancelled,
+        });
+        Ok(TaskOutput::SavedTo { folder, answer })
+    });
+    Ok(json!({ "task": id }))
+}
+
+/// Paths as JSON text (`json!` would panic on a path that is not valid Unicode).
+pub(crate) fn paths_json(paths: &[PathBuf]) -> Vec<String> {
+    paths.iter().map(|path| path.to_string_lossy().into_owned()).collect()
+}
+
+/// The first few error lines, for a notice.
+pub(crate) fn summarize(errors: &[String]) -> String {
+    let mut text = errors.iter().take(3).cloned().collect::<Vec<_>>().join("\n");
+    if errors.len() > 3 {
+        text.push_str(&format!("\n… and {} more", errors.len() - 3));
+    }
+    text
+}
+
+/// Puts `folder` first in Settings → Export's recent folders.
+pub(crate) fn remember_folder(session: &mut Session, folder: &std::path::Path) {
+    let mut settings = session.settings.clone();
+    if settings.export.remember_folder(&folder.to_string_lossy()) {
+        session.set_settings(settings);
+    }
 }
 
 fn export_zip(session: &mut Session, params: &Value) -> Result<Value, CommandError> {

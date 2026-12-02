@@ -2,6 +2,8 @@
 //! accessibility tree the way a user (or a screen reader) reaches it.
 
 mod assistant_page;
+mod cloud_sync;
+mod create_hint;
 mod fixture;
 mod library_page;
 mod models_page;
@@ -41,7 +43,7 @@ fn every_page_draws_and_every_control_has_a_name() {
     // The advanced settings: two image slots, each with its own picker.
     harness.state_mut().run(c::DRAFT_SET, json!({"mode": "single"}));
     harness.run();
-    harness.get_by_label("ADVANCED").click();
+    harness.get_by_label("Advanced").click();
     harness.run_steps(3);
     let steps = egui_kittest::kittest::By::new().role(egui::accesskit::Role::Slider).label("Steps");
     assert!(harness.query(steps).is_some(), "the advanced settings opened");
@@ -143,6 +145,31 @@ fn like_the_system_follows_a_change_of_the_system_mode_and_a_chosen_look_wins() 
     harness.state_mut().ui.appearance = Appearance::Light;
     harness.run();
     assert_eq!(mode(&harness), Mode::Light, "a chosen look wins over the system's mode");
+}
+
+#[test]
+fn over_the_monthly_limit_the_window_asks_and_this_time_anyway_lets_one_through() {
+    let mut harness = harness(with_images(0));
+    let app = harness.state_mut();
+    app.run(c::DRAFT_SET_MODEL, json!({"model": "Mock General"}));
+    app.run(c::DRAFT_SET, json!({"prompt": "x", "width": 512, "height": 512, "count": 1}));
+    app.run(c::SETTINGS_UPDATE, json!({"patch": {"budget": {"monthlyCredits": 0.5}}}));
+    app.run(c::GENERATE_RUN, json!({}));
+    harness.run_steps(2);
+    assert!(harness.state().session.jobs().is_empty(), "nothing is spent before the answer");
+    harness.get_by_label_contains("this month's limit of 0.5 credits");
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(2);
+    assert!(harness.state().dialog.is_none() && harness.state().session.jobs().is_empty(), "Cancel spends nothing");
+    harness.state_mut().run(c::GENERATE_RUN, json!({}));
+    harness.run_steps(2);
+    harness.get_by_label("This time anyway").click();
+    harness.run_steps(2);
+    assert_eq!(harness.state().session.jobs().len(), 1, "the one request went through");
+    harness.state_mut().run(c::GENERATE_RUN, json!({}));
+    harness.run_steps(2);
+    assert!(harness.state().dialog.is_some(), "the next one asks again");
+    assert_eq!(harness.state().session.jobs().len(), 1);
 }
 
 #[test]

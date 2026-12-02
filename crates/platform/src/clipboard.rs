@@ -1,6 +1,7 @@
-//! The image clipboard (arboard). A `Clipboard` is opened per call.
+//! The clipboard for images and files (arboard). A `Clipboard` is opened per call.
 
 use std::borrow::Cow;
+use std::path::PathBuf;
 
 use arboard::{Clipboard, ImageData};
 
@@ -22,6 +23,30 @@ pub fn copy_image(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
     clipboard.set_image(ImageData { width, height, bytes: Cow::Borrowed(rgba) }).map_err(describe)?;
     keep_serving(clipboard);
     Ok(())
+}
+
+/// Puts files on the clipboard as files, so pasting in Explorer, Finder or a file manager copies
+/// them (one image as pixels: [`copy_image`]). Paths that do not exist are left out; returns how
+/// many files were put there. Per OS:
+/// - Windows: `CF_HDROP` (Explorer pastes copies).
+/// - macOS: file URLs (Finder pastes copies).
+/// - Linux: `text/uri-list` (Dolphin and most file managers paste it), served as described in
+///   [`copy_image`].
+///
+/// Replaces what was on the clipboard, text and images included.
+pub fn copy_files(paths: &[PathBuf]) -> Result<usize, String> {
+    // arboard silently skips paths it cannot resolve: count what is really there.
+    let existing: Vec<PathBuf> = paths.iter().filter(|path| path.exists()).filter_map(|path| std::path::absolute(path).ok()).collect();
+    if existing.is_empty() {
+        return Err(match paths {
+            [] => "Nothing to copy.".to_owned(),
+            _ => "None of these files exist any more.".to_owned(),
+        });
+    }
+    let mut clipboard = Clipboard::new().map_err(describe)?;
+    clipboard.set().file_list(&existing).map_err(describe)?;
+    keep_serving(clipboard);
+    Ok(existing.len())
 }
 
 /// An image on the clipboard, as (width, height, straight RGBA8), if there is one. `Ok(None)` when
@@ -108,6 +133,13 @@ mod tests {
         assert!(check_rgba(3, 2, 25).is_err());
         assert!(check_rgba(0, 2, 0).is_err());
         assert!(check_rgba(2, 0, 0).is_err());
+    }
+
+    #[test]
+    fn copying_files_that_do_not_exist_is_refused_before_the_clipboard_is_touched() {
+        let missing = std::env::temp_dir().join(format!("superimage-missing-{}", crate::random_id()));
+        assert!(copy_files(&[]).is_err());
+        assert!(copy_files(&[missing.clone(), missing.join("deeper.png")]).is_err());
     }
 
     #[test]

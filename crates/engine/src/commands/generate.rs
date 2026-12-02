@@ -1,7 +1,5 @@
 //! Generating, the queue and the image tools.
 
-use std::path::PathBuf;
-
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use superimage_core::budget::{self, BudgetCheck};
@@ -123,7 +121,17 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             cancel,
         )
     },
-    spec(QUEUE_RETRY, "Retry job", "Queue", "Queues a failed or cancelled job again.", "{id}", retry),
+    CommandSpec {
+        spends: true,
+        ..spec(
+            QUEUE_RETRY,
+            "Retry job",
+            "Queue",
+            "Queues a failed or cancelled job again (it costs credits again). Above the confirmation threshold it answers NEEDS_CONFIRMATION; run again with confirm: true.",
+            "{id, confirm?}",
+            retry,
+        )
+    },
     CommandSpec { enabled: not_paused, ..spec(QUEUE_PAUSE, "Pause queue", "Queue", "Stops sending new jobs; running ones finish.", "{}", pause) },
     CommandSpec { enabled: paused, ..spec(QUEUE_RESUME, "Resume queue", "Queue", "Sends queued and held jobs again.", "{}", resume) },
     spec(QUEUE_CLEAR, "Clear finished jobs", "Queue", "Removes finished, failed and cancelled jobs from the list.", "{}", clear_finished),
@@ -302,6 +310,9 @@ pub(crate) fn guard(session: &Session, command: &'static str, cost: Cost, confir
     match budget::check(&session.settings.budget, session.spent(), cost) {
         BudgetCheck::Allowed => Ok(()),
         BudgetCheck::Blocked { reason } => Err(CommandError::Blocked(reason)),
+        // The window's "this time anyway" also answers the usual question.
+        BudgetCheck::OverMonthlyLimit { .. } if session.over_limit_allowed() => Ok(()),
+        BudgetCheck::OverMonthlyLimit { reason } => Err(CommandError::OverMonthlyLimit { command, reason, cost }),
         BudgetCheck::NeedsConfirmation { reason } if !confirmed => Err(CommandError::NeedsConfirmation { command, reason, cost }),
         BudgetCheck::NeedsConfirmation { .. } => Ok(()),
     }
@@ -312,11 +323,13 @@ fn queue_plan(session: &mut Session, command: &'static str, plan: Plan, confirme
     let images = plan.images;
     let estimate = plan.estimate.clone();
     let warnings = plan.warnings.clone();
+    let split_note = plan.split_note.clone();
     let ids = session.queue_jobs(plan.jobs);
     for warning in &warnings {
         session.notice(Notice::info("Note", warning.clone()));
     }
-    Ok(json!({ "jobs": ids, "images": images, "estimate": estimate, "warnings": warnings }))
+    let answered: Vec<String> = warnings.into_iter().chain(split_note).collect();
+    Ok(json!({ "jobs": ids, "images": images, "estimate": estimate, "warnings": answered }))
 }
 
 fn run(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
@@ -426,7 +439,7 @@ fn cancel(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
         let mut queue = session.shared.queue();
         for job in queue.jobs.iter_mut().filter(|job| all || ids.contains(&job.id)) {
             if job.cancellable() {
-                job.state = JobState::Cancelled;
+                job.enter(JobState::Cancelled, now_millis());
                 cancelled += 1;
             }
         }
@@ -455,7 +468,8 @@ fn retry(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
         queue.jobs.retain(|job| !retried.contains(&job.id));
         queue.dirty = true;
     }
-    let fresh: Vec<Job> = jobs.into_iter().map(|job| Job { state: JobState::Queued, attempts: 0, created_at: now_millis(), ..job }).collect();
+    let now = now_millis();
+    let fresh: Vec<Job> = jobs.iter().map(|job| job.fresh(now)).collect();
     let new_ids = session.queue_jobs(fresh);
     Ok(json!({ "jobs": new_ids }))
 }
@@ -638,21 +652,6 @@ pub(crate) fn described(session: &mut Session, id: TaskId, text: String) -> Valu
     session.library_changed();
     session.claude.descriptions.push((label, text.clone()));
     json!({ "prompt": text })
-}
-
-/// A file appeared in a watch folder: queue its tool (budget limits apply; no confirmation).
-pub(crate) fn watch_found(session: &mut Session, folder_id: &str, path: PathBuf) {
-    let Some(folder) = session.settings.watch_folders.iter().find(|folder| folder.id == folder_id && folder.enabled).cloned() else { return };
-    let image = ImageRef::File(path.to_string_lossy().into_owned());
-    let name = image.describe();
-    let job = tool_job_for(session, folder.tool, image, None, folder.settings.clone());
-    match guard(session, TOOL_RUN, job.estimate.cost, true) {
-        Ok(()) => {
-            session.queue_jobs(vec![job]);
-            session.notice(Notice::info("Watch folder", format!("{} → {}", name, folder.tool.label())));
-        }
-        Err(error) => session.notice(Notice::error("Watch folder skipped a file", format!("{name}: {error}"))),
-    }
 }
 
 /// A library record for an image dropped or pasted into the app.
