@@ -132,6 +132,9 @@ pub struct CloudState {
     /// The folder being browsed; `None`: all images.
     pub folder: Option<RemoteId>,
     pub images: Vec<RemoteImage>,
+    /// The listing asked for last: an earlier one that answers late is not shown any more.
+    #[serde(skip)]
+    pub(crate) listing: Option<crate::TaskId>,
     pub page: u32,
     pub has_next: bool,
     pub total: u64,

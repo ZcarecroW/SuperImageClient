@@ -170,7 +170,13 @@ fn set_draft(session: &mut Session, params: &Value) -> Result<Value, CommandErro
     };
     let mut patch = patch.clone();
     // The model has its own command, which adapts the form to it.
-    let model = patch.remove("modelId").or_else(|| patch.remove("model"));
+    let model = patch.remove("modelId").or_else(|| patch.remove("model")).and_then(|model| model.as_str().map(str::to_owned));
+    // Looked up before anything changes: an unknown model must not leave half of the request done.
+    if let Some(key) = &model
+        && session.model_by_key(key).is_none()
+    {
+        return Err(CommandError::NotFound(format!("There is no model \"{key}\".")));
+    }
     let label = if patch.len() == 1 && patch.contains_key("prompt") { "Edit prompt" } else { "Change settings" };
     session.edit(label, |workspace| {
         let mut value = serde_json::to_value(&workspace.draft).map_err(|error| CommandError::Failed(error.to_string()))?;
@@ -186,7 +192,7 @@ fn set_draft(session: &mut Session, params: &Value) -> Result<Value, CommandErro
         workspace.draft = draft;
         Ok(())
     })?;
-    if let Some(model) = model.and_then(|model| model.as_str().map(str::to_owned)) {
+    if let Some(model) = model {
         return set_model(session, &json!({ "model": model }));
     }
     Ok(Value::Null)

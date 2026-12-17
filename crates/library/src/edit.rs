@@ -4,7 +4,7 @@
 use rusqlite::params;
 use superimage_core::ImageId;
 
-use crate::db::{clean_tags, ids_json, tags_json};
+use crate::db::{self, clean_tags, ids_json, tags_json};
 use crate::{Library, LibraryError, files};
 
 impl Library {
@@ -116,6 +116,7 @@ impl Library {
                 "UPDATE images SET parent_id = NULL WHERE parent_id IN (SELECT value FROM json_each(?1)) AND id NOT IN (SELECT value FROM json_each(?1))",
                 [&ids],
             )?;
+            db::retire_ids(&tx)?;
             let deleted = tx.execute("DELETE FROM images WHERE id IN (SELECT value FROM json_each(?1))", [&ids])?;
             tx.commit()?;
             (deleted, paths)

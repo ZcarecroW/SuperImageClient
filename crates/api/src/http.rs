@@ -4,7 +4,12 @@
 //! request is sent; 429 answers are waited out and retried. Reads (GET) are also retried after
 //! server and network errors; writes never are, because the server may already have accepted
 //! (and charged for) a write whose answer got lost.
+//!
+//! A server that stops answering is given up on by silence, not by size: every wait for the
+//! next bytes is bounded (`stall`), so a hung call ends within seconds while a large file on a
+//! slow line may take its time.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::net::IpAddr;
@@ -22,12 +27,21 @@ use superimage_core::request::{ClassicRequest, GemRequest, ToolKind, ToolRequest
 use ureq::Agent;
 use ureq::http::{HeaderMap, Response, StatusCode, Uri};
 
-use crate::{Api, ApiError, ImageQuery, ModelList, RateBudget, RateStatus};
+use crate::{Api, ApiError, Health, ImageQuery, ModelList, Outage, RateBudget, RateStatus};
 
 /// Connect budget (DNS, TCP and TLS handshake): a server that does not answer within this is down.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-/// Whole-request budget for downloads. Results can be hundreds of MB on a slow line.
-pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+/// Whole-request budget for downloads. Results can be hundreds of MB on a slow line; one that
+/// stands still ends much earlier ([`STALL_TIMEOUT`]).
+pub(crate) const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+/// The longest silence in the middle of a transfer (no byte read or written) before it counts
+/// as dead.
+pub(crate) const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+/// How much longer than a read a write may think: image to prompt answers with its result, and
+/// giving up on a write leaves open whether it was charged.
+const WRITE_PATIENCE: u32 = 3;
+/// Whole-request budget for a write, with its upload (a 50 MB picture on a slow line).
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// The largest JSON answer read. The biggest real one (a page of 100 premium models with their
 /// input schemas) is well below 1 MB.
 const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
@@ -44,7 +58,8 @@ const RATE_LIMIT_RETRIES: u32 = 2;
 const DEFAULT_RETRY_AFTER_SECS: u64 = 10;
 /// The longest wait after a 429, whatever the server asks for.
 const MAX_RETRY_AFTER_SECS: u64 = 90;
-/// Waits before the retries of a GET after a server or network error.
+/// Waits before the retries of a GET after a server or network error. One that got no answer is
+/// tried again once only: each try has already waited out the whole timeout.
 const GET_BACKOFF: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(3)];
 /// After a budget's reset time, wait this much longer: the server's clock and ours differ a little.
 const RESET_SLACK_SECS: f64 = 0.5;
@@ -59,7 +74,8 @@ pub struct ApiConfig {
     pub base_url: String,
     /// Sent as `User-Agent`.
     pub user_agent: String,
-    /// Whole-request timeout for API calls (downloads get longer).
+    /// How long to wait for the answer to a read (writes get [`WRITE_PATIENCE`] times that,
+    /// and a transfer that makes progress may take longer).
     pub timeout: Duration,
     /// Lets [`Api::download`] fetch `http://` and local addresses. Only for tests against a local
     /// server: the app leaves it off so a result URL can never point the client at the user's
@@ -72,7 +88,7 @@ impl Default for ApiConfig {
         Self {
             base_url: crate::DEFAULT_BASE_URL.to_owned(),
             user_agent: format!("SuperImageStudio/{}", env!("CARGO_PKG_VERSION")),
-            timeout: Duration::from_secs(60),
+            timeout: Duration::from_secs(30),
             allow_insecure_downloads: false,
         }
     }
@@ -111,13 +127,25 @@ pub struct HttpApi {
     agent: Agent,
     key: RwLock<Option<String>>,
     rates: Mutex<RateStatus>,
+    pulse: Mutex<Pulse>,
+}
+
+/// What the last calls say about Supermachine (see [`Health`]).
+#[derive(Default)]
+struct Pulse {
+    outage: Option<Outage>,
+    /// The calls waiting for an answer right now, by number, and when they were sent.
+    waiting: BTreeMap<u64, Instant>,
+    next: u64,
+    /// When Supermachine answered last: a call sent before that and lost says nothing new.
+    answered: Option<Instant>,
 }
 
 impl HttpApi {
     pub fn new(config: ApiConfig) -> Self {
         let agent = build_agent(&config.user_agent, config.timeout);
         let base = config.base_url.trim_end_matches('/').to_owned();
-        Self { config, base, agent, key: RwLock::new(None), rates: Mutex::new(RateStatus::default()) }
+        Self { config, base, agent, key: RwLock::new(None), rates: Mutex::new(RateStatus::default()), pulse: Mutex::default() }
     }
 
     fn key(&self) -> Result<String, ApiError> {
@@ -158,7 +186,7 @@ impl HttpApi {
                     debug!("{} {path}: rate limited, retrying in {wait} s", method.name());
                     std::thread::sleep(Duration::from_secs(wait));
                 }
-                ApiError::Server { .. } | ApiError::Network(_) | ApiError::NoAnswer(_) if method.is_read() && get_retries < GET_BACKOFF.len() => {
+                ApiError::Server { .. } | ApiError::Network(_) | ApiError::NoAnswer(_) if method.is_read() && get_retries < tries_after(&error) => {
                     let wait = GET_BACKOFF[get_retries];
                     get_retries += 1;
                     debug!("{} {path}: {error}; retrying in {} s", method.name(), wait.as_secs());
@@ -169,14 +197,60 @@ impl HttpApi {
         }
     }
 
-    /// One HTTP exchange, no retries.
+    fn pulse(&self) -> std::sync::MutexGuard<'_, Pulse> {
+        self.pulse.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One HTTP exchange, no retries; notes how Supermachine is doing ([`Api::health`]).
     fn send(&self, method: Method, url: &str, path: &str, query: &[(&str, String)], body: Option<&[u8]>, key: &str) -> Result<Vec<u8>, ApiError> {
+        let sent = Instant::now();
+        let call = {
+            let mut pulse = self.pulse();
+            pulse.next += 1;
+            let call = pulse.next;
+            pulse.waiting.insert(call, sent);
+            call
+        };
+        let result = self.exchange(method, url, path, query, body, key);
+        let mut pulse = self.pulse();
+        pulse.waiting.remove(&call);
+        match &result {
+            Err(error) if error.is_outage() => {
+                if pulse.answered.is_some_and(|answered| answered > sent) {
+                    return result;
+                }
+                let since = pulse.outage.as_ref().map_or_else(superimage_core::now_millis, |outage| outage.since);
+                pulse.outage = Some(Outage { since, error: error.to_string() });
+            }
+            // Any other answer, a refusal too, shows that it is there.
+            _ => {
+                pulse.outage = None;
+                pulse.answered = Some(Instant::now());
+            }
+        }
+        drop(pulse);
+        result
+    }
+
+    fn exchange(&self, method: Method, url: &str, path: &str, query: &[(&str, String)], body: Option<&[u8]>, key: &str) -> Result<Vec<u8>, ApiError> {
         let started = Instant::now();
         let auth = format!("Bearer {key}");
         let query = query.iter().map(|(name, value)| (*name, value.as_str()));
+        let patience = self.config.timeout * WRITE_PATIENCE;
         let result = match method {
             Method::Get => self.agent.get(url).header("Authorization", &auth).header("Accept", "application/json").query_pairs(query).call(),
-            Method::Delete => self.agent.delete(url).header("Authorization", &auth).header("Accept", "application/json").query_pairs(query).call(),
+            Method::Delete => self
+                .agent
+                .delete(url)
+                .header("Authorization", &auth)
+                .header("Accept", "application/json")
+                .query_pairs(query)
+                .config()
+                .timeout_per_read(Some(patience))
+                .timeout_recv_response(Some(patience))
+                .timeout_global(Some(WRITE_TIMEOUT))
+                .build()
+                .call(),
             Method::Post | Method::Put => {
                 let builder = if method == Method::Post { self.agent.post(url) } else { self.agent.put(url) };
                 builder
@@ -184,6 +258,11 @@ impl HttpApi {
                     .header("Accept", "application/json")
                     .query_pairs(query)
                     .content_type("application/json")
+                    .config()
+                    .timeout_per_read(Some(patience))
+                    .timeout_recv_response(Some(patience))
+                    .timeout_global(Some(WRITE_TIMEOUT))
+                    .build()
                     .send(body.unwrap_or(&b"{}"[..]))
             }
         };
@@ -298,6 +377,17 @@ impl Api for HttpApi {
 
     fn rate_status(&self) -> RateStatus {
         *self.rates.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn health(&self) -> Health {
+        let pulse = self.pulse();
+        Health { outage: pulse.outage.clone(), waiting: pulse.waiting.values().min().map(Instant::elapsed) }
+    }
+
+    fn probe(&self) -> Result<(), ApiError> {
+        let key = self.key()?;
+        let url = format!("{}/user", self.base);
+        self.send(Method::Get, &url, "/user", &[], None, &key).map(drop)
     }
 
     fn account(&self) -> Result<Account, ApiError> {
@@ -500,7 +590,7 @@ impl Api for HttpApi {
                     return Ok(bytes);
                 }
                 // A download is a GET: retrying it cannot charge anything twice.
-                Err(error @ (ApiError::Server { .. } | ApiError::Network(_) | ApiError::NoAnswer(_))) if retries < GET_BACKOFF.len() => {
+                Err(error @ (ApiError::Server { .. } | ApiError::Network(_) | ApiError::NoAnswer(_))) if retries < tries_after(&error) => {
                     debug!("download failed: {error}; retrying");
                     std::thread::sleep(GET_BACKOFF[retries]);
                     retries += 1;
@@ -509,6 +599,11 @@ impl Api for HttpApi {
             }
         }
     }
+}
+
+/// How often a GET that failed with `error` is tried again.
+fn tries_after(error: &ApiError) -> usize {
+    if matches!(error, ApiError::NoAnswer(_)) { 1 } else { GET_BACKOFF.len() }
 }
 
 /// `modelId` and, when given, `categoryId` for the LoRA and character listings.
@@ -520,16 +615,22 @@ fn listing_query(model_id: &RemoteId, category: Option<&RemoteId>) -> Vec<(&'sta
     query
 }
 
-/// The one agent configuration: errors as answers (to read their JSON and headers), bounded
-/// connect and total time, our user agent. The environment's proxy settings apply (ureq default).
+/// The one agent configuration: errors as answers (to read their JSON and headers), our user
+/// agent, and bounded waits: to connect, for the answer (`timeout`), for each further piece of
+/// it, and in total. The environment's proxy settings apply (ureq default).
 pub(crate) fn build_agent(user_agent: &str, timeout: Duration) -> Agent {
     // ureq unwraps the user agent into a header value on every request, so a control character
     // in it would panic there; keep printable ASCII only (an empty result sends ureq's default).
     let user_agent: String = user_agent.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').collect();
     Agent::config_builder()
         .http_status_as_error(false)
+        .timeout_resolve(Some(CONNECT_TIMEOUT))
         .timeout_connect(Some(CONNECT_TIMEOUT))
-        .timeout_global(Some(timeout))
+        .timeout_recv_response(Some(timeout))
+        .timeout_per_read(Some(timeout.min(STALL_TIMEOUT)))
+        .timeout_per_write(Some(STALL_TIMEOUT))
+        // A body that keeps coming gets another share of time; a trickle still ends.
+        .timeout_global(Some(timeout * 2))
         .user_agent(user_agent.trim())
         .build()
         .new_agent()
@@ -673,6 +774,10 @@ pub(crate) fn transport_error(error: ureq::Error) -> ApiError {
     use std::io::ErrorKind;
     match error {
         ureq::Error::Timeout(ureq::Timeout::Connect | ureq::Timeout::Resolve) => ApiError::Network("connecting took too long".into()),
+        // The request never got there whole, so nothing can have come of it.
+        ureq::Error::Timeout(ureq::Timeout::SendRequest | ureq::Timeout::SendBody | ureq::Timeout::PerWrite) => {
+            ApiError::Network("sending took too long".into())
+        }
         ureq::Error::Timeout(_) => ApiError::NoAnswer("the answer took too long".into()),
         ureq::Error::HostNotFound => ApiError::Network("the server name could not be found".into()),
         ureq::Error::BodyExceedsLimit(limit) => ApiError::TooLarge(limit),
@@ -829,6 +934,7 @@ mod tests {
         use std::io::{Error, ErrorKind};
         let before = [
             ureq::Error::Timeout(ureq::Timeout::Connect),
+            ureq::Error::Timeout(ureq::Timeout::SendBody),
             ureq::Error::HostNotFound,
             ureq::Error::ConnectionFailed,
             ureq::Error::Io(Error::from(ErrorKind::ConnectionRefused)),
@@ -840,6 +946,8 @@ mod tests {
         }
         let after = [
             ureq::Error::Timeout(ureq::Timeout::RecvResponse),
+            ureq::Error::Timeout(ureq::Timeout::PerRead),
+            ureq::Error::Timeout(ureq::Timeout::Global),
             ureq::Error::Io(Error::from(ErrorKind::ConnectionReset)),
             ureq::Error::Io(Error::from(ErrorKind::TimedOut)),
         ];

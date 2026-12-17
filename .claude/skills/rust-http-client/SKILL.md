@@ -191,6 +191,21 @@ with connect 2 s gave `Timeout(Connect)`. A 6 s drip body with recv_body 2 s gav
 per-operation. In 3.x the plain names are *total* phase budgets, and per-operation limits are
 `timeout_per_read`/`timeout_per_write`.
 
+**Servers that hang** (what SuperImage Studio does, tested against a stuck local server):
+- `timeout_global` alone is wrong for files: it ends a slow, healthy download and lets a dead one
+  hang for minutes. Use `timeout_recv_response` (think time) + `timeout_per_read`/`per_write`
+  (stall detector, 30 s) and a generous global as the backstop.
+- A write gets more patience than a read, and is never repeated after silence: giving up leaves
+  open whether it was accepted (and paid). `SendRequest`/`SendBody`/`PerWrite`/`Connect`/`Resolve`
+  mean nothing arrived; `RecvResponse`, `PerRead`, `RecvBody` and `Global` mean nobody knows.
+- A blocking call cannot be cancelled: never `join()` a thread that may sit in one when the app
+  closes. Save the state first, set a flag, let the process end it.
+- One worker for everything turns one stuck call into a stuck app: separate threads per job, and
+  separate pools for local decoding and for downloads.
+- Keep one "is the server there" state in the client (last call without an answer, longest call
+  waiting now); pause the queue while it is down and probe with a growing pause (5 s to 60 s).
+- What a page loads by itself each frame must remember its failure, or it asks without end.
+
 ### Proxy from the environment
 
 `Config::default()` and `Agent::config_builder()` call `Proxy::try_from_env()`. It checks

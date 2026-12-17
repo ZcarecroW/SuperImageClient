@@ -112,9 +112,8 @@ impl Library {
     /// comparison grid with a failed or deleted picture keeps its columns.
     pub fn contact_sheet_cells(&self, cells: &[Option<ImageId>], columns: u32, cell: u32) -> Result<Vec<u8>, LibraryError> {
         let present: Vec<ImageId> = cells.iter().flatten().copied().collect();
-        let mut found: std::collections::HashMap<ImageId, LibraryImage> =
-            self.existing(&present)?.into_iter().map(|image| (image.id, image)).collect();
-        let cells: Vec<Option<LibraryImage>> = cells.iter().map(|id| id.and_then(|id| found.remove(&id))).collect();
+        let found: std::collections::HashMap<ImageId, LibraryImage> = self.existing(&present)?.into_iter().map(|image| (image.id, image)).collect();
+        let cells: Vec<Option<LibraryImage>> = cells.iter().map(|id| id.and_then(|id| found.get(&id).cloned())).collect();
         self.sheet(&cells, columns, cell)
     }
 

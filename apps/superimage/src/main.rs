@@ -6,7 +6,7 @@
 
 use std::process::ExitCode;
 
-use superimage_engine::{RealOptions, Session, real_services};
+use superimage_engine::{RealOptions, Role, Session, real_services};
 use superimage_ui_egui::{APP_ID, APP_NAME, App, Platform, window};
 
 const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
@@ -41,12 +41,25 @@ fn main() -> ExitCode {
 
     // One window per library: a second start brings the running one to the front and ends. Two
     // windows would overwrite each other's settings, form and queue, and fight over the channel.
-    if let Ok(mut running) = superimage_automation::ControlClient::connect(&superimage_platform::app_dirs().data) {
-        let _ = running.set_timeout(std::time::Duration::from_secs(5));
-        let shown = running.call("ui.show", serde_json::json!({}));
-        log::info!("{APP_NAME} is already running; brought it to the front ({})", if shown.is_ok() { "done" } else { "it did not answer" });
+    let data = superimage_platform::app_dirs().data;
+    if show_running(&data) {
         return ExitCode::SUCCESS;
     }
+    // A second start right after the first (an impatient double click) finds no window yet, but
+    // the lock: it waits for that window. The lock ends with the process, however it ends.
+    let _only = match only_instance(&data) {
+        Ok(lock) => lock,
+        Err(Running) => {
+            for _ in 0..40 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if show_running(&data) {
+                    return ExitCode::SUCCESS;
+                }
+            }
+            eprintln!("error: {APP_NAME} is already running (it did not answer)");
+            return ExitCode::FAILURE;
+        }
+    };
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         log::error!("internal error: {info}");
@@ -54,7 +67,7 @@ fn main() -> ExitCode {
     }));
 
     let cli_exe = superimage_platform::current_exe_sibling("superimage-cli");
-    let services = match real_services(RealOptions { cli_exe, background: true }) {
+    let services = match real_services(RealOptions { cli_exe, background: true, role: Role::App }) {
         Ok(services) => services,
         Err(error) => {
             eprintln!("error: {error}");
@@ -100,6 +113,34 @@ fn main() -> ExitCode {
         Err(error) => {
             eprintln!("error: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+/// Brings a window that is already open to the front. Returns whether there is one.
+fn show_running(data: &std::path::Path) -> bool {
+    let Ok(mut running) = superimage_automation::ControlClient::connect(data) else { return false };
+    let _ = running.set_timeout(std::time::Duration::from_secs(5));
+    let shown = running.call("ui.show", serde_json::json!({}));
+    log::info!("{APP_NAME} is already running; brought it to the front ({})", if shown.is_ok() { "done" } else { "it did not answer" });
+    true
+}
+
+/// Another window holds the lock.
+struct Running;
+
+/// The lock that only one window holds at a time (`None` on a drive without file locks).
+fn only_instance(data: &std::path::Path) -> Result<Option<std::fs::File>, Running> {
+    let lock = std::fs::create_dir_all(data)
+        .and_then(|()| std::fs::File::options().create(true).truncate(false).write(true).open(data.join("app.lock")))
+        .map_err(std::fs::TryLockError::Error)
+        .and_then(|file| file.try_lock().map(|()| file));
+    match lock {
+        Ok(file) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Err(Running),
+        Err(std::fs::TryLockError::Error(error)) => {
+            log::warn!("cannot lock {}: {error}", data.display());
+            Ok(None)
         }
     }
 }

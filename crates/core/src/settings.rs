@@ -560,7 +560,14 @@ impl Settings {
                 *value = 0.0;
             }
         }
-        for limit in [&mut budget.daily_credits, &mut budget.daily_gems, &mut budget.session_credits, &mut budget.session_gems] {
+        for limit in [
+            &mut budget.daily_credits,
+            &mut budget.daily_gems,
+            &mut budget.session_credits,
+            &mut budget.session_gems,
+            &mut budget.monthly_credits,
+            &mut budget.monthly_gems,
+        ] {
             if limit.is_some_and(|value| !value.is_finite() || value < 0.0) {
                 *limit = None;
             }

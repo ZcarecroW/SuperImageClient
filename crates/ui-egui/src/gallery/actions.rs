@@ -7,6 +7,7 @@
 //! ([`Waiting`], [`pump`]).
 
 use std::path::PathBuf;
+use std::sync::mpsc::TryRecvError;
 
 use egui::Ui;
 use serde_json::{Value, json};
@@ -282,22 +283,48 @@ fn copy(app: &mut App, ui: &Ui, items: &[Item]) {
         return;
     }
     if let [Item::Local(image)] = items {
-        copy_pixels(app, ui, image);
+        let (library, image) = (app.session.library().clone(), image.clone());
+        copy_pixels(app, ui, move || library.image_rgba(&image, COPY_SIDE).map_err(|error| error.to_string()));
         return;
     }
     let paths: Vec<PathBuf> = items.iter().filter_map(|item| item.path(app)).collect();
     copy_files(app, &paths);
 }
 
-/// Copies one library picture as an image.
-fn copy_pixels(app: &mut App, ui: &Ui, image: &superimage_core::LibraryImage) {
-    match app.session.library().image_rgba(image, 4096) {
-        Ok(rgba) => {
-            let color = egui::ColorImage::from_rgba_unmultiplied([rgba.width as usize, rgba.height as usize], &rgba.pixels);
-            ui.ctx().copy_image(color);
+/// Longest side of a picture on the clipboard.
+const COPY_SIDE: u32 = 4096;
+
+/// Puts one picture on the clipboard as an image. `read` runs on its own thread: a large picture
+/// takes a moment to decode, and a library on a network drive may not answer. [`pump`] finishes it.
+fn copy_pixels(app: &mut App, ui: &Ui, read: impl FnOnce() -> Result<superimage_library::Rgba, String> + Send + 'static) {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let repaint = ui.ctx().clone();
+    let spawned = std::thread::Builder::new().name("superimage-copy".into()).spawn(move || {
+        let _ = sender.send(read().map(|rgba| egui::ColorImage::from_rgba_unmultiplied([rgba.width as usize, rgba.height as usize], &rgba.pixels)));
+        repaint.request_repaint();
+    });
+    match spawned {
+        // Only the newest copy counts: an older one must not replace it on the clipboard.
+        Ok(_) => app.gallery.copying = Some(receiver),
+        Err(error) => app.toast(NoticeKind::Error, "Couldn't copy the picture", error.to_string()),
+    }
+}
+
+/// Takes in the picture a copy has read.
+fn finish_copy(app: &mut App, ui: &Ui) {
+    let Some(receiver) = &app.gallery.copying else { return };
+    let result = match receiver.try_recv() {
+        Ok(result) => result,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Err("The picture could not be read.".to_owned()),
+    };
+    app.gallery.copying = None;
+    match result {
+        Ok(picture) => {
+            ui.ctx().copy_image(picture);
             app.toast(NoticeKind::Success, "Copied", "The picture is on the clipboard. Paste it into an editor or a chat.");
         }
-        Err(error) => app.toast(NoticeKind::Error, "Couldn't copy the picture", error.to_string()),
+        Err(error) => app.toast(NoticeKind::Error, "Couldn't copy the picture", error),
     }
 }
 
@@ -345,6 +372,7 @@ fn download_then(app: &mut App, cloud: &[String], action: Action) {
 
 /// Finishes actions whose downloads are done. Call once per frame.
 pub fn pump(app: &mut App, ui: &Ui) {
+    finish_copy(app, ui);
     if app.gallery.waiting.is_empty() {
         return;
     }
@@ -374,24 +402,26 @@ fn finished(app: &mut App, ui: &Ui, waiting: &Waiting, answer: &Value) {
                 Some(folder) => format!("{} of {} saved in {folder}.", paths.len(), crate::widgets::count(waiting.count, "picture", "pictures")),
                 None => format!("{} of {} saved.", paths.len(), crate::widgets::count(waiting.count, "picture", "pictures")),
             };
-            app.toast(NoticeKind::Success, "Saved", body);
+            report(app, "Saved", body, answer);
         }
         Action::Import => {
             let imported = answer["imported"].as_array().map_or(0, Vec::len);
-            app.toast(NoticeKind::Success, "Imported", format!("{} now in the library.", crate::widgets::count(imported, "picture", "pictures")));
+            let mut body = format!("{} now in the library.", crate::widgets::count(imported, "picture", "pictures"));
+            let skipped = answer["skipped"].as_u64().unwrap_or(0);
+            if skipped > 0 {
+                body.push_str(&format!(" Already there: {skipped}."));
+            }
+            report(app, "Imported", body, answer);
         }
         Action::Copy => match paths.as_slice() {
-            [one] => match std::fs::read(one)
-                .map_err(|error| error.to_string())
-                .and_then(|bytes| superimage_library::decode_rgba(&bytes, 4096).map_err(|error| error.to_string()))
-            {
-                Ok(rgba) => {
-                    let color = egui::ColorImage::from_rgba_unmultiplied([rgba.width as usize, rgba.height as usize], &rgba.pixels);
-                    ui.ctx().copy_image(color);
-                    app.toast(NoticeKind::Success, "Copied", "The picture is on the clipboard.");
-                }
-                Err(error) => app.toast(NoticeKind::Error, "Couldn't copy the picture", error),
-            },
+            [] => app.toast(NoticeKind::Error, "Couldn't copy the picture", "It could not be downloaded."),
+            [one] => {
+                let path = one.clone();
+                copy_pixels(app, ui, move || {
+                    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
+                    superimage_library::decode_rgba(&bytes, COPY_SIDE).map_err(|error| error.to_string())
+                });
+            }
             _ => copy_files(app, &paths),
         },
         Action::OpenWith => {
@@ -400,6 +430,17 @@ fn finished(app: &mut App, ui: &Ui, waiting: &Waiting, answer: &Value) {
             }
         }
         _ => {}
+    }
+}
+
+/// Says how it went, and what failed: "3 of 5 saved" alone does not tell why.
+fn report(app: &mut App, title: &str, mut body: String, answer: &Value) {
+    let errors: Vec<&str> = answer["errors"].as_array().map(|errors| errors.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    if errors.is_empty() {
+        app.toast(NoticeKind::Success, title, body);
+    } else {
+        body.push_str(&format!(" {} failed: {}", errors.len(), errors.join("; ")));
+        app.toast(NoticeKind::Error, format!("{title} with problems"), body);
     }
 }
 

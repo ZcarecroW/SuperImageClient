@@ -199,6 +199,8 @@ pub struct State {
     pub lightbox: Option<lightbox::Open>,
     /// Actions waiting for cloud pictures to be downloaded first.
     pub waiting: Vec<actions::Waiting>,
+    /// A picture being read for the clipboard.
+    pub copying: Option<std::sync::mpsc::Receiver<Result<egui::ColorImage, String>>>,
     /// The order of the grid on screen (the large view steps through it).
     pub order: Vec<Key>,
     /// The grid on screen has more pictures than it has loaded (its "Load more"). Cleared by

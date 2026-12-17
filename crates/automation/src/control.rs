@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -58,6 +58,15 @@ pub struct ControlRequest {
     pub method: String,
     pub params: Value,
     pub reply: Sender<ControlReply>,
+    asked: Instant,
+}
+
+impl ControlRequest {
+    /// The caller was told that no answer came, and may have asked again: running it now would
+    /// do (and pay for) it twice.
+    pub fn expired(&self) -> bool {
+        self.asked.elapsed() >= REPLY_TIMEOUT
+    }
 }
 
 /// Listens for control connections until dropped.
@@ -159,7 +168,7 @@ fn serve(stream: TcpStream, token: &str, sender: &Sender<ControlRequest>, wake: 
         }
         let params = request.get("params").cloned().unwrap_or(Value::Null);
         let (reply, answer) = channel();
-        if sender.send(ControlRequest { method, params, reply }).is_err() {
+        if sender.send(ControlRequest { method, params, reply, asked: Instant::now() }).is_err() {
             send(&mut writer, &json!({"id": id, "ok": false, "error": "the app is closing", "code": "CLOSING"}))?;
             return Ok(());
         }
@@ -242,13 +251,16 @@ impl ControlClient {
         let token = std::fs::read_to_string(token_file(data_dir)).map_err(|_| ControlError::NotRunning)?;
         let address = SocketAddr::from((Ipv4Addr::LOCALHOST, endpoint.port));
         let stream = TcpStream::connect_timeout(&address, Duration::from_secs(2)).map_err(|_| ControlError::NotRunning)?;
-        stream.set_read_timeout(Some(REPLY_TIMEOUT + Duration::from_secs(5))).map_err(|error| ControlError::Io(error.to_string()))?;
+        // The file may be left over from a crash and the port another program's by now, which
+        // may never answer: the app itself answers this at once, whatever its window does.
+        stream.set_read_timeout(Some(Duration::from_secs(2))).map_err(|error| ControlError::Io(error.to_string()))?;
         let writer = stream.try_clone().map_err(|error| ControlError::Io(error.to_string()))?;
         let mut client = ControlClient { reader: BufReader::new(stream), writer, next_id: 1 };
         client.call("auth", json!({ "token": token.trim() })).map_err(|error| match error {
             ControlError::Failed { .. } => ControlError::Io("the app refused the control token".into()),
-            other => other,
+            _ => ControlError::NotRunning,
         })?;
+        client.set_timeout(REPLY_TIMEOUT + Duration::from_secs(5))?;
         Ok(client)
     }
 

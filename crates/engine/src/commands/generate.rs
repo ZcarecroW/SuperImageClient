@@ -289,9 +289,11 @@ fn estimate(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
 
 /// Checks the budget and the balance; asks for confirmation above the threshold.
 pub(crate) fn guard(session: &Session, command: &'static str, cost: Cost, confirmed: bool) -> Result<(), CommandError> {
+    // The jobs still waiting take their share first. Those under way are paid: the balance and
+    // the spending below have them already.
+    let waiting = crate::runner::unpaid_cost(&session.shared.queue(), &session.active_profile_id());
+    let needed = cost + waiting;
     if let Some(account) = session.account() {
-        let (pending, pending_cost) = session.queue_summary();
-        let needed = cost + if pending > 0 { pending_cost } else { Cost::ZERO };
         if cost.credits > 0.0 && needed.credits > account.credits + 1e-9 {
             return Err(CommandError::Blocked(format!(
                 "Not enough credits: this needs {} (with the queue), the account has {}.",
@@ -301,13 +303,15 @@ pub(crate) fn guard(session: &Session, command: &'static str, cost: Cost, confir
         }
         if cost.gems > 0.0 && needed.gems > account.gems + 1e-9 {
             return Err(CommandError::Blocked(format!(
-                "Not enough gems: this needs {}, the account has {}.",
+                "Not enough gems: this needs {} (with the queue), the account has {}.",
                 superimage_core::cost::amount(needed.gems),
                 superimage_core::cost::amount(account.gems)
             )));
         }
     }
-    match budget::check(&session.settings.budget, session.spent(), cost) {
+    let spent = session.spent();
+    let committed = budget::Spent { today: spent.today + waiting, session: spent.session + waiting, month: spent.month + waiting };
+    match budget::check(&session.settings.budget, committed, cost) {
         BudgetCheck::Allowed => Ok(()),
         BudgetCheck::Blocked { reason } => Err(CommandError::Blocked(reason)),
         // The window's "this time anyway" also answers the usual question.
@@ -399,9 +403,11 @@ fn dry_run(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
     let api = session.services.api.clone();
     let mut request = request;
     request.dry_run = true;
-    // A plain request: this is the one exception that waits on the network, and it is quick.
-    let answer = api.dry_run(&request).map_err(|error| CommandError::Failed(crate::runner::describe_api_error(&error)))?;
-    Ok(serde_json::to_value(&answer).unwrap_or_default())
+    let id = session.start_task(TaskKind::Other("price".into()), "Checking the price with Supermachine", move |_| {
+        let answer = api.dry_run(&request).map_err(|error| crate::runner::describe_api_error(&error))?;
+        Ok(TaskOutput::Done(serde_json::to_value(&answer).unwrap_or_default()))
+    });
+    Ok(json!({ "task": id }))
 }
 
 fn list_jobs(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
@@ -468,8 +474,7 @@ fn retry(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
         queue.jobs.retain(|job| !retried.contains(&job.id));
         queue.dirty = true;
     }
-    let now = now_millis();
-    let fresh: Vec<Job> = jobs.iter().map(|job| job.fresh(now)).collect();
+    let fresh: Vec<Job> = jobs.iter().map(|job| session.renewed(job)).collect();
     let new_ids = session.queue_jobs(fresh);
     Ok(json!({ "jobs": new_ids }))
 }

@@ -12,7 +12,7 @@ use superimage_core::remote::{
 };
 use superimage_core::request::{ClassicRequest, GemRequest, ToolKind, ToolRequest};
 
-use crate::{Api, ApiError, ImageQuery, ModelList, RateStatus};
+use crate::{Api, ApiError, Health, ImageQuery, ModelList, RateStatus};
 
 /// A valid 1×1 RGBA PNG, returned by every download.
 pub const MOCK_PNG: &[u8] = &[
@@ -68,6 +68,14 @@ struct State {
     max_count: HashMap<String, u32>,
     /// Models (by title) the API lists but answers "model not found" for.
     unavailable: Vec<String>,
+    /// The next downloads fail with these errors, in order.
+    download_failures: Vec<ApiError>,
+    /// Whether the catalog has a video model.
+    video_models: bool,
+    /// What [`Api::health`] says.
+    health: Health,
+    /// Reads (listings) fail with this while it is set.
+    reads_fail: Option<ApiError>,
 }
 
 /// See the module documentation.
@@ -138,6 +146,33 @@ impl MockApi {
     pub fn set_pictures(&self, make: PictureMaker) {
         if let Ok(mut pictures) = self.pictures.lock() {
             *pictures = Some(make);
+        }
+    }
+
+    /// The next download fails with `error` (call repeatedly to queue several).
+    pub fn fail_next_download(&self, error: ApiError) {
+        self.with(|state| state.download_failures.push(error));
+    }
+
+    /// The catalog gets a video model ("Mock Video").
+    pub fn add_video_model(&self) {
+        self.with(|state| state.video_models = true);
+    }
+
+    /// What [`Api::health`] says from now on.
+    pub fn set_health(&self, health: Health) {
+        self.with(|state| state.health = health);
+    }
+
+    /// Listings of styles, characters, videos and folders fail with `error` (or work again).
+    pub fn fail_reads(&self, error: Option<ApiError>) {
+        self.with(|state| state.reads_fail = error);
+    }
+
+    fn read<T>(&self, answer: impl FnOnce() -> Result<T, ApiError>) -> Result<T, ApiError> {
+        match self.with(|state| state.reads_fail.clone()) {
+            Some(error) => Err(error),
+            None => answer(),
         }
     }
 
@@ -375,6 +410,9 @@ impl Api for MockApi {
     fn rate_status(&self) -> RateStatus {
         RateStatus::default()
     }
+    fn health(&self) -> Health {
+        self.with(|state| state.health.clone())
+    }
     fn account(&self) -> Result<Account, ApiError> {
         self.with(|state| {
             Self::require_key(state)?;
@@ -392,7 +430,13 @@ impl Api for MockApi {
         self.with(|state| Self::require_key(state))?;
         Ok(match list {
             ModelList::Images => self.models.clone(),
-            ModelList::Videos => Vec::new(),
+            ModelList::Videos => {
+                let video =
+                    json!([{"id": "video-1", "slug": "mock-video", "title": "Mock Video", "type": "video", "usesGems": true, "gemPrice": 200}]);
+                let listed =
+                    || Ok(if self.with(|state| state.video_models) { serde_json::from_value(video).unwrap_or_default() } else { Vec::new() });
+                self.read(listed)?
+            }
         })
     }
     fn gem_models(&self) -> Result<Vec<Model>, ApiError> {
@@ -423,6 +467,7 @@ impl Api for MockApi {
         if category.is_some_and(|category| category.as_str() != "lc-styles") {
             return Ok(Vec::new());
         }
+        self.read(|| Ok(()))?;
         Ok(vec![Lora { id: "l1".into(), name: "Line art".into(), slug: "line-art".into(), trigger_words: vec!["lineart".into()], ..Lora::default() }])
     }
     fn lora_categories(&self) -> Result<Vec<Category>, ApiError> {
@@ -433,6 +478,7 @@ impl Api for MockApi {
         if category.is_some_and(|category| category.as_str() != "cc-female") {
             return Ok(Vec::new());
         }
+        self.read(|| Ok(()))?;
         Ok(vec![Character {
             id: "ch1".into(),
             name: "Anna".into(),
@@ -636,6 +682,7 @@ impl Api for MockApi {
         Ok(())
     }
     fn folders(&self, sort: FolderSort) -> Result<Vec<Folder>, ApiError> {
+        self.read(|| Ok(()))?;
         let mut folders = self.with(|state| {
             state.calls.push(("folders".into(), format!("{sort:?}")));
             state.folders.iter().map(|folder| Folder { image_count: Self::count_in(state, &folder.id), ..folder.clone() }).collect::<Vec<_>>()
@@ -692,6 +739,9 @@ impl Api for MockApi {
     fn download(&self, url: &str, max_bytes: u64) -> Result<Vec<u8>, ApiError> {
         if !url.starts_with("https://") {
             return Err(ApiError::Network("only https downloads are allowed".into()));
+        }
+        if let Some(error) = self.with(|state| (!state.download_failures.is_empty()).then(|| state.download_failures.remove(0))) {
+            return Err(error);
         }
         let bytes = match self.pictures.lock() {
             Ok(pictures) => pictures.as_ref().map_or_else(|| MOCK_PNG.to_vec(), |make| make(url)),

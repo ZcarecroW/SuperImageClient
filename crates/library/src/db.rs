@@ -236,6 +236,19 @@ fn remote_text(id: &Option<RemoteId>) -> Option<&str> {
     id.as_ref().map(RemoteId::as_str).filter(|id| !id.is_empty())
 }
 
+/// Remembers the highest number given so far. SQLite would give the number of a deleted newest
+/// picture to the next one, and whatever still names it (a job's results, a picture's parent, a
+/// loaded thumbnail) would then mean the wrong picture. Call before deleting, in the same
+/// transaction.
+pub(crate) fn retire_ids(conn: &Connection) -> Result<(), LibraryError> {
+    conn.execute(
+        "INSERT INTO cache (key, value, stored_at) SELECT 'images.last', max(id), ?1 FROM images WHERE true HAVING max(id) IS NOT NULL
+         ON CONFLICT(key) DO UPDATE SET value = max(CAST(value AS INTEGER), CAST(excluded.value AS INTEGER)), stored_at = excluded.stored_at",
+        [superimage_core::now_millis()],
+    )?;
+    Ok(())
+}
+
 /// Inserts a record (its `id` is ignored) and returns the new id. A `parent_id` that no longer
 /// exists is stored as no parent instead of failing the foreign key: the parent may have been
 /// deleted while its child was being made.
@@ -243,10 +256,11 @@ pub(crate) fn insert_image(conn: &Connection, image: &LibraryImage) -> Result<i6
     let params = serde_json::to_string(&image.params).unwrap_or_else(|_| "null".to_owned());
     let grid = image.grid.as_ref().and_then(|grid| serde_json::to_string(grid).ok());
     conn.execute(
-        "INSERT INTO images (remote_id, batch_id, kind, file, thumb, url, width, height, prompt, negative_prompt, model_id,
+        "INSERT INTO images (id, remote_id, batch_id, kind, file, thumb, url, width, height, prompt, negative_prompt, model_id,
              model_title, params, seed, cost_credits, cost_gems, created_at, rating, favorite, tags, title, notes, parent_id,
              folder_id, profile_id, grid, grid_id)
-         VALUES (:remote_id, :batch_id, :kind, :file, :thumb, :url, :width, :height, :prompt, :negative_prompt, :model_id,
+         VALUES (1 + max(coalesce((SELECT max(id) FROM images), 0), coalesce((SELECT CAST(value AS INTEGER) FROM cache WHERE key = 'images.last'), 0)),
+             :remote_id, :batch_id, :kind, :file, :thumb, :url, :width, :height, :prompt, :negative_prompt, :model_id,
              :model_title, :params, :seed, :cost_credits, :cost_gems, :created_at, :rating, :favorite, :tags, :title, :notes,
              (SELECT id FROM images WHERE id = :parent_id), :folder_id, :profile_id, :grid, :grid_id)",
         named_params! {

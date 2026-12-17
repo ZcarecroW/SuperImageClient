@@ -16,7 +16,7 @@ use clap::{Args, Parser, Subcommand};
 use serde_json::{Map, Value, json};
 use superimage_automation::{BridgeBackend, ControlClient, HeadlessBackend, Limits, McpServer};
 use superimage_engine::commands as c;
-use superimage_engine::{RealOptions, Session, TaskId, real_services};
+use superimage_engine::{RealOptions, Role, Session, TaskId, real_services};
 
 #[derive(Parser)]
 #[command(
@@ -248,7 +248,7 @@ fn open_session(background: bool) -> Result<Session, CliError> {
 /// A session with or without a key: each command says itself when it needs one (local ones,
 /// such as importing into the library, work without).
 fn open_any_session(background: bool) -> Result<Session, CliError> {
-    let services = real_services(RealOptions { cli_exe: cli_exe(), background }).map_err(CliError::Setup)?;
+    let services = real_services(RealOptions { cli_exe: cli_exe(), background, role: Role::Command }).map_err(CliError::Setup)?;
     let mut session = Session::open(services);
     if session.has_key() && session.catalog_is_stale() {
         let answer = run(&mut session, c::MODELS_REFRESH, Value::Null)?;
@@ -349,11 +349,16 @@ fn execute(command: Command) -> Result<Option<Value>, CliError> {
                 object.insert("confirm".into(), Value::Bool(true));
             }
             let mut session = open_any_session(wait)?;
+            if !session.owns_queue() && changes_queue(&id) {
+                return Err(CliError::Command(format!(
+                    "SuperImage Studio (or another command) has the queue. Reach the running app with: superimage-cli send command.run \"{{\\\"id\\\":\\\"{id}\\\",\\\"params\\\":{{…}}}}\""
+                )));
+            }
             let answer = run(&mut session, &id, params)?;
             if wait { Ok(Some(wait_answer(&mut session, &answer, Duration::from_secs(900))?)) } else { Ok(Some(answer)) }
         }
         Command::Commands { filter } => {
-            let services = real_services(RealOptions { cli_exe: None, background: false }).map_err(CliError::Setup)?;
+            let services = real_services(RealOptions { cli_exe: None, background: false, role: Role::Command }).map_err(CliError::Setup)?;
             let session = Session::open(services);
             let list = superimage_engine::list(&session);
             let filtered: Vec<Value> = list
@@ -389,9 +394,14 @@ fn execute(command: Command) -> Result<Option<Value>, CliError> {
     }
 }
 
+/// Whether a command changes jobs that are in the queue: only its owner can do that.
+fn changes_queue(id: &str) -> bool {
+    id.starts_with("queue.") && superimage_engine::find(id).is_some_and(|spec| !spec.query)
+}
+
 /// A session for library-only commands: no key needed.
 fn open_library_session() -> Result<Session, CliError> {
-    let services = real_services(RealOptions { cli_exe: None, background: false }).map_err(CliError::Setup)?;
+    let services = real_services(RealOptions { cli_exe: None, background: false, role: Role::Command }).map_err(CliError::Setup)?;
     Ok(Session::open(services))
 }
 
@@ -463,7 +473,7 @@ fn store_key(profile: &str) -> Result<Option<Value>, CliError> {
     if key.is_empty() {
         return Err(CliError::Usage("no key on stdin".into()));
     }
-    let services = real_services(RealOptions { cli_exe: None, background: false }).map_err(CliError::Setup)?;
+    let services = real_services(RealOptions { cli_exe: None, background: false, role: Role::Command }).map_err(CliError::Setup)?;
     let mut session = Session::open(services);
     let existing = session.settings().profiles.iter().find(|candidate| candidate.name == profile).map(|candidate| candidate.id.clone());
     // Supermachine is asked first: a refused key is not stored.
@@ -487,7 +497,7 @@ fn serve_mcp(args: McpArgs) -> Result<(), CliError> {
     let (stdin, stdout) = (std::io::stdin().lock(), std::io::stdout().lock());
     if !args.headless {
         let dirs = superimage_platform::app_dirs();
-        let services = real_services(RealOptions { cli_exe: None, background: false }).map_err(CliError::Setup)?;
+        let services = real_services(RealOptions { cli_exe: None, background: false, role: Role::Command }).map_err(CliError::Setup)?;
         match BridgeBackend::connect(&dirs.data, Arc::clone(&services.library)) {
             Ok(backend) => {
                 log::info!("MCP: driving the running app");
@@ -497,7 +507,7 @@ fn serve_mcp(args: McpArgs) -> Result<(), CliError> {
             Err(error) => log::info!("MCP: {error}; using a headless session"),
         }
     }
-    let services = real_services(RealOptions { cli_exe: cli_exe(), background: true }).map_err(CliError::Setup)?;
+    let services = real_services(RealOptions { cli_exe: cli_exe(), background: true, role: Role::Agent }).map_err(CliError::Setup)?;
     let mut session = Session::open(services);
     if session.has_key() && session.catalog_is_stale() {
         let _ = session.execute(c::MODELS_REFRESH, &Value::Null);

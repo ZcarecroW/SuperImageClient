@@ -1515,10 +1515,7 @@ fn about(app: &mut App, ui: &mut Ui, t: &Tokens) {
                     .selectable(true)
                     .truncate(),
             );
-            if app.platform.desktop
-                && path.exists()
-                && widgets::button(ui, &format!("Open the {} folder", label.to_lowercase()), Variant::Ghost).clicked()
-            {
+            if app.platform.desktop && widgets::button(ui, &format!("Open the {} folder", label.to_lowercase()), Variant::Ghost).clicked() {
                 reveal(app, &path);
             }
         });

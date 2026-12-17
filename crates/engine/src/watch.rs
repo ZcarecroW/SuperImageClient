@@ -50,6 +50,9 @@ const SETTLE: Duration = Duration::from_millis(1000);
 const TICK: Duration = Duration::from_millis(250);
 /// Every folder is listed again this often, in case the system dropped events.
 const SAFETY_RESCAN: Duration = Duration::from_secs(60);
+/// A file that does not end like a whole image, but has not changed for this long, is decoded to
+/// find out: phones append data of their own to pictures (a motion photo's video).
+const TRAILING: Duration = Duration::from_secs(10);
 /// A file that never becomes a whole image is reported as a problem after this long.
 const GIVE_UP: Duration = Duration::from_secs(600);
 /// How deep subfolders are watched.
@@ -185,9 +188,19 @@ type Stamp = (u64, Option<SystemTime>);
 struct Pending {
     stamp: Stamp,
     stable_since: Instant,
+    /// Since when the stamp is the same (`stable_since` starts over with every check that failed).
+    unchanged_since: Instant,
     first_seen: Instant,
+    /// Whether it was decoded as a whole with this stamp already (that is slow: once is enough).
+    decoded: bool,
     /// Checks that saw this stamp: a file counts only after it was seen unchanged once.
     checks: u32,
+}
+
+impl Pending {
+    fn new(stamp: Stamp, now: Instant) -> Self {
+        Self { stamp, stable_since: now, unchanged_since: now, first_seen: now, decoded: false, checks: 0 }
+    }
 }
 
 /// The part of a watch folder that decides how it is watched.
@@ -238,6 +251,9 @@ struct Folder {
     /// The problem last reported, so an unreachable share is reported once, not every listing.
     problem: Option<String>,
     last_listed: Option<Instant>,
+    /// Folders the last listing could not read (a network drive's hiccup): what was seen there
+    /// stays seen, or every picture in them would count as new, and be paid for again.
+    unread: Vec<PathBuf>,
 }
 
 /// The watch state: which files were seen, which are settling. No threads, no OS watchers.
@@ -285,6 +301,7 @@ impl Core {
                         cutoff,
                         problem: None,
                         last_listed: None,
+                        unread: Vec::new(),
                     };
                     self.folders.insert(spec.id.clone(), folder);
                     started.push(spec);
@@ -303,8 +320,8 @@ impl Core {
     pub fn list(&mut self, id: &str, now: Instant) -> Option<Found> {
         let folder = self.folders.get_mut(id)?;
         folder.last_listed = Some(now);
-        let files = match list_images(&folder.spec) {
-            Ok(files) => files,
+        let Listing { files, unread } = match list_images(&folder.spec) {
+            Ok(listing) => listing,
             Err(error) => {
                 let message = format!("{} cannot be read: {error}", folder.spec.root.display());
                 if folder.problem.as_ref() == Some(&message) {
@@ -323,13 +340,14 @@ impl Core {
             if folder.seen.get(&path) == Some(&stamp) || folder.pending.contains_key(&path) {
                 continue;
             }
-            if first && born < folder.cutoff {
+            if born < folder.cutoff && (first || folder.unread.iter().any(|dir| inside(&path, dir))) {
                 folder.seen.insert(path, stamp);
                 continue;
             }
-            folder.pending.insert(path, Pending { stamp, stable_since: now, first_seen: now, checks: 0 });
+            folder.pending.insert(path, Pending::new(stamp, now));
         }
-        folder.seen.retain(|path, _| present.contains(path));
+        folder.seen.retain(|path, _| present.contains(path) || unread.iter().any(|dir| inside(path, dir)));
+        folder.unread = unread;
         None
     }
 
@@ -359,7 +377,7 @@ impl Core {
                 if folder.seen.get(path) == Some(&stamp) {
                     continue;
                 }
-                folder.pending.entry(path.clone()).or_insert(Pending { stamp, stable_since: now, first_seen: now, checks: 0 });
+                folder.pending.entry(path.clone()).or_insert(Pending::new(stamp, now));
             }
         }
         rescan
@@ -379,6 +397,8 @@ impl Core {
                 if stamp != pending.stamp {
                     pending.stamp = stamp;
                     pending.stable_since = now;
+                    pending.unchanged_since = now;
+                    pending.decoded = false;
                     pending.checks = 0;
                     continue;
                 }
@@ -386,7 +406,14 @@ impl Core {
                 if pending.checks < 2 || now.duration_since(pending.stable_since) < self.settle {
                     continue;
                 }
-                if stamp.0 > 0 && no_writer_open(path) && completeness(path) != Completeness::Incomplete {
+                let mut whole = stamp.0 > 0 && no_writer_open(path);
+                if whole && completeness(path) == Completeness::Incomplete {
+                    whole = !pending.decoded && now.duration_since(pending.unchanged_since) >= TRAILING && {
+                        pending.decoded = true;
+                        decodes_whole(path)
+                    };
+                }
+                if whole {
                     match check_decodes(path) {
                         Ok(()) => done.push((path.clone(), Some(stamp), None)),
                         Err(error) => done.push((path.clone(), Some(stamp), Some(format!("is not a picture the app can read ({error})")))),
@@ -412,18 +439,32 @@ impl Core {
     }
 }
 
+struct Listing {
+    files: Vec<(PathBuf, Stamp, i64)>,
+    /// Folders that could not be read, or not to the end.
+    unread: Vec<PathBuf>,
+}
+
 /// The pictures in a folder (and its subfolders when watched), with their stamp and creation
 /// time (Unix ms; a copy gets a new creation time and keeps its modified time).
-fn list_images(spec: &Spec) -> io::Result<Vec<(PathBuf, Stamp, i64)>> {
+fn list_images(spec: &Spec) -> io::Result<Listing> {
     let mut out = Vec::new();
+    let mut unread = Vec::new();
     let mut dirs = vec![(spec.root.clone(), 0usize)];
     while let Some((dir, depth)) = dirs.pop() {
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(error) if depth == 0 => return Err(error),
-            Err(_) => continue,
+            Err(_) => {
+                unread.push(dir);
+                continue;
+            }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let Ok(entry) = entry else {
+                unread.push(dir.clone());
+                break;
+            };
             let path = entry.path();
             // Not followed: a link to a folder could lead back into this one.
             let Ok(kind) = entry.file_type() else { continue };
@@ -436,15 +477,19 @@ fn list_images(spec: &Spec) -> io::Result<Vec<(PathBuf, Stamp, i64)>> {
             if !kind.is_file() || !is_candidate(&path) || spec.excluded(&path) {
                 continue;
             }
-            let Ok(metadata) = entry.metadata() else { continue };
+            let Ok(metadata) = entry.metadata() else {
+                unread.push(path);
+                continue;
+            };
             let born = metadata.created().or_else(|_| metadata.modified()).map_or(0, unix_ms);
             out.push((path, (metadata.len(), metadata.modified().ok()), born));
             if out.len() >= MAX_FILES {
-                return Ok(out);
+                unread.push(spec.root.clone());
+                return Ok(Listing { files: out, unread });
             }
         }
     }
-    Ok(out)
+    Ok(Listing { files: out, unread })
 }
 
 /// (paths that may hold new content, paths that are gone). A rename's target counts as new:
@@ -555,6 +600,11 @@ fn check_decodes(path: &Path) -> Result<(), String> {
         .into_dimensions()
         .map(drop)
         .map_err(|error| error.to_string())
+}
+
+/// The whole picture decodes: what follows it in the file is not missing, but extra.
+fn decodes_whole(path: &Path) -> bool {
+    image::ImageReader::open(path).and_then(|reader| reader.with_guessed_format()).is_ok_and(|reader| reader.decode().is_ok())
 }
 
 // --- The watcher ---------------------------------------------------------------------------------
@@ -821,5 +871,48 @@ mod tests {
         assert!(Delivery::new(&folder, Path::new("/in/a.png")).library, "a result must go somewhere");
         let folder = WatchFolder { output_folder: "/out".into(), ..folder };
         assert!(!Delivery::new(&folder, Path::new("/in/a.png")).library);
+    }
+
+    #[test]
+    fn what_was_seen_stays_seen_while_a_subfolder_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("superimage-watch-unit-{}", superimage_platform::random_id()));
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let old = sub.join("old.png");
+        std::fs::write(&old, b"x").unwrap();
+        let folder =
+            WatchFolder { id: "w".into(), path: dir.to_string_lossy().into_owned(), subfolders: true, enabled: true, ..WatchFolder::default() };
+        let mut core = Core::new(Duration::ZERO, now_millis() + 60_000);
+        core.sync(&[folder]);
+        let now = Instant::now();
+        core.list("w", now);
+        assert!(core.folders["w"].seen.contains_key(&old), "there before the app started");
+        // The share answers for the folder, but not for its subfolder.
+        let state = core.folders.get_mut("w").unwrap();
+        state.unread = vec![sub.clone()];
+        state.seen.clear();
+        core.list("w", now);
+        assert!(core.folders["w"].pending.is_empty(), "back again is not new: it would be paid for again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_picture_with_extra_data_at_its_end_counts_and_a_cut_off_one_does_not() {
+        let dir = std::env::temp_dir().join(format!("superimage-watch-unit-{}", superimage_platform::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pixels = image::RgbImage::from_fn(64, 64, |x, y| image::Rgb([(x * 4) as u8, (y * 4) as u8, (x ^ y) as u8]));
+        let (motion, cut) = (dir.join("motion.jpg"), dir.join("cut.png"));
+        pixels.save(&motion).unwrap();
+        pixels.save(&cut).unwrap();
+        let mut bytes = std::fs::read(&motion).unwrap();
+        bytes.extend([0u8; 500]);
+        std::fs::write(&motion, bytes).unwrap();
+        let whole = std::fs::read(&cut).unwrap();
+        std::fs::write(&cut, &whole[..whole.len() / 2]).unwrap();
+        for path in [&motion, &cut] {
+            assert_eq!(completeness(path), Completeness::Incomplete);
+        }
+        assert!(decodes_whole(&motion) && !decodes_whole(&cut));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

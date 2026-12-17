@@ -51,8 +51,11 @@ pub fn show(app: &mut App, ui: &mut Ui) {
                 let send = ui.add_enabled_ui(enabled, |ui| widgets::icon_button(ui, Icon::Send, "Send", t.size.control_md, false)).inner;
                 if (send.clicked() || enter) && enabled {
                     let message = app.chat.message.trim().to_owned();
-                    app.chat.message.clear();
-                    app.run(c::CLAUDE_CHAT, json!({"message": message, "includeImage": with_image && app.session.focused_image().is_some()}));
+                    let params = json!({"message": message, "includeImage": with_image && app.session.focused_image().is_some()});
+                    // What was typed stays when it could not be sent.
+                    if app.run(c::CLAUDE_CHAT, params).is_some() {
+                        app.chat.message.clear();
+                    }
                 }
                 if widgets::button(ui, "Clear", Variant::Ghost).clicked() {
                     app.run(c::CLAUDE_CHAT_CLEAR, json!({}));

@@ -1,6 +1,7 @@
 //! The local library: search, selection, ratings, tags, notes, deleting, importing, exporting.
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 use superimage_core::library::normalize_tag;
@@ -248,10 +249,21 @@ fn delete(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
     session.library_changed();
     if !remote.is_empty() {
         let api = session.services.api.clone();
-        session.start_task(TaskKind::Cloud, "Deleting from the cloud gallery", move |_| {
+        session.start_task(TaskKind::Cloud, "Deleting from the cloud gallery", move |cancel| {
             let mut failures = 0;
-            for (id, kind) in &remote {
-                let result = if *kind == superimage_core::MediaKind::Video { api.delete_video(id) } else { api.delete_image(id) };
+            let mut hiccups = super::cloud::Hiccups::default();
+            for (index, (id, kind)) in remote.iter().enumerate() {
+                let left = remote.len() - index;
+                // Another account is in use now: its key must not be used for this one's pictures.
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(format!("{left} image(s) were not deleted from the cloud gallery: the account changed meanwhile."));
+                }
+                if hiccups.stop(left).is_some() {
+                    failures += left;
+                    break;
+                }
+                let result = super::cloud::delete_remote(api.as_ref(), id, *kind == superimage_core::MediaKind::Video);
+                hiccups.note(&result);
                 if result.is_err() {
                     failures += 1;
                 }
@@ -340,9 +352,20 @@ fn export_zip(session: &mut Session, params: &Value) -> Result<Value, CommandErr
     let path = PathBuf::from(p.str("path")?);
     let library = session.services.library.clone();
     let id = session.start_task(TaskKind::Other("export".into()), "Exporting a ZIP", move |_| {
-        let file = std::fs::File::create(&path).map_err(|error| format!("Couldn't create {}: {error}", path.display()))?;
-        let count = library.export_zip(&ids, std::io::BufWriter::new(file)).map_err(|error| error.to_string())?;
-        Ok(TaskOutput::Done(json!({ "written": path, "images": count })))
+        // Beside the target first: an export that fails leaves no half ZIP, and an older file of
+        // that name stays as it was.
+        let mut name = std::ffi::OsString::from(".");
+        name.push(path.file_name().ok_or_else(|| format!("{} is not a file path.", path.display()))?);
+        name.push(format!(".{}.part", superimage_platform::random_id()));
+        let staged = path.with_file_name(name);
+        let count = std::fs::File::create(&staged)
+            .map_err(|error| format!("Couldn't create {}: {error}", path.display()))
+            .and_then(|file| library.export_zip(&ids, std::io::BufWriter::new(file)).map_err(|error| error.to_string()))
+            .and_then(|count| std::fs::rename(&staged, &path).map(|()| count).map_err(|error| format!("Couldn't write {}: {error}", path.display())))
+            .inspect_err(|_| {
+                let _ = std::fs::remove_file(&staged);
+            })?;
+        Ok(TaskOutput::Done(json!({ "written": path.to_string_lossy(), "images": count })))
     });
     Ok(json!({ "task": id }))
 }
@@ -362,7 +385,7 @@ fn contact_sheet(session: &mut Session, params: &Value) -> Result<Value, Command
     let id = session.start_task(TaskKind::Other("export".into()), "Exporting a contact sheet", move |_| {
         let png = library.contact_sheet_cells(&cells, columns, cell).map_err(|error| error.to_string())?;
         superimage_platform::write_atomic(&path, &png).map_err(|error| format!("Couldn't write {}: {error}", path.display()))?;
-        Ok(TaskOutput::Done(json!({ "written": path })))
+        Ok(TaskOutput::Done(json!({ "written": path.to_string_lossy() })))
     });
     Ok(json!({ "task": id }))
 }

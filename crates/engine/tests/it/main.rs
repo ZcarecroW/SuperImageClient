@@ -2,6 +2,7 @@
 //! Claude and a real library in a temporary folder. The runner is stepped by hand.
 
 mod first_seen;
+mod hiccup;
 mod sync;
 
 use std::path::PathBuf;
@@ -13,7 +14,7 @@ use superimage_api::{ApiError, MockApi};
 use superimage_claude::MockClaude;
 use superimage_core::{JobState, LibraryQuery};
 use superimage_engine::commands::{self as c};
-use superimage_engine::{CommandError, Services, Session, library_database};
+use superimage_engine::{CommandError, Role, Services, Session, library_database};
 use superimage_library::Library;
 use superimage_platform::MemoryKeyStore;
 
@@ -52,6 +53,7 @@ fn services(dir: &std::path::Path, api: Arc<MockApi>, claude: Arc<MockClaude>) -
         cli_exe: None,
         persist: false,
         background: false,
+        role: superimage_engine::Role::App,
     }
 }
 
@@ -1025,4 +1027,220 @@ fn library_reads_on_a_large_library() {
     let started = Instant::now();
     let found = library.search(&LibraryQuery { text: "img".into(), limit: 300, ..LibraryQuery::default() }).unwrap();
     eprintln!("text search: {} in {:?}", found.total, started.elapsed());
+}
+
+#[test]
+fn a_result_that_cannot_be_downloaded_at_once_is_fetched_later_and_never_twice() {
+    let mut fixture = fixture();
+    let lost = || ApiError::NoAnswer("the answer took too long".into());
+    fixture.api.fail_next_download(lost());
+    fixture.api.fail_next_download(lost());
+    let session = &mut fixture.session;
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": "x", "width": 512, "height": 512, "count": 3}));
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    run_queue(session);
+    let JobState::Done { images, text } = session.jobs()[0].state.clone() else { panic!("{:?}", session.jobs()[0].state) };
+    assert_eq!((images.len(), text), (3, None), "all three arrive, and there is nothing to excuse");
+    assert_eq!(library_total(session), 3);
+
+    // One that is gone for good does not cost the others, and the job says what is missing.
+    fixture.api.fail_next_download(ApiError::NotFound("the file is no longer available for download".into()));
+    let session = &mut fixture.session;
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    run_queue(session);
+    let JobState::Done { images, text } = session.jobs()[1].state.clone() else { panic!("{:?}", session.jobs()[1].state) };
+    assert_eq!(images.len(), 2);
+    assert!(text.as_deref().is_some_and(|text| text.contains("1 of 3") && text.contains("no longer available")), "{text:?}");
+}
+
+#[test]
+fn a_job_goes_out_only_with_its_own_accounts_key() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    let first = session.active_profile_id();
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": "x", "width": 512, "height": 512}));
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    session.execute(c::PROFILE_ADD, &json!({"name": "Second", "key": "sk-second-000000"})).unwrap();
+    settle(session);
+    for _ in 0..5 {
+        session.step_runner();
+    }
+    assert_eq!(session.jobs()[0].state, JobState::Queued, "the second account does not pay for the first one's job");
+    assert_eq!(session.job_waits_for_account(&session.jobs()[0]), Some("Test"));
+    let second = session.active_profile_id();
+    session.execute(c::PROFILE_SWITCH, &json!({"id": first})).unwrap();
+    settle(session);
+    run_queue(session);
+    assert!(matches!(session.jobs()[0].state, JobState::Done { .. }));
+
+    // The account is removed: its waiting job ends with the reason instead of waiting forever.
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    session.execute(c::PROFILE_SWITCH, &json!({"id": second})).unwrap();
+    session.execute(c::PROFILE_REMOVE, &json!({"id": first})).unwrap();
+    session.step_runner();
+    assert!(matches!(&session.jobs()[1].state, JobState::Failed { error } if error.contains("account")), "{:?}", session.jobs()[1].state);
+}
+
+#[test]
+fn the_limits_count_what_waits_in_the_queue_and_the_balance_counts_nothing_twice() {
+    let mut fixture = fixture();
+    fixture.api.set_polls_needed(1000);
+    let session = &mut fixture.session;
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": "x", "width": 512, "height": 512, "count": 4}));
+    session.execute(c::SETTINGS_UPDATE, &json!({"patch": {"budget": {"dailyCredits": 7, "confirmAboveCredits": 0}}})).unwrap();
+    session.execute(c::QUEUE_PAUSE, &Value::Null).unwrap();
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    let blocked = session.execute(c::GENERATE_RUN, &Value::Null).unwrap_err();
+    assert!(matches!(blocked, CommandError::Blocked(_)), "4 wait and 4 more pass the limit of 7: {blocked:?}");
+
+    // Running jobs are paid: the balance has them already.
+    session.execute(c::SETTINGS_UPDATE, &json!({"patch": {"budget": {"dailyCredits": null}}})).unwrap();
+    session.execute(c::QUEUE_RESUME, &Value::Null).unwrap();
+    let balance = session.account().unwrap().credits;
+    session.step_runner();
+    session.pump();
+    let left = session.account().unwrap().credits;
+    assert!((balance - left - 4.0).abs() < 1e-9, "the running job took its 4 credits");
+    let jobs = ((left / 4.0).floor()) as usize;
+    for index in 0..jobs {
+        let answer = session.execute(c::GENERATE_RUN, &Value::Null);
+        assert!(answer.is_ok(), "job {index} of {jobs} fits the {left} credits left: {answer:?}");
+    }
+    assert!(matches!(session.execute(c::GENERATE_RUN, &Value::Null), Err(CommandError::Blocked(_))), "and not one more");
+}
+
+#[test]
+fn a_hiccup_while_refreshing_keeps_the_video_models() {
+    let mut fixture = fixture();
+    fixture.api.add_video_model();
+    let session = &mut fixture.session;
+    let videos = |session: &Session| session.catalog().models.iter().filter(|model| model.title == "Mock Video").count();
+    session.execute(c::MODELS_REFRESH, &Value::Null).unwrap();
+    settle(session);
+    assert_eq!(videos(session), 1);
+    let fetched = session.catalog().fetched_at;
+    std::thread::sleep(Duration::from_millis(5));
+    fixture.api.fail_reads(Some(ApiError::NoAnswer("the answer took too long".into())));
+    session.execute(c::MODELS_REFRESH, &Value::Null).unwrap();
+    settle(session);
+    assert_eq!(videos(session), 1, "they could not be listed, not: there are none");
+    assert_eq!(session.catalog().fetched_at, fetched, "and the list is not called fresh");
+}
+
+#[test]
+fn only_one_session_has_the_queue_and_the_watch_folders_and_the_others_hand_their_jobs_over() {
+    let dir = temp_dir();
+    let watched = dir.join("watched");
+    std::fs::create_dir_all(&watched).unwrap();
+    let api = Arc::new(MockApi::new());
+    api.set_polls_needed(1000);
+    // One set of settings, keys and library, as on a real computer.
+    let shared = Services { persist: true, ..services(&dir, api, Arc::new(MockClaude::default())) };
+    let open = |role| {
+        let mut session = Session::open(Services { role, ..shared.clone() });
+        if !session.has_key() {
+            session.execute(c::PROFILE_ADD, &json!({"name": "T", "key": "sk-test-123456"})).unwrap();
+        }
+        session.execute(c::MODELS_REFRESH, &Value::Null).unwrap();
+        settle(&mut session);
+        session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+        draft(&mut session, json!({"prompt": "x", "width": 512, "height": 512}));
+        session
+    };
+    let mut app = open(Role::App);
+    assert!(app.owns_queue());
+    app.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    app.step_runner();
+    assert!(matches!(app.jobs()[0].state, JobState::Running { .. }), "{:?}", app.jobs()[0].state);
+
+    // An agent's server opened beside it neither fetches the window's job nor saves over it.
+    let mut agent = open(Role::Agent);
+    assert!(!agent.owns_queue());
+    agent.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    let saved = |session: &Session| session.library().cache_get("jobs").unwrap().unwrap().0;
+    let before = saved(&app);
+    drop(agent);
+    assert_eq!(saved(&app), before, "the window's list is the window's");
+
+    // A second window waits for the first one to go, and then takes over, with everything.
+    let mut second = open(Role::App);
+    second.execute(c::WATCH_ADD, &json!({"path": watched.to_string_lossy(), "tool": "removeBackground"})).unwrap();
+    second.step_runner();
+    std::fs::write(watched.join("new.png"), png()).unwrap();
+    for _ in 0..4 {
+        second.step_runner();
+        second.pump();
+    }
+    assert!(second.jobs().is_empty(), "the folder is the other one's to watch: {:?}", second.jobs());
+    drop(app);
+    std::thread::sleep(Duration::from_millis(3100));
+    second.pump();
+    assert!(second.owns_queue());
+    let states: Vec<JobState> = second.jobs().into_iter().map(|job| job.state).collect();
+    assert_eq!(states.len(), 2, "{states:?}");
+    assert!(matches!(states[0], JobState::Running { .. }), "the window's job goes on: {states:?}");
+    assert!(matches!(states[1], JobState::Held { .. }), "the agent's unsent job waits for the user: {states:?}");
+    std::thread::sleep(Duration::from_millis(3100));
+    second.pump();
+    assert_eq!(second.jobs().len(), 2, "handed over once");
+    drop(second);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn retrying_a_job_of_another_account_makes_it_with_the_one_in_use() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    let first = session.active_profile_id();
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": "x", "width": 512, "height": 512}));
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    session.execute(c::PROFILE_ADD, &json!({"name": "Second", "key": "sk-second-000000"})).unwrap();
+    settle(session);
+    session.execute(c::PROFILE_REMOVE, &json!({"id": first})).unwrap();
+    session.step_runner();
+    let failed = session.jobs()[0].clone();
+    assert!(matches!(failed.state, JobState::Failed { .. }), "{:?}", failed.state);
+    session.execute(c::QUEUE_RETRY, &json!({"id": failed.id})).unwrap();
+    run_queue(session);
+    assert!(matches!(session.jobs()[0].state, JobState::Done { .. }), "{:?}", session.jobs()[0].state);
+}
+
+#[test]
+fn a_watch_folder_that_is_gone_can_still_be_switched_off() {
+    let mut fixture = fixture();
+    let watched = fixture.dir.join("stick");
+    std::fs::create_dir_all(&watched).unwrap();
+    let session = &mut fixture.session;
+    let added = session.execute(c::WATCH_ADD, &json!({"path": watched.to_string_lossy(), "tool": "removeBackground"})).unwrap();
+    std::fs::remove_dir_all(&watched).unwrap();
+    session.execute(c::WATCH_UPDATE, &json!({"id": added["id"], "enabled": false})).unwrap();
+    assert!(!session.settings().watch_folders[0].enabled);
+    assert!(session.execute(c::WATCH_UPDATE, &json!({"id": added["id"], "enabled": true})).is_err(), "but not on again");
+}
+
+#[test]
+fn an_export_that_fails_leaves_the_older_file_as_it_was() {
+    let mut fixture = fixture();
+    let target = fixture.dir.join("pictures.zip");
+    std::fs::write(&target, b"an older export").unwrap();
+    let session = &mut fixture.session;
+    let answer = session.execute(c::LIBRARY_EXPORT_ZIP, &json!({"ids": [4711], "path": target.to_string_lossy()})).unwrap();
+    let outcome = session.wait_task(superimage_engine::TaskId(answer["task"].as_u64().unwrap()), Duration::from_secs(5)).unwrap();
+    assert!(outcome.is_err(), "there is no such picture: {outcome:?}");
+    assert_eq!(std::fs::read(&target).unwrap(), b"an older export");
+    let names: Vec<_> = std::fs::read_dir(&fixture.dir).unwrap().flatten().map(|entry| entry.file_name()).collect();
+    assert!(!names.iter().any(|name| name.to_string_lossy().ends_with(".part")), "{names:?}");
+}
+
+#[test]
+fn a_form_change_with_an_unknown_model_changes_nothing() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    session.execute(c::DRAFT_SET, &json!({"prompt": "before"})).unwrap();
+    assert!(session.execute(c::DRAFT_SET, &json!({"prompt": "after", "model": "no such model"})).is_err());
+    assert_eq!(session.draft().prompt, "before");
 }

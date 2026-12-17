@@ -100,3 +100,15 @@ fn lineage_is_ancestors_then_the_image_then_descendants_breadth_first() {
     assert_eq!(unique.len(), looped.len(), "{looped:?}");
     assert!(looped.contains(&b) && looped.contains(&a) && looped.contains(&e));
 }
+
+#[test]
+fn a_deleted_pictures_number_is_never_given_to_another_one() {
+    let library = Fixture::fresh();
+    let first = add(&library, record("first"));
+    let newest = add(&library, record("newest"));
+    library.delete(&[newest.id], false).unwrap();
+    let next = add(&library, record("next"));
+    assert!(next.id > newest.id, "#{} after #{} was deleted", next.id, newest.id);
+    library.delete(&[first.id, next.id], false).unwrap();
+    assert!(add(&library, record("after all were deleted")).id > next.id);
+}

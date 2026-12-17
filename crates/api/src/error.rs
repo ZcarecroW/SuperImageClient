@@ -42,6 +42,12 @@ impl ApiError {
         matches!(self, ApiError::RateLimited { .. } | ApiError::Network(_))
     }
 
+    /// Whether Supermachine itself is in trouble or out of reach, rather than refusing this one
+    /// request: the same call is likely to work later.
+    pub fn is_outage(&self) -> bool {
+        matches!(self, ApiError::Server { .. } | ApiError::Network(_) | ApiError::NoAnswer(_))
+    }
+
     /// The API's error code, or a local one: for scripts and the MCP server.
     pub fn code(&self) -> &'static str {
         match self {

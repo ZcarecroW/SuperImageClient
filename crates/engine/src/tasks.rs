@@ -32,10 +32,11 @@ pub(crate) enum TaskOutput {
         key: String,
         account: Account,
     },
+    /// `videos` and `categories` are `None` when only they could not be listed.
     Catalog {
         images: Vec<Model>,
-        videos: Vec<Model>,
-        categories: Vec<Category>,
+        videos: Option<Vec<Model>>,
+        categories: Option<Vec<Category>>,
     },
     /// A model's LoRA styles, each with its categories (and the categories, when asked for).
     Loras {

@@ -25,6 +25,7 @@ use superimage_engine::{NoticeKind, TaskKind};
 use crate::app::{App, Page};
 use crate::gallery::picker::{self, Target};
 use crate::icons::{self, Icon};
+use crate::images::ImageKey;
 use crate::theme::{self, Tokens};
 use crate::widgets::{self, Variant};
 
@@ -402,8 +403,15 @@ enum Preview {
 /// Previews of input files, decoded on a worker thread.
 #[derive(Default)]
 struct Previews {
-    ready: HashMap<String, Option<TextureHandle>>,
-    loading: HashMap<String, Receiver<Option<ColorImage>>>,
+    ready: HashMap<String, Result<TextureHandle, Unusable>>,
+    loading: HashMap<String, Receiver<Result<ColorImage, Unusable>>>,
+}
+
+/// Why an input file has no preview.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unusable {
+    Missing,
+    NotAPicture,
 }
 
 impl Previews {
@@ -415,7 +423,7 @@ impl Previews {
             let image = match receiver.try_recv() {
                 Ok(image) => image,
                 Err(TryRecvError::Empty) => return Preview::Loading,
-                Err(TryRecvError::Disconnected) => None,
+                Err(TryRecvError::Disconnected) => Err(Unusable::NotAPicture),
             };
             self.loading.remove(path);
             let texture = image.map(|image| ctx.load_texture(format!("tool-input-{path}"), image, egui::TextureOptions::LINEAR));
@@ -432,22 +440,28 @@ impl Previews {
             repaint.request_repaint();
         });
         if spawned.is_err() {
-            self.ready.insert(path.to_owned(), None);
+            self.ready.insert(path.to_owned(), Err(Unusable::NotAPicture));
             return Preview::Failed;
         }
         self.loading.insert(path.to_owned(), receiver);
         Preview::Loading
     }
+
+    /// Whether the file was not there when its preview was loaded. Never looks itself: on a
+    /// network drive that is gone, asking in every frame would freeze the window.
+    fn missing(&self, path: &str) -> bool {
+        matches!(self.ready.get(path), Some(Err(Unusable::Missing)))
+    }
 }
 
-fn load_preview(path: &str) -> Option<ColorImage> {
-    let size = std::fs::metadata(path).ok()?.len();
+fn load_preview(path: &str) -> Result<ColorImage, Unusable> {
+    let size = std::fs::metadata(path).ok().filter(std::fs::Metadata::is_file).ok_or(Unusable::Missing)?.len();
     if size > PREVIEW_MAX_BYTES {
-        return None;
+        return Err(Unusable::NotAPicture);
     }
-    let bytes = std::fs::read(path).ok()?;
-    let rgba = superimage_library::decode_rgba(&bytes, PREVIEW_PIXELS).ok()?;
-    Some(ColorImage::from_rgba_unmultiplied([rgba.width as usize, rgba.height as usize], &rgba.pixels))
+    let bytes = std::fs::read(path).map_err(|_| Unusable::Missing)?;
+    let rgba = superimage_library::decode_rgba(&bytes, PREVIEW_PIXELS).map_err(|_| Unusable::NotAPicture)?;
+    Ok(ColorImage::from_rgba_unmultiplied([rgba.width as usize, rgba.height as usize], &rgba.pixels))
 }
 
 pub struct ToolsPage {
@@ -926,13 +940,22 @@ fn describe_input(app: &App, ui: &mut Ui, t: &Tokens, input: &ImageRef) {
         },
         ImageRef::File(path) => {
             ui.add(egui::Label::new(RichText::new(path.as_str()).size(t.font.caption).color(t.text.faint)).selectable(true));
-            if !std::path::Path::new(path).is_file() {
+            if app.tools.previews.missing(path) {
                 ui.label(RichText::new("This file does not exist.").size(t.font.caption).color(t.status.bad.fg));
             }
         }
         ImageRef::Url(_) => {
             widgets::faint(ui, "A picture in your Supermachine cloud gallery");
         }
+    }
+}
+
+/// A picture of the shared image cache as a preview: there, failed, or on its way.
+fn shown(texture: Option<TextureHandle>, failed: bool) -> Preview {
+    match texture {
+        Some(texture) => Preview::Ready(texture),
+        None if failed => Preview::Failed,
+        None => Preview::Loading,
     }
 }
 
@@ -944,8 +967,14 @@ fn preview(app: &mut App, ui: &mut Ui, t: &Tokens, input: Option<&ImageRef>, nou
     let hover = ui.ctx().animate_bool_with_time(response.id.with("hover"), response.hovered(), t.fx.motion.hover_in);
     painter.rect_filled(rect, radius, t.surface.sunken.lerp_to_gamma(t.state.hover, hover));
     let texture = match input {
-        Some(ImageRef::Library(id)) => app.images.thumb(*id).map_or(Preview::Loading, Preview::Ready),
-        Some(ImageRef::Url(url)) => app.images.web(url).map_or(Preview::Loading, Preview::Ready),
+        Some(ImageRef::Library(id)) => {
+            let texture = app.images.thumb(*id);
+            shown(texture, app.images.failed(ImageKey::Thumb(*id)))
+        }
+        Some(ImageRef::Url(url)) => {
+            let texture = app.images.web(url);
+            shown(texture, app.images.web_failed(url))
+        }
         Some(ImageRef::File(path)) => app.tools.previews.get(ui.ctx(), path),
         None => {
             let ink = if response.hovered() { t.text.muted } else { t.text.faint };

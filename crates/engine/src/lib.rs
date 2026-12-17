@@ -16,6 +16,7 @@ mod cloud_folder;
 pub mod commands;
 mod events;
 mod history;
+mod ownership;
 pub mod planning;
 mod runner;
 mod services;
@@ -42,8 +43,10 @@ pub use commands::{CommandSpec, catalog as command_catalog, find, list};
 use events::Event;
 pub use events::{Notice, NoticeKind};
 use history::History;
+use ownership::Ownership;
+pub use ownership::Role;
 pub use planning::Plan;
-use runner::{Runner, RunnerConfig, Shared};
+use runner::{Runner, RunnerConfig, Shared, Worker};
 pub use services::{RealOptions, Services, library_database, real as real_services};
 pub use state::{ClaudeState, CloudState, DirectorState, FeatureSpend, Selection};
 use tasks::TaskOutput;
@@ -53,6 +56,9 @@ pub use tasks::{TaskId, TaskKind, TaskRecord};
 const WORKSPACE_SAVE_DELAY: Duration = Duration::from_millis(1500);
 /// Look for library entries added by another process this often.
 const LIBRARY_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+
+/// How long closing waits for Claude Code to end.
+const CLAUDE_CLOSE_WAIT: Duration = Duration::from_millis(1500);
 
 /// Why a command did not run. The `Display` text is shown to users.
 #[derive(Debug, thiserror::Error, PartialEq)]
@@ -109,8 +115,12 @@ pub struct Session {
     pub(crate) account: Option<Account>,
     pub(crate) account_error: Option<String>,
     pub(crate) shared: Arc<Shared>,
-    runner_thread: Option<std::thread::JoinHandle<()>>,
     manual_runner: Option<Runner>,
+    ownership: Ownership,
+    /// The first job id that is this session's own (lower ones came from the saved queue).
+    first_own_job: u64,
+    /// Until the session is shut down.
+    worker: Option<Arc<Worker>>,
     pub(crate) events_tx: Sender<Event>,
     events_rx: Receiver<Event>,
     pub(crate) tasks: BTreeMap<TaskId, TaskRecord>,
@@ -160,8 +170,10 @@ impl Session {
             account: None,
             account_error: None,
             shared: shared.clone(),
-            runner_thread: None,
             manual_runner: None,
+            ownership: Ownership::new(services.role, services.library.root()),
+            first_own_job: 1,
+            worker: None,
             events_tx: events_tx.clone(),
             events_rx,
             tasks: BTreeMap::new(),
@@ -183,12 +195,19 @@ impl Session {
         };
         session.services.library.set_thumbnail_size(session.settings.library.thumbnail_size);
         session.load_cached_catalog();
-        session.restore_queue();
+        if session.ownership.take() {
+            shared.owns_queue.store(true, Ordering::Relaxed);
+            session.restore_queue();
+        } else if services.role == Role::Command && !services.background {
+            // Only to look at: nothing runs here, and nothing is saved.
+            session.restore_queue();
+        }
         session.apply_key();
         session.update_runner_config();
         let runner = Runner::new(shared, services.api.clone(), services.library.clone(), events_tx);
+        session.worker = Some(runner.worker());
         if services.background {
-            session.runner_thread = runner.spawn();
+            runner.spawn();
         } else {
             session.manual_runner = Some(runner);
         }
@@ -365,13 +384,14 @@ impl Session {
         self.settings = settings;
         self.settings_revision += 1;
         self.services.library.set_thumbnail_size(self.settings.library.thumbnail_size);
+        // First the runner, then the key: a job of the old account must not go out with the new key.
+        self.update_runner_config();
         if key_changed {
             self.apply_key();
         }
         if claude_path_changed {
             self.claude.status = None;
         }
-        self.update_runner_config();
         if self.services.persist {
             let path = self.services.config_dir.join("settings.json");
             if let Err(error) = superimage_platform::write_atomic(&path, &self.settings.to_json()) {
@@ -386,7 +406,9 @@ impl Session {
             generation: self.settings.generation.clone(),
             embed_metadata: self.settings.library.embed_metadata,
             profile_id,
-            watch_folders: self.settings.watch_folders.clone(),
+            profiles: self.settings.profiles.iter().map(|profile| profile.id.clone()).collect(),
+            // Two programs watching one folder would pay for every picture twice.
+            watch_folders: if self.ownership.role == Role::App && self.ownership.owns() { self.settings.watch_folders.clone() } else { Vec::new() },
             poll_now: !self.services.background,
             cloud_folder: self.settings.library.cloud_folder.clone(),
         });
@@ -507,17 +529,102 @@ impl Session {
         (queue.jobs.iter().filter(|job| !job.state.is_finished()).count(), runner::pending_cost(&queue))
     }
 
+    /// Whether Supermachine answers at the moment, as the app's last calls saw it.
+    pub fn health(&self) -> superimage_api::Health {
+        self.services.api.health()
+    }
+
+    /// The account a waiting or running job belongs to, when another one is in use: the job goes
+    /// on once the user switches back.
+    pub fn job_waits_for_account(&self, job: &Job) -> Option<&str> {
+        if job.state.is_finished() || self.shared.config().serves(job) {
+            return None;
+        }
+        self.settings.profiles.iter().find(|profile| profile.id == job.profile_id).map(|profile| profile.name.as_str())
+    }
+
     pub fn rate_status(&self) -> superimage_api::RateStatus {
         self.services.api.rate_status()
     }
 
+    fn saved_jobs(&self) -> Vec<Job> {
+        let saved = self.services.library.cache_get(ownership::SAVED).ok().flatten();
+        saved.and_then(|(json, _)| serde_json::from_str(&json).ok()).unwrap_or_default()
+    }
+
+    /// Whether this session looks after the saved queue (else another program does).
+    pub fn owns_queue(&self) -> bool {
+        self.ownership.owns()
+    }
+
+    /// Takes the queue over when its owner is gone, and takes on what other sessions left.
+    fn look_after_queue(&mut self) {
+        // Only the window goes on for long enough to do more than it was started for.
+        if self.ownership.role != Role::App {
+            return;
+        }
+        let mut jobs = Vec::new();
+        if self.ownership.take() {
+            jobs = self.saved_jobs();
+            self.shared.owns_queue.store(true, Ordering::Relaxed);
+            self.update_runner_config();
+        }
+        if !self.ownership.owns() {
+            return;
+        }
+        let (left, keys) = ownership::handed_over(&self.services.library);
+        jobs.extend(left);
+        if jobs.is_empty() && keys.is_empty() {
+            return;
+        }
+        let held = self.shared.queue().adopt(jobs);
+        if let Some(worker) = &self.worker {
+            worker.persist();
+        }
+        ownership::forget(&self.services.library, &keys);
+        self.shared.wake();
+        if held > 0 {
+            self.notice(Notice::info(
+                "Jobs on hold",
+                format!("{held} job(s) of another SuperImage session are on hold. Resume the queue to send them."),
+            ));
+        }
+    }
+
     fn restore_queue(&mut self) {
-        let Ok(Some((json, _))) = self.services.library.cache_get("jobs") else { return };
-        let Ok(jobs) = serde_json::from_str::<Vec<Job>>(&json) else { return };
-        let held = self.shared.queue().restore(jobs);
+        let jobs = self.saved_jobs();
+        let held = {
+            let mut queue = self.shared.queue();
+            let held = queue.restore(jobs);
+            self.first_own_job = queue.next_id;
+            // A command sends its own job; what was waiting stays on hold.
+            queue.paused &= self.ownership.role == Role::App;
+            held
+        };
         if held > 0 {
             self.notice(Notice::info("Queue paused", format!("{held} job(s) from the last session are on hold. Resume the queue to send them.")));
         }
+    }
+
+    /// A copy of `job` that the account in use now pays for. A cloud folder of another account
+    /// means nothing to this one.
+    pub(crate) fn renewed(&self, job: &Job) -> Job {
+        let mut copy = job.fresh(now_millis());
+        let active = self.active_profile_id();
+        if copy.profile_id != active {
+            copy.profile_id = active;
+            match &mut copy.request {
+                superimage_core::JobRequest::Classic { request, .. } => request.folder_id = None,
+                superimage_core::JobRequest::Gem { request, .. } => request.folder_id = None,
+                superimage_core::JobRequest::Tool { request, .. } => request.folder_id = None,
+            }
+        }
+        // What the runner noted while it sent the original does not apply to the copy.
+        if let Value::Object(params) = &mut copy.params {
+            params.remove("taskId");
+            params.remove("chainedExisting");
+        }
+        copy
     }
 
     pub(crate) fn queue_jobs(&mut self, jobs: Vec<Job>) -> Vec<JobId> {
@@ -601,7 +708,8 @@ impl Session {
 
     /// Steps the runner once when it has no thread of its own (tests).
     pub fn step_runner(&mut self) -> bool {
-        match self.manual_runner.as_mut() {
+        // A command that only asks something leaves the queue alone.
+        match self.manual_runner.as_mut().filter(|_| self.ownership.role == Role::App) {
             Some(runner) => runner.tick(),
             None => false,
         }
@@ -646,6 +754,13 @@ impl Session {
     /// Whether a task of this kind is still running.
     pub fn busy(&self, kind: &TaskKind) -> bool {
         self.tasks.values().any(|task| &task.kind == kind && task.outcome.is_none())
+    }
+
+    /// Why the latest task of this kind failed, if it did. What a page loads on its own must
+    /// not be asked for again right after it failed: that would never end.
+    pub fn last_failure(&self, kind: &TaskKind) -> Option<&str> {
+        let latest = self.tasks.values().rev().find(|task| &task.kind == kind)?;
+        latest.outcome.as_ref()?.as_ref().err().map(String::as_str)
     }
 
     pub fn task(&self, id: TaskId) -> Option<&TaskRecord> {
@@ -719,6 +834,7 @@ impl Session {
                 self.library_revision += 1;
                 changed = true;
             }
+            self.look_after_queue();
         }
         self.save_workspace(false);
         self.warn_about_month();
@@ -773,8 +889,15 @@ impl Session {
         let outcome = match result {
             Ok(output) => commands::apply_task_output(self, id, output),
             Err(error) => {
-                let kind = self.tasks.get(&id).map(|task| task.kind.clone());
-                commands::task_failed(self, kind.as_ref(), &error);
+                // A listing or balance stopped by an account change says nothing about the account
+                // in use now. Everything else reports its end, also when the user stopped it.
+                let task = self.tasks.get(&id);
+                let stale = task.is_some_and(|task| {
+                    task.cancel.load(Ordering::Relaxed) && matches!(task.kind, TaskKind::Cloud | TaskKind::Account | TaskKind::Catalog)
+                });
+                if let Some(kind) = task.map(|task| task.kind.clone()).filter(|_| !stale) {
+                    commands::task_failed(self, &kind, &error);
+                }
                 Err(error)
             }
         };
@@ -841,16 +964,33 @@ impl Session {
         })
     }
 
-    /// Stops the background threads and saves. Called when the window closes.
+    /// Stops the background threads and saves. Called when the window closes, so it never waits
+    /// for the network: a call that hangs ends with the process (a job being sent gets a moment).
     pub fn shutdown(&mut self) {
+        let Some(worker) = self.worker.take() else { return };
         self.commit_gesture();
         self.save_workspace(true);
         self.shared.stop.store(true, Ordering::Relaxed);
         self.shared.wake();
-        if let Some(thread) = self.runner_thread.take() {
-            let _ = thread.join();
+        for task in self.tasks.values() {
+            task.cancel.store(true, Ordering::Relaxed);
         }
         self.claude.director.cancel.store(true, Ordering::Relaxed);
+        // Claude Code runs as a process of its own: let the workers end it, or it goes on (and
+        // costs) after the window is gone.
+        let started = Instant::now();
+        while started.elapsed() < CLAUDE_CLOSE_WAIT
+            && self.tasks.values().any(|task| matches!(task.kind, TaskKind::Claude(_)) && task.outcome.is_none())
+        {
+            self.pump();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        worker.wind_down();
+        if !self.owns_queue() {
+            let mine = |job: &&Job| !job.state.is_finished() && job.id.0 >= self.first_own_job;
+            let left: Vec<Job> = self.shared.queue().jobs.iter().filter(mine).cloned().collect();
+            ownership::hand_over(&self.services.library, &left);
+        }
     }
 
     /// The path of the `superimage-cli` binary agents use, if known.

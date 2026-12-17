@@ -31,7 +31,7 @@ use superimage_core::{ImageId, JobId, JobState, RemoteId, now_millis};
 use superimage_library::{CacheUsage, DiskCache, SaveSource, name_fields, save_file};
 
 use crate::commands::{CLOUD_FOLDERS, CommandSpec, Params, always, needs_key};
-use crate::commands::{Downloader, Remote};
+use crate::commands::{Downloader, Hiccups, Remote, Trouble};
 use crate::tasks::{TaskId, TaskKind, TaskOutput};
 use crate::{CommandError, Session};
 
@@ -294,7 +294,8 @@ pub fn tick(session: &mut Session) {
     }
     load_statuses(session);
     note_generations(session, now);
-    if !session.has_key() || session.sync.task.is_some() {
+    // While Supermachine does not answer, a run could only report that; it starts once it is back.
+    if !session.has_key() || session.sync.task.is_some() || session.health().outage.is_some() {
         return;
     }
     let auto: Vec<SyncConnection> =
@@ -646,6 +647,12 @@ pub(crate) fn list_folder(api: &dyn Api, folder: &RemoteId, cancel: &AtomicBool)
 
 // --- A run -----------------------------------------------------------------------------------
 
+/// Why a picture was not copied: only this one, or the folder takes nothing (full, read-only).
+enum NotCopied {
+    Item(Trouble),
+    Folder(String),
+}
+
 /// What a run needs, gathered on the calling thread.
 struct Worker {
     downloader: Downloader,
@@ -771,6 +778,7 @@ impl Worker {
         // 4. New copies.
         let total = plan.new.len();
         let mut unsaved = 0;
+        let mut hiccups = Hiccups::default();
         for (index, (folder, image)) in plan.new.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -778,15 +786,22 @@ impl Worker {
             self.phase(id, format!("Copying {} of {total}", index + 1), index, total);
             match self.deliver(root.as_deref(), &manifest, folder, image, index + 1, total) {
                 Ok((item, copied)) => {
+                    hiccups = Hiccups::default();
                     if copied {
                         report.downloaded += 1;
                         *changed |= item.image.is_some();
                     }
                     manifest.items.insert(image.id.0.clone(), item);
                 }
-                Err((error, fatal)) => {
+                Err(NotCopied::Folder(error)) => {
                     report.error(format!("{}: {error}", short(image)));
-                    if fatal {
+                    break;
+                }
+                Err(NotCopied::Item(trouble)) => {
+                    report.error(format!("{}: {}", short(image), trouble.message));
+                    hiccups.note::<()>(&Err(trouble));
+                    if let Some(why) = hiccups.stop(total - index - 1) {
+                        report.error(why);
                         break;
                     }
                 }
@@ -833,8 +848,7 @@ impl Worker {
     }
 
     /// Copies one picture. Returns the record and whether a copy was made (a library target
-    /// counts a picture that is in the library already as delivered, without a copy). The error
-    /// says whether the next copies would fail too (the folder is full or read-only).
+    /// counts a picture that is in the library already as delivered, without a copy).
     fn deliver(
         &self,
         root: Option<&Path>,
@@ -843,20 +857,20 @@ impl Worker {
         image: &RemoteImage,
         n: usize,
         total: usize,
-    ) -> Result<(SyncedItem, bool), (String, bool)> {
+    ) -> Result<(SyncedItem, bool), NotCopied> {
         let library = &self.downloader.library;
         let local = library.by_remote_id(&image.id).ok().flatten();
         let Some(root) = root else {
             if let Some(entry) = local {
                 return Ok((SyncedItem { folder: folder.clone(), image: Some(entry.id.0), ..SyncedItem::default() }, false));
             }
-            let fetched = self.downloader.fetch(Remote::Image(image.clone())).map_err(|error| (error, false))?;
-            let stored = self.downloader.store(&fetched).map_err(|error| (error, false))?;
+            let fetched = self.downloader.fetch(Remote::Image(image.clone())).map_err(NotCopied::Item)?;
+            let stored = self.downloader.store(&fetched).map_err(|error| NotCopied::Item(error.into()))?;
             return Ok((SyncedItem { folder: folder.clone(), image: Some(stored.id.0), owned: true, ..SyncedItem::default() }, true));
         };
         let dir_name = manifest.dirs.get(folder.as_str()).cloned().unwrap_or_else(|| naming::sanitize_file_name(folder.as_str()));
         let dir = root.join(&dir_name);
-        std::fs::create_dir_all(&dir).map_err(|error| (format!("Couldn't create {}: {error}", dir.display()), true))?;
+        std::fs::create_dir_all(&dir).map_err(|error| NotCopied::Folder(format!("Couldn't create {}: {error}", dir.display())))?;
         let saved = match local.filter(|entry| library.file_path(entry).is_file()) {
             // In the library already (made in the app): copied from there.
             Some(entry) => {
@@ -866,13 +880,13 @@ impl Worker {
                 save_file(&dir, &name, SaveSource::File(&library.file_path(&entry)))
             }
             None => {
-                let fetched = self.downloader.fetch(Remote::Image(image.clone())).map_err(|error| (error, false))?;
+                let fetched = self.downloader.fetch(Remote::Image(image.clone())).map_err(NotCopied::Item)?;
                 let extension = superimage_library::sniff_extension(&fetched.bytes).unwrap_or("png");
                 let name = naming::file_name(&self.template, &self.downloader.name_fields(&fetched.item), n, total, extension);
                 save_file(&dir, &name, SaveSource::Bytes(&fetched.bytes))
             }
         };
-        let path = saved.map_err(|error| (error.message, error.fatal))?;
+        let path = saved.map_err(|error| if error.fatal { NotCopied::Folder(error.message) } else { NotCopied::Item(error.message.into()) })?;
         let file = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         Ok((SyncedItem { folder: folder.clone(), path: format!("{dir_name}/{file}"), owned: true, ..SyncedItem::default() }, true))
     }

@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde_json::{Value, json};
-use superimage_api::{Api, ImageQuery, MAX_DOWNLOAD_BYTES};
+use superimage_api::{Api, ApiError, ImageQuery, MAX_DOWNLOAD_BYTES};
 use superimage_core::naming::{self, NameFields};
-use superimage_core::remote::{Folder, FolderSort, Page, RemoteImage, RemoteStatus, RemoteVideo};
+use superimage_core::remote::{Folder, FolderSort, Page, Pagination, RemoteImage, RemoteStatus, RemoteVideo};
 use superimage_core::{ImageId, LibraryImage, MediaKind, RemoteId, now_millis};
 use superimage_library::{AddOptions, Library, SaveSource, local_date_time, name_fields, save_file};
 
 use super::{CommandSpec, Params, needs_key};
-use crate::tasks::{TaskKind, TaskOutput};
+use crate::tasks::{TaskId, TaskKind, TaskOutput};
 use crate::{CommandError, Session};
 
 pub const CLOUD_FOLDERS: &str = "cloud.folders";
@@ -142,16 +142,28 @@ fn images(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
     let api = session.services.api.clone();
     let query = ImageQuery { batch_id: None, folder_id: folder.clone(), page, per_page: IMAGES_PER_PAGE };
     let id = session.start_task(TaskKind::Cloud, "Listing the cloud gallery", move |_| {
-        api.images(&query).map(|page| TaskOutput::CloudImages { folder, page }).map_err(|error| error.to_string())
+        api.images(&query)
+            .map(|mut listed| {
+                // As asked: an empty answer reports page 0.
+                listed.pagination.page = page;
+                TaskOutput::CloudImages { folder, page: listed }
+            })
+            .map_err(|error| error.to_string())
     });
+    session.cloud.listing = Some(id);
     Ok(json!({ "task": id }))
 }
 
-pub(crate) fn images_loaded(session: &mut Session, folder: Option<RemoteId>, page: Page<RemoteImage>) -> Value {
+pub(crate) fn images_loaded(session: &mut Session, task: TaskId, folder: Option<RemoteId>, page: Page<RemoteImage>) -> Value {
     let cloud = &mut session.cloud;
+    // Another folder was opened meanwhile: only a script that waits for this one wants it.
+    if cloud.listing != Some(task) {
+        let Pagination { page: number, total_items, .. } = page.pagination;
+        return json!({ "images": page.items, "page": number, "hasNext": page.pagination.has_next(), "total": total_items });
+    }
     // A next page of the same listing appends; anything else replaces.
     if cloud.folder == folder && page.pagination.page > 1 && page.pagination.page == cloud.page + 1 {
-        cloud.images.extend(page.items);
+        append(&mut cloud.images, page.items, |image| &image.id);
     } else {
         cloud.images = page.items;
     }
@@ -181,7 +193,7 @@ fn videos(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
 pub(crate) fn videos_loaded(session: &mut Session, page: Page<RemoteVideo>) -> Value {
     let cloud = &mut session.cloud;
     if page.pagination.page > 1 && page.pagination.page == cloud.videos_page + 1 {
-        cloud.videos.extend(page.items);
+        append(&mut cloud.videos, page.items, |video| &video.id);
     } else {
         cloud.videos = page.items;
     }
@@ -190,6 +202,51 @@ pub(crate) fn videos_loaded(session: &mut Session, page: Page<RemoteVideo>) -> V
     cloud.videos_total = page.pagination.total_items.max(cloud.videos.len() as u64);
     cloud.error = None;
     json!({ "videos": cloud.videos, "page": cloud.videos_page, "hasNext": cloud.videos_has_next, "total": cloud.videos_total })
+}
+
+/// Adds the next page to a listing. Pictures made or deleted since the last page shift what a
+/// page holds, so it can repeat some.
+fn append<T>(known: &mut Vec<T>, page: Vec<T>, id: impl Fn(&T) -> &RemoteId) {
+    let listed: std::collections::HashSet<RemoteId> = known.iter().map(|item| id(item).clone()).collect();
+    known.extend(page.into_iter().filter(|item| !listed.contains(id(item))));
+}
+
+/// A call to Supermachine or its file server that failed. Cloud runs over many items stop at
+/// the second one in a row that is a hiccup: each takes its whole timeout, and the next would too.
+#[derive(Clone, Debug)]
+pub(crate) struct Trouble {
+    pub(crate) message: String,
+    pub(crate) hiccup: bool,
+}
+
+impl From<ApiError> for Trouble {
+    fn from(error: ApiError) -> Self {
+        Self { message: error.to_string(), hiccup: error.is_outage() }
+    }
+}
+
+impl From<String> for Trouble {
+    fn from(message: String) -> Self {
+        Self { message, hiccup: false }
+    }
+}
+
+/// Counts hiccups in a row over the items of one run.
+#[derive(Default)]
+pub(crate) struct Hiccups(u32);
+
+impl Hiccups {
+    pub(crate) fn note<T>(&mut self, result: &Result<T, Trouble>) {
+        self.0 = match result {
+            Err(trouble) if trouble.hiccup => self.0 + 1,
+            _ => 0,
+        };
+    }
+
+    /// Why the run should stop, when it should: `left` items were not tried.
+    pub(crate) fn stop(&self, left: usize) -> Option<String> {
+        (self.0 >= 2 && left > 0).then(|| format!("Stopped: the server is not answering. {left} more not tried."))
+    }
 }
 
 /// A gallery item: the listed one when known, else asked for by id (a picture first, then a video).
@@ -253,24 +310,25 @@ impl Downloader {
     }
 
     /// The listed item, else asked for by id.
-    fn item(&self, remote: &RemoteId) -> Result<Remote, String> {
+    fn item(&self, remote: &RemoteId) -> Result<Remote, Trouble> {
         if let Some(item) = self.known.iter().find(|item| item.id() == remote) {
             return Ok(item.clone());
         }
         match self.api.image(remote) {
             Ok(image) => Ok(Remote::Image(image)),
-            Err(_) => self.api.video(remote).map(Remote::Video).map_err(|error| error.to_string()),
+            Err(ApiError::NotFound(_)) => self.api.video(remote).map(Remote::Video).map_err(Trouble::from),
+            Err(error) => Err(error.into()),
         }
     }
 
     /// Downloads a finished item's file (and a video's still).
-    pub(crate) fn fetch(&self, item: Remote) -> Result<Fetched, String> {
+    pub(crate) fn fetch(&self, item: Remote) -> Result<Fetched, Trouble> {
         let (url, still_url) = match &item {
             Remote::Image(image) => (image.url.clone().filter(|_| image.status == RemoteStatus::Completed), None),
             Remote::Video(video) => (video.url.clone().filter(|_| video.status == RemoteStatus::Completed), video.thumbnail.clone()),
         };
-        let url = url.ok_or("not finished")?;
-        let bytes = self.api.download(&url, MAX_DOWNLOAD_BYTES).map_err(|error| error.to_string())?;
+        let url = url.ok_or_else(|| "not finished".to_owned())?;
+        let bytes = self.api.download(&url, MAX_DOWNLOAD_BYTES)?;
         let still = still_url.and_then(|thumbnail| self.api.download(&thumbnail, STILL_MAX_BYTES).ok());
         Ok(Fetched { item, bytes, still })
     }
@@ -380,18 +438,28 @@ fn remote_ids(command: &'static str, params: &Value) -> Result<Vec<RemoteId>, Co
 fn import(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let ids = remote_ids(CLOUD_IMPORT, params)?;
     let downloader = Downloader::new(session, &ids);
-    let id = session.start_task(TaskKind::Cloud, "Importing from the cloud gallery", move |_| {
+    let id = session.start_task(TaskKind::Cloud, "Importing from the cloud gallery", move |cancel| {
         let mut imported = Vec::new();
         let mut skipped = 0;
         let mut errors = Vec::new();
-        for remote in &ids {
+        let mut hiccups = Hiccups::default();
+        for (index, remote) in ids.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            if let Some(why) = hiccups.stop(ids.len() - index) {
+                errors.push(why);
+                break;
+            }
             if downloader.library.by_remote_id(remote).ok().flatten().is_some() {
                 skipped += 1;
                 continue;
             }
-            match downloader.item(remote).and_then(|item| downloader.fetch(item)).and_then(|fetched| downloader.store(&fetched)) {
+            let stored = downloader.item(remote).and_then(|item| downloader.fetch(item)).and_then(|fetched| Ok(downloader.store(&fetched)?));
+            hiccups.note(&stored);
+            match stored {
                 Ok(stored) => imported.push(stored.id),
-                Err(error) => errors.push(format!("{remote}: {error}")),
+                Err(error) => errors.push(format!("{remote}: {}", error.message)),
             }
         }
         Ok(TaskOutput::Done(json!({ "imported": imported, "skipped": skipped, "errors": errors, "libraryChanged": true })))
@@ -484,9 +552,14 @@ impl Downloader {
     fn download_all(&self, ids: &[RemoteId], folder: Option<&Path>, to_library: bool, template: &str, cancel: &AtomicBool) -> DownloadReport {
         let mut report = DownloadReport::default();
         let total = ids.len();
+        let mut hiccups = Hiccups::default();
         for (index, remote) in ids.iter().enumerate() {
             if cancel.load(Ordering::Relaxed) {
                 report.cancelled = true;
+                break;
+            }
+            if let Some(why) = hiccups.stop(total - index) {
+                report.errors.push(why);
                 break;
             }
             let local = self.library.by_remote_id(remote).ok().flatten().filter(|image| self.library.file_path(image).is_file());
@@ -503,10 +576,12 @@ impl Downloader {
                     save_file(folder, &name, SaveSource::File(&self.library.file_path(&image)))
                 }
                 None => {
-                    let fetched = match self.item(remote).and_then(|item| self.fetch(item)) {
+                    let fetched = self.item(remote).and_then(|item| self.fetch(item));
+                    hiccups.note(&fetched);
+                    let fetched = match fetched {
                         Ok(fetched) => fetched,
                         Err(error) => {
-                            report.errors.push(format!("{remote}: {error}"));
+                            report.errors.push(format!("{remote}: {}", error.message));
                             continue;
                         }
                     };
@@ -552,19 +627,33 @@ fn delete(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
     let id = session.start_task(TaskKind::Cloud, if videos { "Deleting cloud videos" } else { "Deleting cloud pictures" }, move |cancel| {
         let mut deleted = Vec::new();
         let mut errors = Vec::new();
-        for id in &ids {
-            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut hiccups = Hiccups::default();
+        for (index, id) in ids.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let result = if videos { api.delete_video(id) } else { api.delete_image(id) };
+            if let Some(why) = hiccups.stop(ids.len() - index) {
+                errors.push(why);
+                break;
+            }
+            let result = delete_remote(api.as_ref(), id, videos);
+            hiccups.note(&result);
             match result {
                 Ok(()) => deleted.push(id.clone()),
-                Err(error) => errors.push(format!("{id}: {error}")),
+                Err(error) => errors.push(format!("{id}: {}", error.message)),
             }
         }
         Ok(TaskOutput::CloudDeleted { ids: deleted, videos, errors })
     });
     Ok(json!({ "task": id }))
+}
+
+/// Deletes one item. One that is gone already (a first try whose answer got lost) is deleted.
+pub(crate) fn delete_remote(api: &dyn Api, id: &RemoteId, video: bool) -> Result<(), Trouble> {
+    match if video { api.delete_video(id) } else { api.delete_image(id) } {
+        Ok(()) | Err(ApiError::NotFound(_)) => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(crate) fn deleted(session: &mut Session, ids: &[RemoteId], videos: bool, errors: Vec<String>) -> Value {
@@ -575,8 +664,19 @@ pub(crate) fn deleted(session: &mut Session, ids: &[RemoteId], videos: bool, err
     } else {
         cloud.images.retain(|image| !ids.contains(&image.id));
         cloud.total = cloud.total.saturating_sub(ids.len() as u64);
+        // What follows moved up: go on with the page that holds the next ones now (it repeats
+        // some, see `append`; page 1 starts over), or they would never be listed.
+        if cloud.has_next {
+            cloud.page = cloud.page.min(u32::try_from(cloud.images.len()).unwrap_or(u32::MAX) / IMAGES_PER_PAGE);
+        }
     }
     json!({ "deleted": ids, "errors": errors })
+}
+
+/// The folders after one was changed. If only the listing fails, the change itself is done, and
+/// saying otherwise would make the user do it twice.
+fn relist(api: &dyn Api, sort: FolderSort, done: &str) -> Result<TaskOutput, String> {
+    api.folders(sort).map(TaskOutput::Folders).map_err(|error| format!("The folder was {done}, but the list could not be refreshed: {error}"))
 }
 
 fn create_folder(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
@@ -588,7 +688,7 @@ fn create_folder(session: &mut Session, params: &Value) -> Result<Value, Command
     let sort = session.settings.library.cloud_folder_sort;
     let id = session.start_task(TaskKind::Cloud, "Creating a cloud folder", move |_| {
         api.create_folder(&name).map_err(|error| error.to_string())?;
-        api.folders(sort).map(TaskOutput::Folders).map_err(|error| error.to_string())
+        relist(api.as_ref(), sort, "created")
     });
     Ok(json!({ "task": id }))
 }
@@ -603,7 +703,7 @@ fn rename_folder(session: &mut Session, params: &Value) -> Result<Value, Command
     let sort = session.settings.library.cloud_folder_sort;
     let id = session.start_task(TaskKind::Cloud, "Renaming a cloud folder", move |_| {
         api.rename_folder(&folder, &name).map_err(|error| error.to_string())?;
-        api.folders(sort).map(TaskOutput::Folders).map_err(|error| error.to_string())
+        relist(api.as_ref(), sort, "renamed")
     });
     Ok(json!({ "task": id }))
 }
@@ -617,7 +717,7 @@ fn delete_folder(session: &mut Session, params: &Value) -> Result<Value, Command
     let sort = session.settings.library.cloud_folder_sort;
     let id = session.start_task(TaskKind::Cloud, "Deleting a cloud folder", move |_| {
         api.delete_folder(&folder, delete_images).map_err(|error| error.to_string())?;
-        api.folders(sort).map(TaskOutput::Folders).map_err(|error| error.to_string())
+        relist(api.as_ref(), sort, "deleted")
     });
     Ok(json!({ "task": id }))
 }
@@ -645,7 +745,9 @@ fn move_images(session: &mut Session, params: &Value) -> Result<Value, CommandEr
     let id = session.start_task(TaskKind::Cloud, "Moving images in the cloud", move |_| {
         let mut moved = 0;
         for id in &remote {
-            api.move_image(id, folder.as_ref()).map_err(|error| error.to_string())?;
+            if let Err(error) = api.move_image(id, folder.as_ref()) {
+                return Err(if moved == 0 { error.to_string() } else { format!("{moved} of {} moved, then it stopped: {error}", remote.len()) });
+            }
             moved += 1;
         }
         // One folder at a time is cheaper than listing them all again.

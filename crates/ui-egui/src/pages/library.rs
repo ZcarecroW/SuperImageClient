@@ -2277,10 +2277,18 @@ fn editor_fields(app: &mut App, ui: &mut Ui, t: &Tokens, editor: &mut Editor) {
 fn folder_checklist(app: &mut App, ui: &mut Ui, t: &Tokens, editor: &mut Editor) {
     let cloud = app.session.cloud().clone();
     if !cloud.folders_loaded {
-        if !app.session.cloud_listing_busy() && app.session.has_key() {
+        if app.session.cloud_listing_busy() {
+            widgets::faint(ui, "Loading the cloud folders…");
+        } else if cloud.error.is_some() {
+            ui.horizontal(|ui| {
+                widgets::faint(ui, "The cloud folders could not be loaded.");
+                if widgets::button(ui, "Load the folders again", Variant::Ghost).clicked() {
+                    app.run(c::CLOUD_FOLDERS, json!({}));
+                }
+            });
+        } else if app.session.has_key() {
             app.run(c::CLOUD_FOLDERS, json!({}));
         }
-        widgets::faint(ui, "Loading the cloud folders…");
         return;
     }
     if cloud.folders.is_empty() {

@@ -392,6 +392,26 @@ fn seed_row(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
     );
 }
 
+/// Loads a model's styles or characters the first time they are on show. When that failed, the
+/// row offers to try again: asking again by itself would go on without end.
+fn load_once(app: &mut App, ui: &mut Ui, kind: &TaskKind, command: &str, model: &Model, noun: &str) {
+    if !app.session.has_key() {
+        widgets::faint(ui, format!("Add an API key to see its {noun}."));
+        return;
+    }
+    if !app.session.busy(kind) {
+        if let Some(error) = app.session.last_failure(kind).map(str::to_owned) {
+            let again = widgets::named(widgets::button(ui, "Load again", Variant::Ghost), &format!("Load the {noun} again"));
+            if again.on_hover_text(format!("The {noun} could not be loaded. {error}")).clicked() {
+                app.run(command, json!({"model": model.id}));
+            }
+            return;
+        }
+        app.run(command, json!({"model": model.id}));
+    }
+    widgets::faint(ui, format!("Loading {noun}…"));
+}
+
 fn style_row(app: &mut App, ui: &mut Ui, draft: &Draft, model: &Model) {
     let loras = app.session.catalog().loras.get(&model.id).cloned();
     widgets::row(ui, "Style", Some("LoRA styles add a look or a concept. Their trigger words are added to the prompt."), |ui, label| match loras {
@@ -406,10 +426,7 @@ fn style_row(app: &mut App, ui: &mut Ui, draft: &Draft, model: &Model) {
             let _ = label;
         }
         None => {
-            if !app.session.busy(&TaskKind::Loras(model.id.clone())) {
-                app.run(c::MODELS_LORAS, json!({"model": model.id}));
-            }
-            widgets::faint(ui, "Loading styles…");
+            load_once(app, ui, &TaskKind::Loras(model.id.clone()), c::MODELS_LORAS, model, "styles");
         }
     });
 }
@@ -434,10 +451,7 @@ fn character_row(app: &mut App, ui: &mut Ui, draft: &Draft, model: &Model) {
                 }
             }
             None => {
-                if !app.session.busy(&TaskKind::Characters(model.id.clone())) {
-                    app.run(c::MODELS_CHARACTERS, json!({"model": model.id}));
-                }
-                widgets::faint(ui, "Loading characters…");
+                load_once(app, ui, &TaskKind::Characters(model.id.clone()), c::MODELS_CHARACTERS, model, "characters");
             }
         },
     );

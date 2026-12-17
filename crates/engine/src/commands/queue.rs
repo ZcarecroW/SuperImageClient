@@ -234,6 +234,12 @@ pub fn failure_reason(error: &str) -> &'static str {
     let has = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
     if has(&["app closed while this job was being sent"]) {
         "The app closed while it sent this job, so it cannot tell whether Supermachine took it. Look in the cloud gallery before you retry, or you may pay twice."
+    } else if has(&["may still have been charged"]) {
+        "No answer came back, so the app cannot tell whether Supermachine took the job. Look in the cloud gallery before you retry, or you may pay twice."
+    } else if has(&["was removed from the app"]) {
+        "The account this job belonged to is no longer in the app. Retry makes it with the account in use now."
+    } else if has(&["fetching the result stopped"]) {
+        "Something went wrong in the app while it fetched the result. The pictures should be in the cloud gallery: import them from there instead of paying again."
     } else if has(&["not enough credits", "not enough gems", "insufficient"]) {
         "The account did not have enough credits or gems when the job was sent. Nothing was charged. Top up on supermachine.art, then retry."
     } else if has(&["rejected the api key", "no api key"]) {
@@ -272,15 +278,10 @@ fn run_again(session: &mut Session, params: &Value) -> Result<Value, CommandErro
     let confirmed = p.bool_or("confirm", false)?;
     let job = job_param(session, &p)?;
     super::generate::guard(session, QUEUE_RUN_AGAIN, job.estimate.cost, confirmed)?;
-    let mut copy = job.fresh(now_millis());
-    // A copy stands alone: it is not part of the batch or grid sheet the original belonged to,
-    // and what the runner noted while sending the original does not apply to it.
+    let mut copy = session.renewed(&job);
+    // A copy stands alone: it is not part of the batch or grid sheet the original belonged to.
     copy.group = None;
     copy.grid = None;
-    if let Value::Object(params) = &mut copy.params {
-        params.remove("taskId");
-        params.remove("chainedExisting");
-    }
     let estimate = copy.estimate.clone();
     let ids = session.queue_jobs(vec![copy]);
     Ok(json!({ "jobs": ids, "estimate": estimate, "from": job.id }))
@@ -366,6 +367,9 @@ mod tests {
             "Couldn't read C:/x.png: not found",
             "Couldn't reach Supermachine: timed out",
             "The app closed while this job was being sent. Check the cloud gallery before sending it again.",
+            "Supermachine did not answer: timed out. It may still have been charged: check the cloud gallery before you retry.",
+            "The account this job belongs to was removed from the app.",
+            "Fetching the result stopped with an internal error. It may be in your cloud gallery.",
         ];
         let reasons: Vec<&str> = known.iter().map(|error| failure_reason(error)).collect();
         for (error, reason) in known.iter().zip(&reasons) {

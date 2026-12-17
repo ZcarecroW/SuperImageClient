@@ -37,6 +37,7 @@ fn session_with(claude: Arc<dyn ClaudeRunner>) -> Session {
         cli_exe: Some(std::env::current_exe().unwrap()),
         persist: false,
         background: false,
+        role: superimage_engine::Role::App,
     };
     let mut session = Session::open(services);
     session.execute(c::PROFILE_ADD, &json!({"name": "Test", "key": "sk-test-123456"})).unwrap();

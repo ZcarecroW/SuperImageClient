@@ -258,7 +258,7 @@ fn details(app: &mut App, ui: &mut Ui, t: &Tokens, job: &Job) {
         JobState::Failed { error } => problem(ui, t, &t.status.bad, "What went wrong", q::failure_reason(error), Some(error.as_str())),
         JobState::Held { reason } => problem(ui, t, &t.status.warn, "On hold", reason, None),
         JobState::Cancelled => {
-            let text = if job.timing.started_at.is_some() {
+            let text = if job.timing.started_at.is_some() || job.timing.charged.is_some() {
                 "Cancelled after Supermachine accepted it, so it still cost its credits. Its pictures may appear in the cloud gallery."
             } else {
                 "Cancelled before it was sent. Nothing was charged."
@@ -266,6 +266,10 @@ fn details(app: &mut App, ui: &mut Ui, t: &Tokens, job: &Job) {
             problem(ui, t, &t.status.warn, "Cancelled", text, None);
         }
         _ => {}
+    }
+    if let Some(account) = app.session.job_waits_for_account(job).map(str::to_owned) {
+        let text = format!("This job belongs to the account \"{account}\". It goes on when you switch back to it (Settings → Accounts).");
+        problem(ui, t, &t.status.warn, "Waits for its account", &text, None);
     }
     results(app, ui, t, job);
     ui.add_space(t.space.item);
@@ -670,6 +674,16 @@ fn header_bar(app: &mut App, ui: &mut Ui, t: &Tokens, jobs: &[Job]) {
             "The queue is paused: new jobs wait until you resume it. Jobs already sent still finish.".to_owned()
         };
         notice(ui, t, Icon::Pause, &text);
+    }
+    if let Some(outage) = app.session.health().outage {
+        ui.add_space(t.space.stack);
+        let why = outage.error.trim_end_matches('.');
+        let text = if running + waiting == 0 {
+            format!("{why}. The app asks again by itself.")
+        } else {
+            format!("{why}. Nothing is lost: waiting jobs are sent, and running ones checked, as soon as it is back. The app asks by itself.")
+        };
+        notice(ui, t, Icon::Warning, &text);
     }
     ui.add_space(t.space.item);
 }
@@ -1141,7 +1155,10 @@ fn job_row(app: &mut App, ui: &mut Ui, t: &Tokens, job: &Job, style: &RowStyle, 
             JobState::Failed { error } => {
                 (format!("{} · {}", q::failure_reason(error).split(". ").next().unwrap_or_default(), row_prompt(job)), t.status.bad.fg)
             }
-            _ => (row_prompt(job), t.text.muted),
+            _ => match app.session.job_waits_for_account(job) {
+                Some(account) => (format!("Waits for the account {account} · {}", row_prompt(job)), t.status.warn.fg),
+                None => (row_prompt(job), t.text.muted),
+            },
         };
         let galley = widgets::elided(ui, &second, FontId::new(t.font.label, FontFamily::Proportional), ink, layout.text.width());
         ui.painter().galley(pos2(layout.text.left(), line_two - galley.size().y / 2.0), galley, ink);

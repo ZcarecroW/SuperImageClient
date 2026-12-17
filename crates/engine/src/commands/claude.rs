@@ -329,6 +329,7 @@ fn tag(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let id = session.start_task(TaskKind::Claude(ClaudeTask::Tagging), &format!("Tagging {} image(s)", work.len()), move |cancel| {
         let mut done = Vec::new();
         let mut failed = 0;
+        let mut last_error = None;
         for (image, mut request) in work {
             if cancel.load(Ordering::Relaxed) {
                 break;
@@ -336,12 +337,24 @@ fn tag(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
             // Read here, on the worker: up to 100 files. One unreadable file is one failure.
             match attachment(&library, image, max_side) {
                 Ok(attached) => request.images = vec![attached],
-                Err(_) => {
+                Err(error) => {
                     failed += 1;
+                    last_error = Some(error);
                     continue;
                 }
             }
-            match runner.run(&request, &cancel).ok().and_then(|response| response.structured.as_ref().and_then(tasks::parse_tagging)) {
+            let answer = match runner.run(&request, &cancel) {
+                Ok(response) => response.structured.as_ref().and_then(tasks::parse_tagging),
+                // Stopped by the user: not a failure of this image.
+                Err(ClaudeError::Cancelled) => break,
+                // Not installed or not signed in: the next image would fail the same way.
+                Err(error) if is_setup_problem(&error) && done.is_empty() => return Err(error.to_string()),
+                Err(error) => {
+                    last_error = Some(error.to_string());
+                    None
+                }
+            };
+            match answer {
                 Some(tagging) => {
                     // Store as each answer arrives, so a cancelled run keeps what it did.
                     if !tagging.title.trim().is_empty() {
@@ -353,7 +366,10 @@ fn tag(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
                 None => failed += 1,
             }
         }
-        Ok(TaskOutput::Tagged { done, failed })
+        match last_error {
+            Some(error) if done.is_empty() => Err(error),
+            _ => Ok(TaskOutput::Tagged { done, failed }),
+        }
     });
     Ok(json!({ "task": id }))
 }
@@ -458,6 +474,13 @@ fn chat(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
 
 fn chat_clear(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
     session.claude.chat.clear();
+    session.claude.clear_error(ClaudeTask::Chat);
+    // An answer still on its way would start the new chat with a reply to nothing.
+    let answering: Vec<TaskId> =
+        session.tasks.values().filter(|task| task.outcome.is_none() && task.kind == TaskKind::Claude(ClaudeTask::Chat)).map(|task| task.id).collect();
+    for id in answering {
+        session.cancel_task(id);
+    }
     Ok(Value::Null)
 }
 
@@ -609,7 +632,9 @@ pub(crate) fn apply(session: &mut Session, _id: TaskId, output: TaskOutput) -> V
             value
         }
         TaskOutput::ChatReply(text) => {
-            state.chat.push(ChatMessage { role: "assistant".into(), text: text.clone() });
+            if !state.chat.is_empty() {
+                state.chat.push(ChatMessage { role: "assistant".into(), text: text.clone() });
+            }
             json!({ "reply": text })
         }
         TaskOutput::DirectorDone { report } => {

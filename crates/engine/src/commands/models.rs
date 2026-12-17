@@ -145,23 +145,32 @@ fn refresh_models(session: &mut Session, _: &Value) -> Result<Value, CommandErro
     let id = session.start_task(TaskKind::Catalog, "Loading models", move |_| {
         let images = api.models(ModelList::Images).map_err(|error| error.to_string())?;
         // Video models need gems; a failure there should not cost the image catalog.
-        let videos = api.models(ModelList::Videos).unwrap_or_default();
-        let categories = api.model_categories().unwrap_or_default();
+        let videos = api.models(ModelList::Videos).ok();
+        let categories = api.model_categories().ok();
         Ok(TaskOutput::Catalog { images, videos, categories })
     });
     Ok(json!({ "task": id }))
 }
 
-pub(crate) fn catalog_loaded(session: &mut Session, images: Vec<Model>, videos: Vec<Model>, categories: Vec<Category>) -> Value {
+pub(crate) fn catalog_loaded(session: &mut Session, images: Vec<Model>, videos: Option<Vec<Model>>, categories: Option<Vec<Category>>) -> Value {
     let mut models = images;
+    let complete = videos.is_some();
+    // What could not be listed this time stays as it was.
+    let videos = videos.unwrap_or_else(|| session.catalog.models.iter().filter(|model| model.kind() == ModelKind::Video).cloned().collect());
     for video in videos {
         if !models.iter().any(|model| model.id == video.id) {
             models.push(video);
         }
     }
     session.catalog.models = models;
-    session.catalog.categories = categories;
-    session.catalog.fetched_at = now_millis();
+    if let Some(categories) = categories {
+        session.catalog.categories = categories;
+    }
+    // A list without the video models (a hiccup) is of use, but not up to date: it is asked for
+    // again at the next occasion.
+    if complete {
+        session.catalog.fetched_at = now_millis();
+    }
     // A fresh listing is the moment to try models again that were "not found" before.
     session.catalog.limits.unavailable.clear();
     session.save_catalog();

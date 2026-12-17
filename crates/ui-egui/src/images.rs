@@ -1,6 +1,8 @@
 //! Textures for library thumbnails, full-size previews and web images (model previews, the
 //! cloud gallery). Decoding and downloading happen on worker threads; the newest request is
 //! served first (what the user scrolled to), and the least recently used textures are dropped.
+//! Downloads have workers of their own: a file server that hangs must not keep the pictures on
+//! this computer from showing. A web image that failed is asked for again after a while.
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
@@ -8,6 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use egui::{ColorImage, TextureHandle, TextureOptions};
 use superimage_api::Api;
@@ -16,6 +19,11 @@ use superimage_library::{DiskCache, Library, Rgba, decode_rgba};
 
 /// Decoding threads.
 const WORKERS: usize = 4;
+/// Downloading threads.
+const FETCHERS: usize = 6;
+/// The waits before a web image that failed is tried again while it is on show; the last one
+/// repeats.
+const RETRY_AFTER: [Duration; 3] = [Duration::from_secs(20), Duration::from_secs(60), Duration::from_secs(300)];
 /// Textures kept before the least recently used are dropped.
 const CAPACITY: usize = 500;
 /// Texture memory kept (RGBA bytes): a full-size preview is 16 MB, a thumbnail ~0.6 MB, so a
@@ -51,6 +59,17 @@ enum Slot {
     Failed,
 }
 
+/// What a worker says about a request.
+enum Outcome {
+    Loaded(ColorImage),
+    Failed(String),
+    /// Given up unserved, for newer ones (asked again if it comes back into view).
+    Dropped,
+}
+
+type Results = Sender<(ImageKey, Outcome)>;
+type SharedQueue = Arc<(Mutex<Queue>, Condvar)>;
+
 struct Request {
     key: ImageKey,
     url: Option<String>,
@@ -67,22 +86,34 @@ pub struct ImageCache {
     /// RGBA bytes of the ready textures.
     bytes: usize,
     recent: VecDeque<ImageKey>,
-    queue: Arc<(Mutex<Queue>, Condvar)>,
-    results: Receiver<(ImageKey, Result<ColorImage, String>)>,
+    /// Web images that failed: when to try again, and how often that was tried.
+    retries: HashMap<ImageKey, (Instant, usize)>,
+    queue: SharedQueue,
+    /// Web images that are not in the cache on disk.
+    downloads: SharedQueue,
+    results: Receiver<(ImageKey, Outcome)>,
 }
 
 impl ImageCache {
     pub fn new(library: Arc<Library>, api: Arc<dyn Api>, cache_dir: PathBuf, ctx: egui::Context) -> Self {
-        let queue: Arc<(Mutex<Queue>, Condvar)> = Arc::default();
+        let (queue, downloads) = (SharedQueue::default(), SharedQueue::default());
         let (sender, results) = channel();
         // The cache of web images is capped by its size on disk (Settings → Library).
         let cache = DiskCache::at(&cache_dir);
-        for index in 0..WORKERS {
-            let worker = Worker { library: library.clone(), api: api.clone(), cache: cache.clone(), sender: sender.clone(), ctx: ctx.clone() };
-            let queue = queue.clone();
+        for index in 0..WORKERS + FETCHERS {
+            let worker = Worker {
+                library: library.clone(),
+                api: api.clone(),
+                cache: cache.clone(),
+                downloads: downloads.clone(),
+                fetches: index >= WORKERS,
+                sender: sender.clone(),
+                ctx: ctx.clone(),
+            };
+            let queue = if worker.fetches { downloads.clone() } else { queue.clone() };
             let _ = std::thread::Builder::new().name(format!("superimage-images-{index}")).spawn(move || worker.run(&queue));
         }
-        Self { slots: HashMap::new(), bytes: 0, recent: VecDeque::new(), queue, results }
+        Self { slots: HashMap::new(), bytes: 0, recent: VecDeque::new(), retries: HashMap::new(), queue, downloads, results }
     }
 
     /// The texture, if loaded; otherwise asks for it and returns `None` for now.
@@ -109,19 +140,7 @@ impl ImageCache {
 
     /// A web image by URL.
     pub fn web(&mut self, url: &str) -> Option<TextureHandle> {
-        if !url.starts_with("https://") {
-            return None;
-        }
-        let key = ImageKey::Web(hash(url));
-        self.touch(key);
-        match self.slots.get(&key) {
-            Some(Slot::Ready(texture)) => Some(texture.clone()),
-            Some(_) => None,
-            None => {
-                self.request(key, Some(url.to_owned()));
-                None
-            }
-        }
+        self.web_keyed(url, ImageKey::Web)
     }
 
     /// The blurred backdrop of a library picture (the large view's background).
@@ -145,17 +164,25 @@ impl ImageCache {
         }
         let key = key(hash(url));
         self.touch(key);
+        let due = self.retries.get(&key).is_none_or(|(at, _)| Instant::now() >= *at);
         match self.slots.get(&key) {
             Some(Slot::Ready(texture)) => Some(texture.clone()),
-            Some(_) => None,
-            None => {
+            Some(Slot::Loading) => None,
+            Some(Slot::Failed) if !due => None,
+            Some(Slot::Failed) | None => {
                 self.request(key, Some(url.to_owned()));
                 None
             }
         }
     }
 
-    /// Whether loading this key failed (shown as a placeholder, not retried).
+    /// Whether a web image is not to be had (for now: a failed one is tried again later).
+    pub fn web_failed(&self, url: &str) -> bool {
+        !url.starts_with("https://") || self.failed(ImageKey::Web(hash(url)))
+    }
+
+    /// Whether loading this key failed (shown as a placeholder; a library picture is not tried
+    /// again until something about it changes).
     pub fn failed(&self, key: ImageKey) -> bool {
         matches!(self.slots.get(&key), Some(Slot::Failed))
     }
@@ -180,15 +207,27 @@ impl ImageCache {
 
     /// Takes finished decodes and turns them into textures. Call once per frame.
     pub fn pump(&mut self, ctx: &egui::Context) {
-        while let Ok((key, result)) = self.results.try_recv() {
-            let slot = match result {
-                Ok(image) => {
+        while let Ok((key, outcome)) = self.results.try_recv() {
+            let slot = match outcome {
+                Outcome::Dropped => {
+                    self.slots.remove(&key);
+                    continue;
+                }
+                Outcome::Loaded(image) => {
+                    self.retries.remove(&key);
                     let texture = ctx.load_texture(format!("{key:?}"), image, TextureOptions::LINEAR);
                     self.bytes += texture_bytes(&texture);
                     Slot::Ready(texture)
                 }
-                Err(error) => {
+                Outcome::Failed(error) => {
                     log::debug!("image {key:?} failed: {error}");
+                    if matches!(key, ImageKey::Web(_) | ImageKey::WebFull(_) | ImageKey::WebBackdrop(_)) {
+                        let tries = self.retries.get(&key).map_or(0, |(_, tries)| *tries);
+                        let wait = RETRY_AFTER[tries.min(RETRY_AFTER.len() - 1)];
+                        self.retries.insert(key, (Instant::now() + wait, tries + 1));
+                        // An idle window looks again then.
+                        ctx.request_repaint_after(wait + Duration::from_millis(50));
+                    }
                     Slot::Failed
                 }
             };
@@ -223,28 +262,30 @@ impl ImageCache {
 
     fn request(&mut self, key: ImageKey, url: Option<String>) {
         self.slots.insert(key, Slot::Loading);
-        let (lock, wake) = &*self.queue;
-        let dropped: Vec<ImageKey> = match lock.lock() {
-            Ok(mut queue) => {
-                queue.stack.push(Request { key, url });
-                wake.notify_one();
-                let excess = queue.stack.len().saturating_sub(MAX_PENDING);
-                queue.stack.drain(..excess).map(|request| request.key).collect()
-            }
-            Err(_) => Vec::new(),
-        };
-        for key in dropped {
+        for key in push(&self.queue, Request { key, url }) {
             self.slots.remove(&key);
         }
     }
 }
 
+/// Puts a request on top; returns the oldest ones that had to make room.
+fn push(queue: &SharedQueue, request: Request) -> Vec<ImageKey> {
+    let (lock, wake) = &**queue;
+    let Ok(mut queue) = lock.lock() else { return Vec::new() };
+    queue.stack.push(request);
+    wake.notify_one();
+    let excess = queue.stack.len().saturating_sub(MAX_PENDING);
+    queue.stack.drain(..excess).map(|request| request.key).collect()
+}
+
 impl Drop for ImageCache {
     fn drop(&mut self) {
-        let (lock, wake) = &*self.queue;
-        if let Ok(mut queue) = lock.lock() {
-            queue.stop = true;
-            wake.notify_all();
+        for queue in [&self.queue, &self.downloads] {
+            let (lock, wake) = &**queue;
+            if let Ok(mut queue) = lock.lock() {
+                queue.stop = true;
+                wake.notify_all();
+            }
         }
     }
 }
@@ -270,12 +311,20 @@ fn backdrop(rgba: Rgba) -> Result<ColorImage, String> {
     Ok(crate::fx::lightbox::backdrop_image(&image))
 }
 
+fn cache_name(key: u64) -> String {
+    format!("web/{key:016x}")
+}
+
 struct Worker {
     library: Arc<Library>,
     api: Arc<dyn Api>,
     /// `<data>/cache`; web images are its `web/` files.
     cache: Arc<DiskCache>,
-    sender: Sender<(ImageKey, Result<ColorImage, String>)>,
+    /// Where a decoding worker hands on what has to be downloaded first.
+    downloads: SharedQueue,
+    /// Whether this worker downloads.
+    fetches: bool,
+    sender: Results,
     ctx: egui::Context,
 }
 
@@ -299,9 +348,17 @@ impl Worker {
                     };
                 }
             };
+            if !self.fetches && request.url.is_some() && !self.cached(request.key) {
+                for key in push(&self.downloads, request) {
+                    if self.sender.send((key, Outcome::Dropped)).is_err() {
+                        return;
+                    }
+                }
+                continue;
+            }
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.load(&request))).unwrap_or_else(|_| Err("decoder stopped".into()));
-            if self.sender.send((request.key, result)).is_err() {
+            if self.sender.send((request.key, result.map_or_else(Outcome::Failed, Outcome::Loaded))).is_err() {
                 return;
             }
             self.ctx.request_repaint();
@@ -331,11 +388,19 @@ impl Worker {
         }
     }
 
+    /// Whether a web image is in the download cache.
+    fn cached(&self, key: ImageKey) -> bool {
+        match key {
+            ImageKey::Web(key) | ImageKey::WebFull(key) | ImageKey::WebBackdrop(key) => self.cache.contains(&cache_name(key)),
+            _ => true,
+        }
+    }
+
     /// A web image's bytes from the download cache, downloading it the first time. Every key of
     /// one URL shares the cached file; the cache evicts the files used longest ago when full.
     fn web_bytes(&self, key: u64, request: &Request) -> Result<Vec<u8>, String> {
         let url = request.url.as_deref().ok_or("no url")?;
-        let name = format!("web/{key:016x}");
+        let name = cache_name(key);
         if let Some(bytes) = self.cache.read(&name) {
             return Ok(bytes);
         }

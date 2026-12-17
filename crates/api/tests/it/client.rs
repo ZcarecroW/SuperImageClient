@@ -12,10 +12,14 @@ use crate::server::{Reply, Server, serve};
 const KEY: &str = "sk-testkey0000000000000000000000000";
 
 fn api_for(server: &Server) -> HttpApi {
+    patient_api(server, Duration::from_secs(5))
+}
+
+fn patient_api(server: &Server, timeout: Duration) -> HttpApi {
     let api = HttpApi::new(ApiConfig {
         base_url: format!("{}/v1/", server.origin),
         user_agent: "SuperImageTests/1".into(),
-        timeout: Duration::from_secs(5),
+        timeout,
         allow_insecure_downloads: true,
     });
     api.set_key(Some(format!("  {KEY}\n")));
@@ -222,4 +226,38 @@ fn downloads_accept_only_https_from_public_hosts() {
     }
     // No key is needed to download, but every API call needs one.
     assert_eq!(api.account().unwrap_err(), ApiError::NoKey);
+}
+
+#[test]
+fn a_server_that_falls_silent_is_given_up_on_and_a_slow_one_is_not() {
+    let pause = Duration::from_millis(300);
+    let server = serve(vec![
+        // Longer than the timeout in all, but something arrives all the time.
+        Reply::raw(200, vec![7u8; 60_000]).drip(6, pause),
+        // Two tries, both silent in the middle of the file.
+        Reply::raw(200, vec![7u8; 60_000]).drip(2, Duration::from_secs(20)),
+    ]);
+    let api = patient_api(&server, Duration::from_secs(1));
+    assert_eq!(api.download(&format!("{}/slow.png", server.origin), 1 << 20).unwrap().len(), 60_000);
+    let started = Instant::now();
+    let error = api.download(&format!("{}/silent.png", server.origin), 1 << 20).unwrap_err();
+    assert!(error.is_outage(), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(8), "gave up after {:?}", started.elapsed());
+}
+
+#[test]
+fn a_write_waits_longer_than_a_read_and_health_follows_the_last_answer() {
+    let late = Duration::from_millis(1500);
+    let submitted = || Reply::json(200, json!({"batchId": "b"}));
+    let server = serve(vec![submitted().late(late), submitted().late(Duration::from_secs(6)), Reply::json(404, error("NOT_FOUND", "gone"))]);
+    let api = patient_api(&server, Duration::from_secs(1));
+    assert_eq!(api.health(), superimage_api::Health::default(), "nothing known is not an outage");
+    assert!(api.generate(&request()).is_ok(), "an answer after {late:?} is still taken: giving up leaves open who paid");
+    let error = api.generate(&request()).unwrap_err();
+    assert!(matches!(error, ApiError::NoAnswer(_)), "{error:?}");
+    assert!(api.health().outage.is_some_and(|outage| outage.error == error.to_string()));
+    // The scripted server answers one connection at a time: let the late one finish.
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(api.image(&RemoteId::from("i")).is_err());
+    assert_eq!(api.health().outage, None, "a refusal is an answer too");
 }

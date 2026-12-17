@@ -34,6 +34,8 @@ const MAX_TOASTS: usize = 4;
 const APPEARANCE_PAD: f32 = 2.0;
 /// How often the balance is refreshed while the window is open.
 const ACCOUNT_REFRESH: Duration = Duration::from_secs(300);
+/// A request that waits this long is worth a word (most answers take well under two seconds).
+const SLOW_ANSWER: Duration = Duration::from_secs(8);
 
 /// The pages of the app, in rail order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +260,8 @@ pub struct App {
     control: Option<Receiver<ControlRequest>>,
     focused: bool,
     last_account_refresh: Option<Instant>,
+    /// Supermachine was not answering in the last frame.
+    was_down: bool,
     started: bool,
     frames: FrameStats,
 }
@@ -306,6 +310,7 @@ impl App {
             frames: FrameStats::default(),
             focused: true,
             last_account_refresh: None,
+            was_down: false,
             started: false,
         }
     }
@@ -404,6 +409,16 @@ impl App {
             self.last_account_refresh = Some(Instant::now());
             let _ = self.session.execute(c::ACCOUNT_REFRESH, &Value::Null);
         }
+        // Supermachine is back: what could not be loaded meanwhile is loaded now.
+        let down = self.session.health().outage.is_some();
+        if self.was_down && !down && self.session.has_key() {
+            let _ = self.session.execute(c::ACCOUNT_REFRESH, &Value::Null);
+            self.last_account_refresh = Some(Instant::now());
+            if self.session.catalog_is_stale() {
+                let _ = self.session.execute(c::MODELS_REFRESH, &Value::Null);
+            }
+        }
+        self.was_down = down;
         // Running jobs and tasks animate; keep frames coming while something is in flight.
         let (pending, _) = self.session.queue_summary();
         if pending > 0 || self.session.tasks().any(|task| task.outcome.is_none()) {
@@ -438,7 +453,7 @@ impl App {
     fn serve_control(&mut self, ctx: &egui::Context) {
         let Some(receiver) = &self.control else { return };
         let requests: Vec<ControlRequest> = receiver.try_iter().collect();
-        for request in requests {
+        for request in requests.into_iter().filter(|request| !request.expired()) {
             let reply = self.control_request(ctx, &request.method, &request.params);
             let _ = request.reply.send(reply);
         }
@@ -681,6 +696,7 @@ impl App {
                 }
                 ui.add_space(t.space.section);
                 self.balance(ui, t);
+                self.connection(ui, t);
             });
         });
     }
@@ -714,6 +730,28 @@ impl App {
         });
     }
 
+    /// A badge while Supermachine does not answer, or takes unusually long: what waits then waits
+    /// for it, the app itself goes on.
+    fn connection(&mut self, ui: &mut Ui, t: &Tokens) {
+        let health = self.session.health();
+        let (text, help) = if let Some(outage) = health.outage {
+            let help = format!("{}. The app asks again by itself; what is on this computer works as usual.", outage.error.trim_end_matches('.'));
+            ("Supermachine not answering".to_owned(), help)
+        } else if let Some(waiting) = health.waiting.filter(|waiting| *waiting >= SLOW_ANSWER) {
+            let help = "A request is taking longer than usual. The app goes on meanwhile, and gives up on the request by itself if no answer comes.";
+            (format!("Supermachine is slow · {} s", waiting.as_secs()), help.to_owned())
+        } else {
+            return;
+        };
+        ui.add_space(t.space.item);
+        let response = widgets::badge(ui, &text, t.status.warn.fg).on_hover_text(help).on_hover_cursor(egui::CursorIcon::PointingHand);
+        let button = ui.interact(response.rect, response.id.with("open-queue"), egui::Sense::click());
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{text}: open the queue")));
+        if button.clicked() {
+            self.go(Page::Queue);
+        }
+    }
+
     /// Credits, gems and the account, in the title bar.
     fn balance(&mut self, ui: &mut Ui, t: &Tokens) {
         // A key from SUPERIMAGE_API_KEY works without a profile: name the account after it.
@@ -742,7 +780,9 @@ impl App {
                 ));
             }
             (None, Some(_)) => {
-                if let Some(error) = self.session.account_error().map(str::to_owned) {
+                if self.session.health().outage.is_some() {
+                    // Nothing is wrong with the account: the badge beside says what is.
+                } else if let Some(error) = self.session.account_error().map(str::to_owned) {
                     // The badge leads to where the key can be fixed.
                     let badge = widgets::badge(ui, "Account error", t.status.bad.fg);
                     let response = ui

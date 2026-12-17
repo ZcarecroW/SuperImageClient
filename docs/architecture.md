@@ -21,14 +21,28 @@ commands that every front end uses.
 - **Session** (`crates/engine`) owns the undoable workspace (the Create form, presets, snippets,
   wildcard lists), the selection, settings, the model catalog, the account, Claude's latest
   answers and the cloud listing. Commands change it; `pump()` applies what threads report.
-- **Queue runner**: one thread sends queued jobs within the write budget (10/min) and the
-  parallel-jobs setting, polls running batches within the read budget (60/min), downloads the
-  results into the library, records spending, and delivers watch folder results (output folder,
-  file names, the original). Jobs persist in the library's cache table; after a restart,
-  waiting jobs are held until the user resumes.
+- **Queue runner** (`engine/src/runner.rs`): one thread decides, others wait for the network: one
+  sender at a time (in order, within the write budget of 10/min and the parallel-jobs setting)
+  and one thread per job that is checked (reads: 60/min). They download the results into the
+  library, record spending, and deliver watch folder results (output folder, file names, the
+  original). A call that hangs holds up its own job, never the others or the window.
+- **When Supermachine does not answer**: `api` gives up on silence, not on size (`timeout` for a
+  read's answer, three times that for a write, 30 s without a byte in a body), never repeats a
+  write without an answer (it may have been charged), and reports `health()`. During an outage
+  the runner sends and checks nothing; a probe asks after 5 s, then ever less often (at most every
+  minute). That time does not count against a job's time limit. The window shows it in the title
+  bar and on the Queue page. Closing never waits for the network: at most 3 s for a job that is
+  being sent (it is saved as "being sent" first, so a crash cannot pay twice).
+- **Who has the queue** (`engine/src/ownership.rs`): the window, the CLI and the MCP server can be
+  open on one library. A lock on `.superimage/queue.lock` decides which of them restores, saves
+  and runs the saved queue; only the window watches folders. A session without it keeps its own
+  jobs and hands unfinished ones over when it closes. Jobs persist in the library's cache table;
+  after a restart, waiting jobs are held until the user resumes. A job is only ever sent with
+  the key of the account it was made for.
 - **Watch folders** (`engine/src/watch.rs`): one thread owns the OS watchers (notify 9 through
   notify-debouncer-full; polling for network drives) and reports each new picture once, after
-  it settled (size stable, no writer, whole, header decodes). The runner keeps it in step with
+  it settled (size stable, no writer, whole, header decodes). What was seen in a folder that
+  cannot be read for a moment stays seen. The runner keeps it in step with
   the settings; `watch.rescan` lists the folders again when the window regains focus.
 - **Tasks**: one-off work (catalog refresh, account, cloud gallery, Claude calls, imports,
   exports) on its own thread, answered with a task id; the result lands in the session.

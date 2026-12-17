@@ -61,7 +61,7 @@ fn add(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let tool = tool(&p)?.ok_or_else(|| bad(WATCH_ADD, "tool", "upscale, removeBackground, instruct or fluxImg2Img"))?;
     let mut folder = WatchFolder { id: superimage_platform::random_id(), path, tool, added_at: now_millis(), ..WatchFolder::default() };
     apply(&p, &mut folder)?;
-    check(WATCH_ADD, &folder, &session.settings.watch_folders)?;
+    check(WATCH_ADD, &folder, &session.settings.watch_folders, true)?;
     let id = folder.id.clone();
     let mut all = session.settings.clone();
     all.watch_folders.push(folder);
@@ -87,7 +87,9 @@ fn update(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
         folder.tool = tool;
     }
     apply(&p, folder)?;
-    check(WATCH_UPDATE, folder, &others)?;
+    // A folder that is gone (a drive unplugged) can still be switched off or changed.
+    let look = folder.enabled && (p.get("path").is_some() || p.get("enabled").is_some());
+    check(WATCH_UPDATE, folder, &others, look)?;
     let answer = serde_json::to_value(&*folder).unwrap_or_default();
     session.set_settings(all);
     Ok(answer)
@@ -160,13 +162,13 @@ fn apply(p: &Params<'_>, folder: &mut WatchFolder) -> Result<(), CommandError> {
 
 /// Whether the folder can be watched as it is set: the folders exist (the output folder may be
 /// created), results never land where they would be picked up again, and a result has somewhere
-/// to go.
-fn check(command: &'static str, folder: &WatchFolder, others: &[WatchFolder]) -> Result<(), CommandError> {
+/// to go. `look`: whether the folder has to be there now.
+fn check(command: &'static str, folder: &WatchFolder, others: &[WatchFolder], look: bool) -> Result<(), CommandError> {
     let path = folder.path.trim();
     if path.is_empty() || !Path::new(path).is_absolute() {
         return Err(bad(command, "path", "the full path of a folder"));
     }
-    if !Path::new(path).is_dir() {
+    if look && !Path::new(path).is_dir() {
         return Err(CommandError::Failed(format!("{path} is not a folder.")));
     }
     if others.iter().any(|other| same(Path::new(path), Path::new(other.path.trim()))) {

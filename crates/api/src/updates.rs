@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::ApiError;
-use crate::http::{DOWNLOAD_TIMEOUT, UrlRules, build_agent, error_from_response, open_download, read_capped, transport_error};
+use crate::http::{UrlRules, build_agent, error_from_response, open_download, read_capped, transport_error};
 
 /// The checksum list every release carries, one `<sha256 hex>  <file name>` line per artifact.
 pub const CHECKSUMS_FILE: &str = "SHA256SUMS.txt";
@@ -223,7 +223,7 @@ pub fn download_verified(release: &Release, asset_name: &str, dest_dir: &Path, u
     let asset = release_asset(release, asset_name, &prefix)?;
     let sums_asset = release_asset(release, CHECKSUMS_FILE, &prefix)?;
 
-    let agent = build_agent(user_agent, DOWNLOAD_TIMEOUT);
+    let agent = build_agent(user_agent, CHECK_TIMEOUT);
     let rules = UrlRules { allow_insecure: false, host_allowed: &is_github_host };
     let sums = read_capped(open_download(&agent, &sums_asset.url, &rules)?, MAX_SUMS_BYTES)?;
     let sums = String::from_utf8_lossy(&sums);

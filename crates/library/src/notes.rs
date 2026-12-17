@@ -149,6 +149,19 @@ impl Library {
         Ok(conn.query_row("SELECT value, stored_at FROM cache WHERE key = ?1", [key], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
     }
 
+    /// The entries whose key starts with `prefix` (key, value), oldest first.
+    pub fn cache_list(&self, prefix: &str) -> Result<Vec<(String, String)>, LibraryError> {
+        let conn = self.lock();
+        let mut statement = conn.prepare_cached("SELECT key, value FROM cache WHERE substr(key, 1, length(?1)) = ?1 ORDER BY stored_at, key")?;
+        let rows = statement.query_map([prefix], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn cache_remove(&self, key: &str) -> Result<(), LibraryError> {
+        self.lock().execute("DELETE FROM cache WHERE key = ?1", [key])?;
+        Ok(())
+    }
+
     pub fn cache_put(&self, key: &str, value: &str) -> Result<(), LibraryError> {
         self.lock().execute(
             "INSERT INTO cache (key, value, stored_at) VALUES (?1, ?2, ?3)

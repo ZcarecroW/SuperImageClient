@@ -142,6 +142,7 @@ fn services(api: Arc<MockApi>) -> Services {
         cli_exe: None,
         persist: false,
         background: false,
+        role: superimage_engine::Role::App,
     }
 }
 
@@ -175,6 +176,7 @@ pub fn with_usage_history(images: usize) -> Session {
         cli_exe: None,
         persist: false,
         background: false,
+        role: superimage_engine::Role::App,
     };
     let mut session = Session::open(services);
     session.execute(c::PROFILE_ADD, &json!({"name": "Test", "key": "sk-test-123456"})).unwrap();

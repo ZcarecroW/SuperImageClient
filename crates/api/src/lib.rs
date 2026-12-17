@@ -48,6 +48,26 @@ pub struct RateStatus {
     pub writes: RateBudget,
 }
 
+/// How Supermachine is doing, judged by the calls this app made (file downloads do not count:
+/// they come from another server).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Health {
+    /// Set while the last call got no usable answer.
+    pub outage: Option<Outage>,
+    /// How long the oldest call still under way has been waiting.
+    pub waiting: Option<std::time::Duration>,
+}
+
+/// Supermachine is not answering.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Outage {
+    /// Unix ms of the first call that failed.
+    pub since: i64,
+    /// What the last one said, in words for the user.
+    pub error: String,
+}
+
 /// Which models `models` lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModelList {
@@ -74,6 +94,14 @@ pub trait Api: Send + Sync {
     fn has_key(&self) -> bool;
     /// The rate-limit budgets as the last responses reported them.
     fn rate_status(&self) -> RateStatus;
+    /// Whether Supermachine answers at the moment (always, for a simulated one).
+    fn health(&self) -> Health {
+        Health::default()
+    }
+    /// Asks Supermachine for a sign of life: one free read, no retries.
+    fn probe(&self) -> Result<(), ApiError> {
+        self.account().map(drop)
+    }
 
     fn account(&self) -> Result<Account, ApiError>;
     /// The account `key` belongs to, asked with that key instead of the current one: whether

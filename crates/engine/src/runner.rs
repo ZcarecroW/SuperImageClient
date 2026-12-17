@@ -1,11 +1,18 @@
-//! The queue runner: one background thread that sends queued jobs (within the write budget and
-//! the parallel-jobs setting), polls running batches, downloads results into the library (and
-//! where a watch folder says), and keeps the watch folders' watcher (`watch.rs`) in step with the
-//! settings. It never holds the queue lock during a network call.
+//! The queue runner: a background thread that decides what is due and hands it to short-lived
+//! worker threads, so a call that hangs holds up nothing but itself:
+//!
+//! - one sender at a time, which sends the queued jobs in order (within the write budget and the
+//!   parallel-jobs setting);
+//! - one thread per running job that is checked: it asks for the batch and downloads the results
+//!   into the library (and where a watch folder says).
+//!
+//! While Supermachine does not answer ([`superimage_api::Health`]) nothing paid is sent; a free
+//! call asks now and then whether it is back. The runner also keeps the watch folders' watcher
+//! (`watch.rs`) in step with the settings. Nobody holds the queue lock during a network call.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -28,10 +35,25 @@ use crate::watch::Delivery;
 const EXISTING_KEY: &str = "chainedExisting";
 /// Largest input image read from disk for a request.
 const MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
+/// Pictures of a batch asked for at once. A batch that was continued holds older ones too.
+const BATCH_PAGE: u32 = 100;
 /// Submission attempts for errors worth retrying.
 const MAX_ATTEMPTS: u32 = 3;
 /// Finished jobs kept in the persisted queue.
 const KEEP_FINISHED: usize = 300;
+/// Running jobs checked (and downloaded) at the same time.
+const MAX_CHECKS: usize = 12;
+/// The first wait before Supermachine is asked whether it is back; each further one doubles.
+const FIRST_PROBE_MS: i64 = 5_000;
+const MAX_PROBE_MS: i64 = 60_000;
+/// Wait this long before a result that could not be downloaded is tried again.
+const DOWNLOAD_RETRY_MS: i64 = 10_000;
+/// How long closing waits for a job that is being sent (its answer says what was paid for), and
+/// for anything else (which goes on at the next start).
+const CLOSE_WAIT_SENDING: Duration = Duration::from_secs(3);
+const CLOSE_WAIT: Duration = Duration::from_millis(500);
+/// Said about a job whose request got no usable answer.
+const MAYBE_CHARGED: &str = "It may still have been charged: check the cloud gallery before you retry.";
 
 /// The queue, shared by the session (which adds, cancels and reads) and the runner.
 #[derive(Default)]
@@ -41,6 +63,10 @@ pub(crate) struct QueueState {
     pub paused: bool,
     next_poll: HashMap<JobId, i64>,
     retry_at: HashMap<JobId, i64>,
+    /// Jobs a worker thread checks right now.
+    checking: HashSet<JobId>,
+    /// A worker thread sends jobs right now.
+    sending: bool,
     pub dirty: bool,
 }
 
@@ -87,8 +113,29 @@ impl QueueState {
     /// Takes jobs saved by an earlier run. Jobs that were being sent are marked failed (the API
     /// may or may not have accepted them); queued ones are held until the user resumes.
     pub fn restore(&mut self, mut jobs: Vec<Job>) -> usize {
+        let held = Self::settle(&mut jobs);
+        self.next_id = jobs.iter().map(|job| job.id.0).max().unwrap_or(0) + 1;
+        self.jobs = jobs;
+        if held > 0 {
+            self.paused = true;
+        }
+        held
+    }
+
+    /// Takes over jobs of another session, after the ones that are here (with ids of their own).
+    /// Returns how many are held; the queue itself goes on.
+    pub fn adopt(&mut self, mut jobs: Vec<Job>) -> usize {
+        let held = Self::settle(&mut jobs);
+        for job in jobs {
+            self.push(job);
+        }
+        held
+    }
+
+    /// What became of jobs whose session is gone; returns how many are held.
+    fn settle(jobs: &mut [Job]) -> usize {
         let mut held = 0;
-        for job in &mut jobs {
+        for job in jobs {
             job.state = match std::mem::take(&mut job.state) {
                 JobState::Submitting => JobState::Failed {
                     error: "The app closed while this job was being sent. Check the cloud gallery before sending it again.".into(),
@@ -101,11 +148,6 @@ impl QueueState {
                 other => other,
             };
         }
-        self.next_id = jobs.iter().map(|job| job.id.0).max().unwrap_or(0) + 1;
-        self.jobs = jobs;
-        if held > 0 {
-            self.paused = true;
-        }
         held
     }
 }
@@ -116,6 +158,8 @@ pub(crate) struct RunnerConfig {
     pub generation: GenerationSettings,
     pub embed_metadata: bool,
     pub profile_id: String,
+    /// Every account there is: a job of one that was removed cannot go on.
+    pub profiles: Vec<String>,
     pub watch_folders: Vec<WatchFolder>,
     /// Poll without waiting between checks (tests that step the runner by hand).
     pub poll_now: bool,
@@ -123,9 +167,19 @@ pub(crate) struct RunnerConfig {
     pub cloud_folder: String,
 }
 
+impl RunnerConfig {
+    /// Whether `job` belongs to the account in use: no other account's key can send it (that
+    /// account would pay) or ask for its results.
+    pub fn serves(&self, job: &Job) -> bool {
+        job.profile_id.is_empty() || self.profile_id.is_empty() || job.profile_id == self.profile_id
+    }
+}
+
 pub(crate) struct Shared {
     pub queue: Mutex<QueueState>,
     pub config: Mutex<RunnerConfig>,
+    /// Whether this session looks after the saved queue (`crate::ownership`).
+    pub owns_queue: AtomicBool,
     signal: Mutex<bool>,
     wake: Condvar,
     pub stop: AtomicBool,
@@ -135,6 +189,10 @@ pub(crate) struct Shared {
     rescan: AtomicBool,
     /// The app's cloud folder for new pictures, as found or created.
     pub cloud_folder: crate::cloud_folder::FolderCache,
+    /// Unix ms when Supermachine came back last: jobs get their time again from there.
+    recovered_at: AtomicI64,
+    /// One writer of the saved queue at a time, so an older copy never replaces a newer one.
+    saving: Mutex<()>,
 }
 
 impl Shared {
@@ -142,12 +200,24 @@ impl Shared {
         Self {
             queue: Mutex::new(QueueState::default()),
             config: Mutex::new(RunnerConfig::default()),
+            owns_queue: AtomicBool::new(false),
             signal: Mutex::new(false),
             wake: Condvar::new(),
             stop: AtomicBool::new(false),
             waker: Arc::new(Mutex::new(None)),
             rescan: AtomicBool::new(false),
             cloud_folder: Default::default(),
+            recovered_at: AtomicI64::new(0),
+            saving: Mutex::new(()),
+        }
+    }
+
+    /// Lets an idle window look at what changed.
+    fn wake_window(&self) {
+        if let Ok(waker) = self.waker.lock()
+            && let Some(wake) = waker.as_ref()
+        {
+            wake();
         }
     }
 
@@ -210,90 +280,289 @@ struct Item {
     folder_id: Option<RemoteId>,
 }
 
-pub(crate) struct Runner {
+/// Does the work on one job at a time; every worker thread shares one.
+pub(crate) struct Worker {
     pub shared: Arc<Shared>,
     pub api: Arc<dyn Api>,
     pub library: Arc<Library>,
     pub events: Sender<Event>,
-    /// Finds new pictures in the watch folders (started on the first tick).
-    watcher: Option<crate::watch::Watcher>,
     /// The next `{n}` per output folder of the watch folders.
     watch_numbers: Mutex<HashMap<PathBuf, usize>>,
+    /// Results already saved into a watch folder's output folder by a check that could not
+    /// fetch them all, so the next one does not save them twice.
+    delivered: Mutex<HashMap<JobId, HashMap<RemoteId, PathBuf>>>,
+}
+
+pub(crate) struct Runner {
+    worker: Arc<Worker>,
+    /// Finds new pictures in the watch folders (started on the first tick).
+    watcher: Option<crate::watch::Watcher>,
     /// Unix ms when this runner started: pictures that appear in watch folders later are new.
     started_at: i64,
+    /// While Supermachine is down: when to ask next, and the wait before that.
+    next_probe: Option<(i64, i64)>,
+    probing: Arc<AtomicBool>,
+}
+
+/// Runs its closure when a worker thread ends, however it ends.
+struct OnEnd<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for OnEnd<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 impl Runner {
     pub fn new(shared: Arc<Shared>, api: Arc<dyn Api>, library: Arc<Library>, events: Sender<Event>) -> Self {
-        Self { shared, api, library, events, watcher: None, watch_numbers: Mutex::new(HashMap::new()), started_at: now_millis() }
+        let worker = Worker { shared, api, library, events, watch_numbers: Mutex::default(), delivered: Mutex::default() };
+        Self { worker: Arc::new(worker), watcher: None, started_at: now_millis(), next_probe: None, probing: Arc::default() }
+    }
+
+    /// What the session needs to save the queue and to wait for the workers when it closes.
+    pub fn worker(&self) -> Arc<Worker> {
+        self.worker.clone()
     }
 
     /// Runs on its own thread until the session stops it.
-    pub fn spawn(mut self) -> Option<std::thread::JoinHandle<()>> {
-        std::thread::Builder::new()
-            .name("superimage-queue".into())
-            .spawn(move || {
-                while !self.shared.stop.load(Ordering::Relaxed) {
-                    let busy = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.tick())).unwrap_or_else(|_| {
-                        log::error!("the queue runner recovered from an internal error");
-                        false
-                    });
-                    self.shared.sleep(Duration::from_millis(if busy { 150 } else { 700 }));
-                }
-            })
-            .ok()
+    pub fn spawn(mut self) {
+        let spawned = std::thread::Builder::new().name("superimage-queue".into()).spawn(move || {
+            while !self.worker.stopping() {
+                let busy = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.tick())).unwrap_or_else(|_| {
+                    log::error!("the queue runner recovered from an internal error");
+                    false
+                });
+                self.worker.shared.sleep(Duration::from_millis(if busy { 150 } else { 700 }));
+            }
+        });
+        if let Err(error) = spawned {
+            log::error!("the queue runner could not start: {error}");
+        }
     }
 
-    /// One round of work. Returns whether anything happened (tests call this directly).
+    /// One round of work. Returns whether anything happened. A runner stepped by hand (tests)
+    /// does the work itself instead of handing it to threads.
     pub fn tick(&mut self) -> bool {
         let now = now_millis();
-        let config = self.shared.config();
-        let mut busy = false;
-        while let Some(job) = self.next_to_submit(&config, now) {
-            busy = true;
-            self.submit(job, &config);
+        let config = self.worker.shared.config();
+        let mut busy = self.worker.drop_orphans(&config);
+        let down = self.watch_health(now);
+        if config.poll_now {
+            while let Some(job) = self.worker.next_to_submit(&config, now) {
+                busy = true;
+                self.worker.submit(job, &config);
+            }
+        } else {
+            busy |= self.start_sender(&config, now);
         }
-        let due: Vec<Job> = {
-            let queue = self.shared.queue();
-            queue
-                .jobs
-                .iter()
-                .filter(|job| matches!(job.state, JobState::Running { .. }) && queue.next_poll.get(&job.id).is_none_or(|at| *at <= now))
-                .cloned()
-                .collect()
-        };
-        for job in due {
-            busy = true;
-            self.poll(job, &config);
+        // While Supermachine is down only the probe asks: checks would pile up waiting.
+        if !down {
+            for job in self.worker.due_for_check(&config, now) {
+                busy = true;
+                if config.poll_now {
+                    self.worker.check(job, &config);
+                } else {
+                    self.start_check(job, config.clone());
+                }
+            }
         }
         // The watch folders: a thread of their own, or listed on every step of a runner stepped by
         // hand (tests).
+        let shared = &self.worker.shared;
         let watcher = self
             .watcher
-            .get_or_insert_with(|| crate::watch::Watcher::new(self.events.clone(), !config.poll_now, self.shared.waker.clone(), self.started_at));
+            .get_or_insert_with(|| crate::watch::Watcher::new(self.worker.events.clone(), !config.poll_now, shared.waker.clone(), self.started_at));
         watcher.sync(&config.watch_folders);
-        if self.shared.rescan.swap(false, Ordering::Relaxed) {
+        if shared.rescan.swap(false, Ordering::Relaxed) {
             watcher.rescan();
         }
         busy |= watcher.step();
-        self.persist();
+        self.worker.persist();
         busy
     }
 
+    /// Whether Supermachine is down; asks it now and then whether it is back.
+    fn watch_health(&mut self, now: i64) -> bool {
+        let shared = &self.worker.shared;
+        if self.worker.api.health().outage.is_none() {
+            if self.next_probe.take().is_some() {
+                shared.recovered_at.store(now, Ordering::Relaxed);
+                shared.wake_window();
+            }
+            return false;
+        }
+        if self.next_probe.is_none() {
+            shared.wake_window();
+        }
+        let (at, wait) = *self.next_probe.get_or_insert((now + FIRST_PROBE_MS, FIRST_PROBE_MS));
+        if now >= at && !self.probing.swap(true, Ordering::Relaxed) {
+            let wait = (wait * 2).min(MAX_PROBE_MS);
+            self.next_probe = Some((now + wait, wait));
+            let (worker, probing) = (self.worker.clone(), self.probing.clone());
+            let spawned = std::thread::Builder::new().name("superimage-probe".into()).spawn(move || {
+                let _end = OnEnd(|| probing.store(false, Ordering::Relaxed));
+                if let Err(error) = worker.api.probe() {
+                    log::debug!("asked whether Supermachine is back: {error}");
+                }
+                worker.shared.wake();
+            });
+            if spawned.is_err() {
+                self.probing.store(false, Ordering::Relaxed);
+            }
+        }
+        true
+    }
+
+    /// Starts the sender if there is something to send and none is at work. One at a time, in
+    /// order: a job that continues another one's batch must see what that one added.
+    fn start_sender(&self, config: &RunnerConfig, now: i64) -> bool {
+        let shared = &self.worker.shared;
+        if self.worker.next_to_submit(config, now).is_none() || std::mem::replace(&mut shared.queue().sending, true) {
+            return false;
+        }
+        let worker = self.worker.clone();
+        let spawned = std::thread::Builder::new().name("superimage-send".into()).spawn(move || {
+            let _end = OnEnd(|| {
+                worker.shared.queue().sending = false;
+                worker.shared.wake();
+            });
+            loop {
+                // As the settings and the account are now: the send before may have taken long.
+                let config = worker.shared.config();
+                let Some(job) = worker.next_to_submit(&config, now_millis()) else { break };
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.submit(job.clone(), &config))).is_err() {
+                    log::error!("sending {} stopped with an internal error", job.label);
+                    worker.finish(&job, JobState::Failed { error: format!("Sending stopped with an internal error. {MAYBE_CHARGED}") });
+                }
+                worker.persist();
+            }
+        });
+        if spawned.is_err() {
+            shared.queue().sending = false;
+            return false;
+        }
+        true
+    }
+
+    fn start_check(&self, job: Job, config: RunnerConfig) {
+        let id = job.id;
+        self.worker.shared.queue().checking.insert(id);
+        let worker = self.worker.clone();
+        let spawned = std::thread::Builder::new().name("superimage-check".into()).spawn(move || {
+            let _end = OnEnd(|| {
+                worker.shared.queue().checking.remove(&id);
+                worker.shared.wake();
+            });
+            if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.check(job.clone(), &config))).is_err() {
+                log::error!("checking {} stopped with an internal error", job.label);
+                let error = "Fetching the result stopped with an internal error. It may be in your cloud gallery.".to_owned();
+                worker.finish(&job, JobState::Failed { error });
+            }
+            worker.persist();
+        });
+        if spawned.is_err() {
+            self.worker.shared.queue().checking.remove(&id);
+        }
+    }
+}
+
+/// How a job's results were fetched: what is here, what is not, and whether trying again helps.
+#[derive(Default)]
+struct Fetched {
+    stored: Vec<ImageId>,
+    saved: Vec<PathBuf>,
+    missing: usize,
+    error: Option<String>,
+    again: bool,
+}
+
+/// A result that did not arrive, and whether that may pass (a hiccup) or will not (a full disk).
+struct NotFetched {
+    message: String,
+    passing: bool,
+}
+
+impl NotFetched {
+    fn for_good(error: impl ToString) -> Self {
+        Self { message: error.to_string(), passing: false }
+    }
+}
+
+impl Worker {
+    /// Waits for work under way when the app closes, but only briefly: no call is worth a window
+    /// that does not close. Saves the queue as it is then.
+    pub fn wind_down(&self) {
+        let started = std::time::Instant::now();
+        loop {
+            let (sending, checking) = {
+                let queue = self.shared.queue();
+                (queue.jobs.iter().any(|job| job.state == JobState::Submitting), !queue.checking.is_empty())
+            };
+            let limit = if sending { CLOSE_WAIT_SENDING } else { CLOSE_WAIT };
+            if !(sending || checking) || started.elapsed() >= limit {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.persist();
+    }
+
+    fn stopping(&self) -> bool {
+        self.shared.stop.load(Ordering::Relaxed)
+    }
+
+    /// Ends jobs whose account was removed: no key can send them or ask for their results.
+    fn drop_orphans(&self, config: &RunnerConfig) -> bool {
+        if config.profiles.is_empty() {
+            return false;
+        }
+        let orphans: Vec<Job> = {
+            let queue = self.shared.queue();
+            let gone = |job: &&Job| !job.state.is_finished() && !job.profile_id.is_empty() && !config.profiles.contains(&job.profile_id);
+            queue.jobs.iter().filter(gone).filter(|job| job.state != JobState::Submitting && !queue.checking.contains(&job.id)).cloned().collect()
+        };
+        for job in &orphans {
+            self.finish(job, JobState::Failed { error: "The account this job belongs to was removed from the app.".into() });
+        }
+        !orphans.is_empty()
+    }
+
+    fn due_for_check(&self, config: &RunnerConfig, now: i64) -> Vec<Job> {
+        let queue = self.shared.queue();
+        let room = MAX_CHECKS.saturating_sub(queue.checking.len());
+        queue
+            .jobs
+            .iter()
+            .filter(|job| matches!(job.state, JobState::Running { .. }) && config.serves(job))
+            .filter(|job| !queue.checking.contains(&job.id) && queue.next_poll.get(&job.id).is_none_or(|at| *at <= now))
+            .take(room)
+            .cloned()
+            .collect()
+    }
+
     fn next_to_submit(&self, config: &RunnerConfig, now: i64) -> Option<Job> {
+        if self.stopping() || self.api.health().outage.is_some() {
+            return None;
+        }
+        let writes = self.api.rate_status().writes;
+        if writes.limit > 0 && writes.remaining == 0 && writes.reset_at * 1000 > now {
+            return None;
+        }
         let queue = self.shared.queue();
         if queue.paused {
             return None;
         }
-        let active = queue.jobs.iter().filter(|job| job.state.is_active()).count();
+        let active = queue.jobs.iter().filter(|job| job.state.is_active() && config.serves(job)).count();
         if active >= config.generation.parallel_jobs as usize {
             return None;
         }
-        let status = self.api.rate_status();
-        if status.writes.limit > 0 && status.writes.remaining == 0 && status.writes.reset_at * 1000 > now {
-            return None;
-        }
-        queue.jobs.iter().find(|job| job.state == JobState::Queued && queue.retry_at.get(&job.id).is_none_or(|at| *at <= now)).cloned()
+        let ready = |job: &&Job| job.state == JobState::Queued && config.serves(job) && queue.retry_at.get(&job.id).is_none_or(|at| *at <= now);
+        queue.jobs.iter().find(ready).cloned()
+    }
+
+    /// Whether the job is still there and not cancelled.
+    fn still_wanted(&self, id: JobId) -> bool {
+        self.shared.queue().job(id).is_some_and(|job| !job.state.is_finished())
     }
 
     /// Changes a job's state unless the user cancelled it meanwhile. Returns whether it changed.
@@ -316,6 +585,14 @@ impl Runner {
     }
 
     fn finish(&self, job: &Job, state: JobState) {
+        {
+            let mut queue = self.shared.queue();
+            queue.next_poll.remove(&job.id);
+            queue.retry_at.remove(&job.id);
+        }
+        if let Ok(mut delivered) = self.delivered.lock() {
+            delivered.remove(&job.id);
+        }
         let (ok, images, error) = match &state {
             // A result saved only as a file (a watch folder's output) is one result too.
             JobState::Done { images, .. } => (true, images.len().max(1), None),
@@ -331,7 +608,20 @@ impl Runner {
         if !self.set_state(job.id, JobState::Submitting) {
             return;
         }
+        // On disk before it goes out: if the app dies now, the next start must not send (and pay
+        // for) it again.
+        self.persist();
         let job = crate::cloud_folder::with_cloud_folder(job, self.api.as_ref(), &self.shared.cloud_folder, &config.cloud_folder, &config.profile_id);
+        // Looking up the folder takes a while when Supermachine is slow, and nothing is sent yet:
+        // the job waits if the app closes, Supermachine is gone, or another account came into use
+        // (which would pay for this one's job).
+        if self.stopping() || self.api.health().outage.is_some() || !self.shared.config().serves(&job) {
+            self.set_state(job.id, JobState::Queued);
+            return;
+        }
+        if !self.still_wanted(job.id) {
+            return;
+        }
         match self.send(&job) {
             Ok(submitted) => {
                 let now = now_millis();
@@ -359,6 +649,7 @@ impl Runner {
                 }
                 let running = JobState::Running { batch_id: submitted.batch_id.clone(), since: now };
                 self.set_state(job.id, running);
+                self.persist();
                 self.record_spend(&job, &submitted, config);
             }
             Err(error) => {
@@ -385,7 +676,7 @@ impl Runner {
                     self.set_state(job.id, JobState::Queued);
                 } else if matches!(error, ApiError::Server { .. } | ApiError::NoAnswer(_)) {
                     // Never sent again on its own: Supermachine may have charged it already.
-                    let error = format!("{} It may still have been charged: check the cloud gallery before you retry.", describe_api_error(&error));
+                    let error = format!("{} {MAYBE_CHARGED}", describe_api_error(&error));
                     self.finish(&job, JobState::Failed { error });
                 } else {
                     self.finish(&job, JobState::Failed { error: describe_api_error(&error) });
@@ -449,6 +740,8 @@ impl Runner {
         {
             let mut queue = self.shared.queue();
             if let Some(stored) = queue.job_mut(job.id) {
+                // Also for a job that was cancelled while it was sent: it was accepted.
+                stored.timing.started_at.get_or_insert(now_millis());
                 stored.timing.charged = Some(Cost { credits: submitted.credits_cost.unwrap_or(cost.credits), gems: cost.gems });
                 queue.dirty = true;
             }
@@ -567,98 +860,145 @@ impl Runner {
         Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
     }
 
-    fn poll(&self, job: Job, config: &RunnerConfig) {
+    /// Looks how a running job is doing; fetches its results when they are there.
+    fn check(&self, job: Job, config: &RunnerConfig) {
         let JobState::Running { batch_id, since } = job.state.clone() else { return };
-        let now = now_millis();
-        let interval = if config.poll_now {
+        let interval = i64::from(if config.poll_now {
             0
         } else if job.request.is_video() {
             config.generation.video_poll_secs
         } else {
             config.generation.poll_secs
-        };
+        });
         let schedule = |delay_ms: i64| {
             self.shared.queue().next_poll.insert(job.id, now_millis() + delay_ms);
         };
+        // Time Supermachine was away does not count against the job.
+        let counted_from = since.max(self.shared.recovered_at.load(Ordering::Relaxed));
+        let patience_ms = i64::from(config.generation.timeout_minutes) * 60_000;
+        let out_of_time = || now_millis() - counted_from > patience_ms;
         let items = if job.request.is_video() { self.video_items(&batch_id) } else { self.image_items(&batch_id) };
-        let timeout_ms = i64::from(config.generation.timeout_minutes) * 60_000;
-        // A chained job's batch also lists what was in it before (see `remember_existing`).
-        let existing: Vec<&str> =
-            job.params.get(EXISTING_KEY).and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        let items = match items.map(|items| items.into_iter().filter(|item| !existing.contains(&item.remote_id.as_str())).collect::<Vec<_>>()) {
+        // Another account came into use while this asked: its key sees none of this job's results.
+        if !self.shared.config().serves(&job) {
+            return;
+        }
+        let mut items = match items {
             Ok(items) => items,
+            Err(error) if !error.is_outage() && out_of_time() => {
+                self.finish(&job, JobState::Failed { error: format!("Gave up checking this job: {}", describe_api_error(&error)) });
+                return;
+            }
             Err(error) => {
-                if now - since > timeout_ms {
-                    self.finish(&job, JobState::Failed { error: format!("Gave up checking this job: {}", describe_api_error(&error)) });
-                } else {
-                    let delay = match &error {
-                        ApiError::RateLimited { retry_after_secs } => *retry_after_secs as i64 * 1000,
-                        _ => i64::from(interval) * 2000,
-                    };
-                    schedule(delay);
-                }
+                schedule(match &error {
+                    ApiError::RateLimited { retry_after_secs } => *retry_after_secs as i64 * 1000,
+                    _ => interval * 2000,
+                });
                 return;
             }
         };
-        let generating = items.is_empty() || items.iter().any(|item| matches!(item.status, RemoteStatus::Generating | RemoteStatus::Unknown));
-        if generating {
-            if now - since > timeout_ms {
-                self.finish(
-                    &job,
-                    JobState::Failed {
-                        error: format!(
-                            "Supermachine did not finish within {} minutes. The results may still appear in your cloud gallery.",
-                            config.generation.timeout_minutes
-                        ),
-                    },
-                );
-            } else {
-                schedule(i64::from(interval) * 1000);
+        // A chained job's batch also lists what was in it before (see `remember_existing`).
+        let existing: Vec<&str> =
+            job.params.get(EXISTING_KEY).and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        items.retain(|item| !existing.contains(&item.remote_id.as_str()));
+        let unfinished = items.iter().filter(|item| matches!(item.status, RemoteStatus::Generating | RemoteStatus::Unknown)).count();
+        let completed: Vec<&Item> = items.iter().filter(|item| item.status == RemoteStatus::Completed && item.url.is_some()).collect();
+        if items.is_empty() || unfinished > 0 {
+            if !out_of_time() {
+                schedule(interval * 1000);
+                return;
             }
-            return;
+            // Out of time, but what is ready was paid for too: that is fetched below.
+            if completed.is_empty() {
+                let minutes = config.generation.timeout_minutes;
+                let error = format!("Supermachine did not finish within {minutes} minutes. The results may still appear in your cloud gallery.");
+                self.finish(&job, JobState::Failed { error });
+                return;
+            }
         }
         if !self.set_state(job.id, JobState::Downloading { batch_id: batch_id.clone() }) {
             return;
         }
-        let completed: Vec<&Item> = items.iter().filter(|item| item.status == RemoteStatus::Completed && item.url.is_some()).collect();
-        let first_error = items.iter().find_map(|item| item.error.clone());
-        let mut stored = Vec::new();
-        let mut download_error = None;
         // A watch folder's job delivers where the folder says (watch.rs).
         let delivery = Delivery::of(&job);
-        let mut saved = Vec::new();
+        let mut fetched = self.fetch(&job, &completed, delivery.as_ref(), config);
+        if !fetched.stored.is_empty() {
+            let _ = self.events.send(Event::LibraryChanged);
+        }
+        if !self.still_wanted(job.id) || (self.stopping() && fetched.missing > 0) {
+            return;
+        }
+        if fetched.again && !out_of_time() {
+            log::debug!("{}: {} of {} results not downloaded yet; trying again", job.label, fetched.missing, completed.len());
+            schedule(if config.poll_now { 0 } else { DOWNLOAD_RETRY_MS });
+            self.set_state(job.id, JobState::Running { batch_id, since });
+            return;
+        }
+        let first_error = items.iter().find_map(|item| item.error.clone());
+        if fetched.stored.is_empty() && fetched.saved.is_empty() {
+            let error = fetched.error.or(first_error).unwrap_or_else(|| "Supermachine reported the job as failed without a reason.".to_owned());
+            self.finish(&job, JobState::Failed { error });
+            return;
+        }
+        let mut lines = Vec::new();
+        if let Some(delivery) = &delivery {
+            lines.push(self.deliver(delivery, &fetched.stored, &mut fetched.saved));
+        }
+        // Some of a set came, some did not: say so, they were paid for.
+        let (total, failed) = (items.len(), items.len() - completed.len() - unfinished);
+        if failed > 0 {
+            lines.push(format!("{failed} of {total} failed: {}.", first_error.as_deref().unwrap_or("no reason given").trim_end_matches('.')));
+        }
+        if unfinished > 0 {
+            lines.push(format!("{unfinished} of {total} did not finish in time and may still appear in your cloud gallery."));
+        }
+        if let Some(error) = fetched.error.filter(|_| fetched.missing > 0) {
+            lines.push(format!("{} of {total} not saved here (look in your cloud gallery): {error}", fetched.missing));
+        }
+        lines.retain(|line| !line.is_empty());
+        self.finish(&job, JobState::Done { images: fetched.stored, text: (!lines.is_empty()).then(|| lines.join(" ")) });
+    }
+
+    /// Downloads the finished results of a job into the library or its watch folder's output.
+    fn fetch(&self, job: &Job, completed: &[&Item], delivery: Option<&Delivery>, config: &RunnerConfig) -> Fetched {
+        let mut fetched = Fetched::default();
         for (index, item) in completed.iter().enumerate() {
+            if self.stopping() || !self.still_wanted(job.id) {
+                fetched.missing += completed.len() - index;
+                break;
+            }
             // Already in the library (a download finished before the app closed): no second copy.
             if let Ok(Some(known)) = self.library.by_remote_id(&item.remote_id) {
-                stored.push(known.id);
+                fetched.stored.push(known.id);
                 continue;
             }
-            if let Some(delivery) = delivery.as_ref().filter(|delivery| !delivery.library) {
-                match self.save_output(&job, item, delivery) {
-                    Ok(path) => saved.push(path),
-                    Err(error) => download_error = Some(error),
-                }
-                continue;
-            }
-            match self.store(&job, item, index, completed.len(), config) {
-                Ok(id) => stored.push(id),
-                Err(error) => download_error = Some(error),
+            let outcome = match delivery.filter(|delivery| !delivery.library) {
+                Some(delivery) => self.save_once(job, item, delivery).map(|path| fetched.saved.push(path)),
+                None => self.store(job, item, index, completed.len(), config).map(|id| fetched.stored.push(id)),
+            };
+            if let Err(error) = outcome {
+                fetched.missing += 1;
+                fetched.again |= error.passing;
+                fetched.error = Some(error.message);
             }
         }
-        let text = delivery.as_ref().map(|delivery| self.deliver(delivery, &stored, &mut saved)).filter(|text| !text.is_empty());
-        if !stored.is_empty() || !saved.is_empty() {
-            if !stored.is_empty() {
-                let _ = self.events.send(Event::LibraryChanged);
-            }
-            self.finish(&job, JobState::Done { images: stored, text });
-        } else {
-            let error = download_error.or(first_error).unwrap_or_else(|| "Supermachine reported the job as failed without a reason.".to_owned());
-            self.finish(&job, JobState::Failed { error });
+        fetched
+    }
+
+    /// [`Worker::save_output`], unless an earlier check of this job saved this result already.
+    fn save_once(&self, job: &Job, item: &Item, delivery: &Delivery) -> Result<PathBuf, NotFetched> {
+        let before = self.delivered.lock().ok().and_then(|delivered| delivered.get(&job.id)?.get(&item.remote_id).cloned());
+        if let Some(path) = before {
+            return Ok(path);
         }
+        let path = self.save_output(job, item, delivery)?;
+        if let Ok(mut delivered) = self.delivered.lock() {
+            delivered.entry(job.id).or_default().insert(item.remote_id.clone(), path.clone());
+        }
+        Ok(path)
     }
 
     fn image_items(&self, batch: &RemoteId) -> Result<Vec<Item>, ApiError> {
-        let page = self.api.images(&ImageQuery { batch_id: Some(batch.clone()), folder_id: None, page: 1, per_page: 20 })?;
+        let page = self.api.images(&ImageQuery { batch_id: Some(batch.clone()), folder_id: None, page: 1, per_page: BATCH_PAGE })?;
         Ok(page
             .items
             .into_iter()
@@ -701,11 +1041,17 @@ impl Runner {
             .collect())
     }
 
+    fn download(&self, url: &str) -> Result<Vec<u8>, NotFetched> {
+        self.api.download(url, MAX_DOWNLOAD_BYTES).map_err(|error| NotFetched {
+            message: format!("Couldn't download the result: {}", describe_download_error(&error)),
+            passing: error.is_outage() || matches!(error, ApiError::RateLimited { .. }),
+        })
+    }
+
     /// Downloads one result and files it in the library.
-    fn store(&self, job: &Job, item: &Item, index: usize, count: usize, config: &RunnerConfig) -> Result<ImageId, String> {
+    fn store(&self, job: &Job, item: &Item, index: usize, count: usize, config: &RunnerConfig) -> Result<ImageId, NotFetched> {
         let url = item.url.clone().unwrap_or_default();
-        let bytes =
-            self.api.download(&url, MAX_DOWNLOAD_BYTES).map_err(|error| format!("Couldn't download the result: {}", describe_api_error(&error)))?;
+        let bytes = self.download(&url)?;
         let share = 1.0 / count.max(1) as f64;
         let params = &job.params;
         let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
@@ -739,13 +1085,18 @@ impl Runner {
             let still = item.thumbnail.as_ref().and_then(|thumbnail| self.api.download(thumbnail, 32 * 1024 * 1024).ok());
             let extension = superimage_library::sniff_extension(&bytes).unwrap_or("mp4");
             record.width = record.width.max(1);
-            return self.library.add_video(&bytes, extension, still.as_deref(), record).map(|stored| stored.id).map_err(|error| error.to_string());
+            return self.library.add_video(&bytes, extension, still.as_deref(), record).map(|stored| stored.id).map_err(NotFetched::for_good);
         }
         let options = AddOptions { embed_metadata: config.embed_metadata, extension_hint: None };
-        self.library.add(&bytes, record, &options).map(|stored| stored.id).map_err(|error| error.to_string())
+        self.library.add(&bytes, record, &options).map(|stored| stored.id).map_err(NotFetched::for_good)
     }
 
-    fn persist(&self) {
+    /// Saves the queue if it changed (and is this session's to save).
+    pub fn persist(&self) {
+        if !self.shared.owns_queue.load(Ordering::Relaxed) {
+            return;
+        }
+        let _one_at_a_time = self.shared.saving.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let jobs = {
             let mut queue = self.shared.queue();
             if !queue.dirty {
@@ -756,7 +1107,7 @@ impl Runner {
         };
         match serde_json::to_string(&jobs) {
             Ok(json) => {
-                if let Err(error) = self.library.cache_put("jobs", &json) {
+                if let Err(error) = self.library.cache_put(crate::ownership::SAVED, &json) {
                     log::warn!("couldn't save the queue: {error}");
                 }
             }
@@ -768,12 +1119,11 @@ impl Runner {
 
     /// A watch folder result kept out of the library: downloaded and saved straight into the
     /// output folder under the folder's file-name template.
-    fn save_output(&self, job: &Job, item: &Item, delivery: &Delivery) -> Result<PathBuf, String> {
-        let dir = delivery.output_dir().ok_or_else(|| "The watch folder has no output folder.".to_owned())?;
-        std::fs::create_dir_all(&dir).map_err(|error| format!("Couldn't create the output folder {}: {error}", dir.display()))?;
-        let url = item.url.clone().unwrap_or_default();
-        let bytes =
-            self.api.download(&url, MAX_DOWNLOAD_BYTES).map_err(|error| format!("Couldn't download the result: {}", describe_api_error(&error)))?;
+    fn save_output(&self, job: &Job, item: &Item, delivery: &Delivery) -> Result<PathBuf, NotFetched> {
+        let dir = delivery.output_dir().ok_or_else(|| NotFetched::for_good("The watch folder has no output folder."))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| NotFetched::for_good(format!("Couldn't create the output folder {}: {error}", dir.display())))?;
+        let bytes = self.download(item.url.as_deref().unwrap_or_default())?;
         let extension = superimage_library::sniff_extension(&bytes).unwrap_or("png");
         let (date, time) = superimage_library::local_date_time(now_millis());
         let fields = NameFields {
@@ -789,7 +1139,7 @@ impl Runner {
             tool: naming::tool_name(job.request.media_kind()).to_owned(),
         };
         let name = crate::watch::output_name(delivery, fields, self.next_number(&dir), extension);
-        superimage_library::save_file(&dir, &name, SaveSource::Bytes(&bytes)).map_err(|error| error.message)
+        superimage_library::save_file(&dir, &name, SaveSource::Bytes(&bytes)).map_err(|error| NotFetched::for_good(error.message))
     }
 
     /// Saves copies of a watch folder job's library results into its output folder, then deals
@@ -879,6 +1229,23 @@ pub(crate) fn describe_api_error(error: &ApiError) -> String {
         }
         other => other.to_string(),
     }
+}
+
+/// The same for a file download: it comes from a file server, not from Supermachine's API.
+fn describe_download_error(error: &ApiError) -> String {
+    match error {
+        ApiError::Network(why) => format!("the file server could not be reached ({why})"),
+        ApiError::NoAnswer(why) => format!("the file server stopped answering ({why})"),
+        ApiError::Server { message, .. } => message.clone(),
+        other => describe_api_error(other),
+    }
+}
+
+/// What the jobs not sent yet will take from `profile`'s balance (one being sent counts: its
+/// answer says whether it is paid). Jobs under way are paid already.
+pub(crate) fn unpaid_cost(queue: &QueueState, profile: &str) -> Cost {
+    let unpaid = |job: &&Job| matches!(job.state, JobState::Queued | JobState::Held { .. } | JobState::Submitting);
+    queue.jobs.iter().filter(unpaid).filter(|job| job.profile_id.is_empty() || job.profile_id == profile).map(|job| job.estimate.cost).sum()
 }
 
 /// Total estimated cost of unfinished jobs.

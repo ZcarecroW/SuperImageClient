@@ -62,6 +62,13 @@ This file records what the app does and why. `docs/architecture.md` says how it 
 - Every request is a job: queued → submitting → running → downloading → done / failed /
   cancelled. Writes respect the 10/min budget, polls the 60/min budget (from response headers).
 - Pause, resume, cancel, retry, reorder; jobs survive a restart (persisted).
+- When Supermachine hangs or is down, the window stays usable and says so (title bar, Queue page).
+  Waiting jobs stay in the queue and go on by themselves once it answers again; results that could
+  not be downloaded are fetched later. A job that got no answer while it was sent fails with the
+  advice to look in the cloud gallery first: it may have been charged.
+- A job belongs to the account it was made with; it waits while another one is in use. Retry and
+  Run again use the account in use now.
+- One window per library. The CLI and a headless MCP server beside it keep to their own jobs.
 - Desktop notification (optional sound) when a job or batch finishes while the window is in the
   background.
 

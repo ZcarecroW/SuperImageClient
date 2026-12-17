@@ -5,6 +5,7 @@ mod assistant_page;
 mod cloud_sync;
 mod create_hint;
 mod fixture;
+mod hiccup;
 mod library_page;
 mod models_page;
 mod queue_page;

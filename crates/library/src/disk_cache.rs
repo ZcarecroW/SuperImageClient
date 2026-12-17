@@ -106,6 +106,11 @@ impl DiskCache {
         }
     }
 
+    /// Whether a file is in the cache.
+    pub fn contains(&self, relative: &str) -> bool {
+        self.path(relative).is_file()
+    }
+
     /// The bytes of `relative` (`web/<key>`), if cached; marks the file as used.
     pub fn read(&self, relative: &str) -> Option<Vec<u8>> {
         let path = self.path(relative);

@@ -14,6 +14,10 @@ pub struct Reply {
     body: Vec<u8>,
     /// Without it the body ends when the connection closes (no length announced).
     content_length: bool,
+    /// Sends the body in pieces with this pause before each.
+    drip: Option<(usize, Duration)>,
+    /// Waits this long before it says anything.
+    late: Duration,
 }
 
 impl Reply {
@@ -22,7 +26,17 @@ impl Reply {
     }
 
     pub fn raw(status: u16, body: impl Into<Vec<u8>>) -> Self {
-        Self { status, headers: Vec::new(), body: body.into(), content_length: true }
+        Self { status, headers: Vec::new(), body: body.into(), content_length: true, drip: None, late: Duration::ZERO }
+    }
+
+    pub fn drip(mut self, pieces: usize, pause: Duration) -> Self {
+        self.drip = Some((pieces, pause));
+        self
+    }
+
+    pub fn late(mut self, by: Duration) -> Self {
+        self.late = by;
+        self
     }
 
     pub fn header(mut self, name: &str, value: impl ToString) -> Self {
@@ -143,8 +157,14 @@ fn write_reply(stream: &mut TcpStream, reply: &Reply) {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
     head.push_str("\r\n");
+    std::thread::sleep(reply.late);
     let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(&reply.body);
+    let (pieces, pause) = reply.drip.unwrap_or((1, Duration::ZERO));
+    for piece in reply.body.chunks(reply.body.len().div_ceil(pieces).max(1)) {
+        std::thread::sleep(pause);
+        let _ = stream.write_all(piece);
+        let _ = stream.flush();
+    }
     let _ = stream.flush();
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }

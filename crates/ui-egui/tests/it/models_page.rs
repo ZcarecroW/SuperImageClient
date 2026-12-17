@@ -45,6 +45,7 @@ fn with_claude(claude: Arc<MockClaude>) -> Session {
         cli_exe: None,
         persist: false,
         background: false,
+        role: superimage_engine::Role::App,
     };
     let mut session = Session::open(services);
     session.execute(c::PROFILE_ADD, &json!({"name": "Test", "key": "sk-test-123456"})).unwrap();
@@ -165,6 +166,7 @@ fn with_history() -> Session {
         cli_exe: None,
         persist: false,
         background: false,
+        role: superimage_engine::Role::App,
     };
     let mut session = Session::open(services);
     session.execute(c::PROFILE_ADD, &json!({"name": "Test", "key": "sk-test-123456"})).unwrap();

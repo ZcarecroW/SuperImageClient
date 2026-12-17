@@ -9,6 +9,8 @@ use superimage_claude::ClaudeRunner;
 use superimage_library::Library;
 use superimage_platform::KeyStore;
 
+use crate::ownership::Role;
+
 #[derive(Clone)]
 pub struct Services {
     pub api: Arc<dyn Api>,
@@ -25,6 +27,8 @@ pub struct Services {
     pub persist: bool,
     /// Start the queue runner and watch-folder threads (off in tests that step manually).
     pub background: bool,
+    /// Who this session belongs to: decides whether it looks after the saved queue.
+    pub role: Role,
 }
 
 /// Wraps the Claude runner so every answer's price reaches the session (Usage page, Claude page).
@@ -89,6 +93,7 @@ pub struct RealOptions {
     pub cli_exe: Option<PathBuf>,
     /// Start the queue runner thread.
     pub background: bool,
+    pub role: Role,
 }
 
 /// The services of a real run: the folders from the OS (and `SUPERIMAGE_*` overrides), the
@@ -113,5 +118,6 @@ pub fn real(options: RealOptions) -> Result<Services, String> {
         cli_exe: options.cli_exe,
         persist: true,
         background: options.background,
+        role: options.role,
     })
 }

@@ -298,7 +298,7 @@ pub(crate) fn apply_task_output(session: &mut Session, id: TaskId, output: TaskO
         }
         TaskOutput::Folders(folders) => cloud::folders_loaded(session, folders),
         TaskOutput::Moved { moved, folders } => cloud::moved(session, moved, folders),
-        TaskOutput::CloudImages { folder, page } => cloud::images_loaded(session, folder, page),
+        TaskOutput::CloudImages { folder, page } => cloud::images_loaded(session, id, folder, page),
         TaskOutput::CloudVideos(page) => cloud::videos_loaded(session, page),
         TaskOutput::CloudDeleted { ids, videos, errors } => cloud::deleted(session, &ids, videos, errors),
         TaskOutput::Described { text } => generate::described(session, id, text),
@@ -326,21 +326,23 @@ fn cancelled(session: &Session, id: TaskId) -> bool {
 }
 
 /// Records why a task failed where its panel looks.
-pub(crate) fn task_failed(session: &mut Session, kind: Option<&TaskKind>, error: &str) {
+pub(crate) fn task_failed(session: &mut Session, kind: &TaskKind, error: &str) {
     match kind {
-        Some(TaskKind::Claude(task)) => {
+        // The chat was cleared while Claude was answering.
+        TaskKind::Claude(superimage_core::ClaudeTask::Chat) if session.claude.chat.is_empty() => {}
+        TaskKind::Claude(task) => {
             session.claude.set_error(*task, error.to_owned());
             if *task == superimage_core::ClaudeTask::Director {
                 session.claude.director.running = false;
                 session.claude.director.error = Some(error.to_owned());
             }
         }
-        Some(TaskKind::ClaudeCheck) => session.claude.status = Some(Err(error.to_owned())),
-        Some(TaskKind::Account) => session.account_error = Some(error.to_owned()),
-        // The dialog that asked shows it next to the key.
-        Some(TaskKind::KeyCheck) => {}
-        Some(TaskKind::Cloud) => session.cloud.error = Some(error.to_owned()),
-        Some(TaskKind::Catalog) => session.notice(crate::Notice::error("Couldn't load the models", error)),
+        TaskKind::ClaudeCheck => session.claude.status = Some(Err(error.to_owned())),
+        TaskKind::Account => session.account_error = Some(error.to_owned()),
+        // The dialog that asked shows it next to the key; the pages show "Load again" in place.
+        TaskKind::KeyCheck | TaskKind::Loras(_) | TaskKind::Characters(_) => {}
+        TaskKind::Cloud => session.cloud.error = Some(error.to_owned()),
+        TaskKind::Catalog => session.notice(crate::Notice::error("Couldn't load the models", error)),
         _ => session.notice(crate::Notice::error("Something failed", error)),
     }
 }
