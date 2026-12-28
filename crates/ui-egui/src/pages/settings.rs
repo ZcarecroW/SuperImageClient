@@ -153,6 +153,8 @@ pub struct SettingsPage {
     section: Section,
     /// What a number or text field holds while it is being typed, by field.
     drafts: HashMap<String, String>,
+    /// A change that waits until its field is left ([`text_setting_when_done`]).
+    typed: Option<Value>,
     /// The slider being dragged and its value; saved when it is let go.
     sliding: Option<(String, f32)>,
     /// Claude tasks whose model is typed in by hand.
@@ -336,6 +338,21 @@ fn text_setting(app: &mut App, ui: &mut Ui, key: &str, label: &str, value: &str,
         app.settings.drafts.remove(key);
     }
     saved
+}
+
+/// A [`text_setting`] that takes effect only when the typing is done (Enter, or the field left in
+/// any way): half a name must not be used. `patch` makes the settings patch of the new text.
+fn text_setting_when_done(app: &mut App, ui: &mut Ui, key: &str, label: &str, value: &str, width: f32, patch: impl Fn(&str) -> Value) {
+    if let Some(text) = text_setting(app, ui, key, label, value, width) {
+        app.settings.typed = Some(patch(&text));
+    }
+}
+
+/// Saves what [`text_setting_when_done`] took, once no field has the keyboard any more.
+pub fn save_typed(app: &mut App) {
+    if let Some(typed) = app.settings.typed.take() {
+        patch(app, typed);
+    }
 }
 
 /// What a settings slider shows.
@@ -584,8 +601,7 @@ fn costs(app: &mut App, ui: &mut Ui, t: &Tokens) {
     for (field, toggle_label, field_label, value, suggestion) in monthly {
         limit_row(app, ui, t, (field, toggle_label, field_label), value, suggestion);
     }
-    let today = chrono::Local::now().date_naive();
-    let (first, last) = superimage_engine::budget_month(today, budget.month_start_day);
+    let (first, last) = superimage_engine::budget_month(superimage_engine::today(), budget.month_start_day);
     // In the column of the limit fields above, so the section reads as one table.
     ui.horizontal(|ui| {
         let column = egui::vec2(LIMIT_COLUMN, t.size.control_md);
@@ -598,7 +614,7 @@ fn costs(app: &mut App, ui: &mut Ui, t: &Tokens) {
         if let Some(day) = widgets::dropdown(ui, "month-start-day", "Budget month starts on", &budget.month_start_day, &days, MONTH_DAY_FIELD) {
             patch(app, json!({"budget": {"monthStartDay": day}}));
         }
-        widgets::faint(ui, format!("now {} – {}", first.format("%-d %b"), last.format("%-d %b %Y")));
+        widgets::faint(ui, format!("now {} – {}", first.strftime("%-d %b"), last.strftime("%-d %b %Y")));
     });
 
     ui.add_space(t.space.section);
@@ -844,9 +860,15 @@ fn cloud_settings(app: &mut App, ui: &mut Ui, t: &Tokens, settings: &superimage_
     });
     let folder_help = "New pictures from this app (generations and tools) go into this folder of your Supermachine gallery; it is created when missing. Supermachine lists only the 10 newest pictures outside folders, so a folder keeps them easy to find, browse and sync. Leave it empty for no folder. Create can choose another folder per job (Advanced).";
     row(ui, "Cloud folder", Some(folder_help), |ui, _| {
-        if let Some(name) = text_setting(app, ui, "cloud-folder", "Cloud folder for new pictures (empty: none)", &settings.cloud_folder, WIDE_FIELD) {
-            patch(app, json!({"library": {"cloudFolder": name}}));
-        }
+        text_setting_when_done(
+            app,
+            ui,
+            "cloud-folder",
+            "Cloud folder for new pictures (empty: none)",
+            &settings.cloud_folder,
+            WIDE_FIELD,
+            |name| json!({"library": {"cloudFolder": name}}),
+        );
     });
     let connections = app.session.sync_connections();
     let sync_help = "Copies your Supermachine gallery to this computer, into the library or a folder: at start, every 15 minutes and after each generation. One way only: the API cannot upload.";
@@ -1491,7 +1513,7 @@ fn about(app: &mut App, ui: &mut Ui, t: &Tokens) {
 
     ui.add_space(t.space.section);
     widgets::section(ui, "Credits", None);
-    paragraph(ui, "Fonts: Inter, Archivo and Geist Mono, under the SIL Open Font License 1.1.");
+    paragraph(ui, "Fonts: Geist and Geist Mono, under the SIL Open Font License 1.1.");
     paragraph(ui, "Icons: Nucleo, licensed to the project owner. They are not open source and not covered by the GPL.");
     paragraph(ui, "Look: inspired by ArtCraft's Studio style (tokens and architecture published under MIT/Apache-2.0).");
 

@@ -245,11 +245,11 @@ fn record_usage_history(session: &Session) {
     let profile = session.active_profile_id();
     let library = session.library();
     let midnight = superimage_engine::start_of_today();
-    let today = chrono::Local::now().date_naive();
+    let today = superimage_engine::today();
     for back in 0..63u64 {
         let start = midnight - back as i64 * DAY;
-        let Some(day) = today.checked_sub_days(chrono::Days::new(back)) else { continue };
-        let weekend = chrono::Datelike::weekday(&day).number_from_monday() >= 6;
+        let Ok(day) = today.checked_sub(jiff::Span::new().days(back as i64)) else { continue };
+        let weekend = day.weekday().to_monday_one_offset() >= 6;
         if back > 0 && noise(back * 7 + 1) < 0.07 {
             continue; // a day off
         }

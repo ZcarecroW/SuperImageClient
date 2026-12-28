@@ -12,7 +12,7 @@
 //! what they report. Installing differs per system:
 //! - Windows: after the app has exited, a hidden PowerShell runs the MSI with the Windows
 //!   Installer's progress bar only (`/passive`; per-user, no administrator rights) and, for a
-//!   restart, starts the app again.
+//!   restart, starts the app again, which then says so if the installation failed.
 //! - macOS: the disk image opens; the user drags the app to Applications.
 //! - Linux AppImage: the new file replaces the running one (`$APPIMAGE`); a restart finishes it.
 //!   Other Linux installs (and systems without a published build) get the release page.
@@ -36,6 +36,11 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CHECK_INTERVAL_SECS: i64 = 12 * 60 * 60;
 /// The folder under the data folder downloads are kept in.
 const DOWNLOAD_DIR: &str = "updates";
+/// How often a download is tried, and the pause between: GitHub's file server stalls now and then.
+const DOWNLOAD_TRIES: u32 = 3;
+const DOWNLOAD_PAUSE: std::time::Duration = std::time::Duration::from_secs(5);
+/// Set for the app the installer starts again when the installation failed: the exit code.
+const SETUP_FAILED: &str = "SUPERIMAGE_SETUP_FAILED";
 /// `CREATE_NO_WINDOW`: starting the installer flashes no console window.
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -194,10 +199,19 @@ fn now_secs() -> i64 {
 pub fn tick(app: &mut App, ctx: &egui::Context) {
     if !app.updater.considered {
         app.updater.considered = true;
-        let updates = &app.session.settings().updates;
         // Only the real window checks on its own: tests and offscreen renders stay offline.
-        if app.platform.desktop && updates.check_on_start && check_due(updates.last_check, now_secs()) {
-            start_check(app, ctx, true);
+        if app.platform.desktop {
+            let folder = app.session.services().data_dir.join(DOWNLOAD_DIR);
+            let tidy = std::thread::Builder::new().name("superimage-update-tidy".into()).spawn(move || remove_older(&folder));
+            if let Err(error) = tidy {
+                log::debug!("old installers stay for now: {error}");
+            }
+            report_failed_setup(app, std::env::var(SETUP_FAILED).ok());
+            let updates = &app.session.settings().updates;
+            let found = worth_offering(CURRENT_VERSION, &updates.found_version, &updates.skipped_version);
+            if updates.check_on_start && (found || check_due(updates.last_check, now_secs())) {
+                start_check(app, ctx, true);
+            }
         }
     }
     let Some(inbox) = &app.updater.inbox else { return };
@@ -232,8 +246,8 @@ fn start_check(app: &mut App, ctx: &egui::Context, automatic: bool) {
     let (sender, receiver) = std::sync::mpsc::channel();
     let repaint = ctx.clone();
     let spawned = std::thread::Builder::new().name("superimage-update-check".into()).spawn(move || {
-        let result =
-            updates::latest_release(crate::REPOSITORY, &user_agent(), updates::is_prerelease(CURRENT_VERSION)).map_err(|error| error.to_string());
+        let result = updates::latest_release(crate::REPOSITORY, &user_agent(), updates::is_prerelease(CURRENT_VERSION))
+            .map_err(|error| updates::explain(&error));
         let _ = sender.send(Message::Checked(result));
         repaint.request_repaint();
     });
@@ -250,8 +264,9 @@ fn start_check(app: &mut App, ctx: &egui::Context, automatic: bool) {
 fn checked(app: &mut App, ctx: &egui::Context, result: Result<Option<Release>, String>) {
     let automatic = app.updater.automatic;
     // Only an answer counts as a check: offline at the start, the next start tries again.
-    if result.is_ok() {
-        app.run(c::SETTINGS_UPDATE, json!({"patch": {"updates": {"lastCheck": now_secs()}}}));
+    if let Ok(release) = &result {
+        let found = release.as_ref().map(|release| release.version.as_str()).unwrap_or_default();
+        app.run(c::SETTINGS_UPDATE, json!({"patch": {"updates": {"lastCheck": now_secs(), "foundVersion": found}}}));
     }
     match result {
         Ok(Some(release)) if updates::is_newer(CURRENT_VERSION, &release.tag) => {
@@ -336,13 +351,48 @@ fn start_download(app: &mut App, ctx: &egui::Context, asked: bool) {
 /// Downloads and verifies; for an AppImage also puts the new file in place of the running one.
 fn fetch(release: &Release, asset: &str, folder: &Path, install: Install, appimage: Option<&Path>) -> Result<PathBuf, String> {
     std::fs::create_dir_all(folder).map_err(|error| format!("Couldn't create {}: {error}", folder.display()))?;
-    let path = updates::download_verified(release, asset, folder, &user_agent()).map_err(|error| error.to_string())?;
+    let mut tries = 1;
+    let path = loop {
+        match updates::download_verified(release, asset, folder, &user_agent()) {
+            Ok(path) => break path,
+            Err(error) if error.is_outage() && tries < DOWNLOAD_TRIES => {
+                log::info!("downloading {asset}: {}; trying again", updates::explain(&error));
+                tries += 1;
+                std::thread::sleep(DOWNLOAD_PAUSE);
+            }
+            Err(error) => return Err(updates::explain(&error)),
+        }
+    };
     if install == Install::AppImage {
         let target = appimage.ok_or_else(|| "The AppImage the app runs from was not found.".to_owned())?;
         replace_file(&path, target)?;
         return Ok(target.to_path_buf());
     }
     Ok(path)
+}
+
+/// Removes the installers of older versions and unfinished downloads from `folder`; anything else
+/// stays, also the installer of this version: Windows may ask for it to repair the app.
+fn remove_older(folder: &Path) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let old = updates::version_of_file(&name).is_some_and(|version| name.ends_with(".part") || updates::is_newer(version, CURRENT_VERSION));
+        if old && let Err(error) = std::fs::remove_file(entry.path()) {
+            log::debug!("{name} stays for now: {error}");
+        }
+    }
+}
+
+/// The installer started the app again although it failed: says so, with the exit code.
+fn report_failed_setup(app: &mut App, code: Option<String>) {
+    let Some(code) = code.filter(|code| !code.is_empty()) else { return };
+    let code: String = code.chars().filter(|c| c.is_ascii_alphanumeric()).take(12).collect();
+    app.toast(
+        NoticeKind::Error,
+        "The update was not installed",
+        format!("The Windows Installer stopped with code {code}. You still have version {CURRENT_VERSION}. Settings → Updates tries again or opens the release page."),
+    );
 }
 
 /// Copies `new` beside `target` and renames it over `target` (a running AppImage can be replaced
@@ -446,36 +496,55 @@ pub fn on_close(app: &mut App) {
     }
 }
 
-/// The PowerShell script that waits for process `pid` to exit, runs the MSI at `msi` with the
-/// progress bar only, and, when `exe` is given and the installation succeeded, starts it. Paths
-/// go in single quotes (a quote in them doubled); `Start-Process` does not quote list elements,
-/// so the MSI's path carries its own double quotes (Windows paths cannot contain them).
-pub fn installer_script(pid: u32, msi: &Path, exe: Option<&Path>) -> String {
-    let quoted = |path: &Path| format!("'{}'", path.display().to_string().replace('\'', "''"));
-    let msi_argument = format!("'\"{}\"'", msi.display().to_string().replace('\'', "''"));
-    let mut script = format!(
-        "Wait-Process -Id {pid} -ErrorAction SilentlyContinue; $setup = Start-Process -FilePath 'msiexec.exe' -ArgumentList @('/i', {msi_argument}, '/passive', '/norestart') -Wait -PassThru;"
-    );
+/// What runs once the app has exited: the MSI with a progress bar only, then the app again when it
+/// was a restart. It starts also when the installation failed (and learns the exit code), or the
+/// user would be left without it. 0: installed; 3010: installed, a Windows restart finishes it.
+///
+/// Everything variable comes in the environment: PowerShell takes the typographic quotes a path may
+/// hold (O’Brien) for its own, so no quoting of text in a script is safe. `Start-Process` does
+/// not quote list elements, so the MSI's path gets its double quotes (a path cannot hold any).
+#[cfg(windows)]
+const INSTALLER_SCRIPT: &str = "Wait-Process -Id $env:SUPERIMAGE_SETUP_WAIT -ErrorAction SilentlyContinue; \
+$setup = Start-Process -FilePath $env:SUPERIMAGE_SETUP_TOOL -ArgumentList @('/i', ('\"' + $env:SUPERIMAGE_SETUP_MSI + '\"'), '/passive', '/norestart') -Wait -PassThru; \
+$code = if ($setup) { $setup.ExitCode } else { 'none' }; \
+if ($code -notin 0, 3010) { $env:SUPERIMAGE_SETUP_FAILED = $code }; \
+if ($env:SUPERIMAGE_SETUP_EXE) { Start-Process -FilePath $env:SUPERIMAGE_SETUP_EXE }";
+
+/// The hidden PowerShell that runs [`INSTALLER_SCRIPT`] with `tool` (the Windows Installer) after
+/// process `wait_for` has exited. System programs are named by their full path: nothing of that
+/// name elsewhere is started instead.
+#[cfg(windows)]
+fn installer_command(tool: &Path, wait_for: u32, msi: &Path, exe: Option<&Path>, flags: u32) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut command = std::process::Command::new(system_dir().join(r"WindowsPowerShell\v1.0\powershell.exe"));
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", INSTALLER_SCRIPT])
+        .current_dir(system_dir())
+        .env("SUPERIMAGE_SETUP_TOOL", tool)
+        .env("SUPERIMAGE_SETUP_WAIT", wait_for.to_string())
+        .env("SUPERIMAGE_SETUP_MSI", msi)
+        // What an earlier attempt left in this app's own environment.
+        .env_remove(SETUP_FAILED)
+        .env_remove("SUPERIMAGE_SETUP_EXE")
+        .creation_flags(flags);
     if let Some(exe) = exe {
-        // 0: installed; 3010: installed, a Windows restart finishes it.
-        script.push_str(&format!(" if ($setup.ExitCode -eq 0 -or $setup.ExitCode -eq 3010) {{ Start-Process -FilePath {} }}", quoted(exe)));
+        command.env("SUPERIMAGE_SETUP_EXE", exe);
     }
-    script
+    command
+}
+
+#[cfg(windows)]
+fn system_dir() -> PathBuf {
+    std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("System32")
 }
 
 #[cfg(windows)]
 fn launch_installer(msi: &Path, restart: bool) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
     /// Leaves a job object the app may run in, so closing the app does not end the installer.
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     let exe = if restart { Some(std::env::current_exe().map_err(|error| format!("Couldn't find the app to start again: {error}"))?) } else { None };
-    let script = installer_script(std::process::id(), msi, exe.as_deref());
-    let spawn = |flags: u32| {
-        std::process::Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
-            .creation_flags(flags)
-            .spawn()
-    };
+    let tool = system_dir().join("msiexec.exe");
+    let spawn = |flags: u32| installer_command(&tool, std::process::id(), msi, exe.as_deref(), flags).spawn();
     spawn(CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB)
         .or_else(|_| spawn(CREATE_NO_WINDOW))
         .map(drop)
@@ -538,16 +607,54 @@ mod tests {
         assert_eq!(install_method("freebsd", true), Install::ReleasePage);
     }
 
+    /// The real script with two stand-ins: an "installer" that notes what it was given and fails,
+    /// and an "app" that notes what it was told. Two console windows flash up, so it runs by hand.
+    #[cfg(windows)]
     #[test]
-    fn the_installer_waits_for_the_app_and_quotes_paths_with_spaces_and_apostrophes() {
-        let msi = Path::new(r"C:\Users\O'Brien\App Data\superimage-0.2.0-windows-x64.msi");
-        let exe = Path::new(r"C:\Program Files\SuperImage Studio\superimage.exe");
-        let script = installer_script(4242, msi, Some(exe));
-        assert!(script.starts_with("Wait-Process -Id 4242"), "first the app exits: {script}");
-        assert!(script.contains(r#"'"C:\Users\O''Brien\App Data\superimage-0.2.0-windows-x64.msi"'"#), "one argument, quote doubled: {script}");
-        assert!(script.contains("'/passive'") && script.contains("-Wait"), "{script}");
-        assert!(script.ends_with(r"Start-Process -FilePath 'C:\Program Files\SuperImage Studio\superimage.exe' }"), "then the app again: {script}");
-        assert!(!installer_script(1, msi, None).contains("superimage.exe'"), "closing installs without starting the app again");
+    #[ignore = "opens two console windows for a moment"]
+    fn the_app_starts_again_after_a_failed_installation_and_learns_why_whatever_the_path_holds() {
+        let folder = std::env::temp_dir().join(format!("superimage-updater-test O’Brien's „Sätze“ {}", superimage_platform::random_id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let script = |name: &str, line: &str| {
+            let path = folder.join(name);
+            std::fs::write(&path, format!("@echo off\r\n{line}\r\n")).unwrap();
+            path
+        };
+        let tool = script("setup.cmd", "echo %* > \"%~dp0given.txt\"\r\nexit 1603");
+        let exe = script("app.cmd", "echo [%SUPERIMAGE_SETUP_FAILED%] > \"%~dp0told.txt\"\r\nexit");
+        let msi = folder.join("superimage-9.0.0-windows-x64.msi");
+        std::fs::write(&msi, b"msi").unwrap();
+        let ended = installer_command(&tool, 0, &msi, Some(&exe), CREATE_NO_WINDOW).status().unwrap();
+        assert!(ended.success(), "{ended:?}");
+        let told = folder.join("told.txt");
+        for _ in 0..100 {
+            if std::fs::read(&told).is_ok_and(|text| !text.is_empty()) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(std::fs::read_to_string(&told).unwrap().trim(), "[1603]");
+        let given = String::from_utf8_lossy(&std::fs::read(folder.join("given.txt")).unwrap()).into_owned();
+        assert!(given.starts_with("/i \"") && given.contains("superimage-9.0.0-windows-x64.msi\" /passive /norestart"), "{given}");
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn older_installers_go_and_this_versions_and_a_newer_one_stay() {
+        let folder = std::env::temp_dir().join(format!("superimage-updater-test-{}", superimage_platform::random_id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let this = format!("superimage-{CURRENT_VERSION}-windows-x64.msi");
+        let unfinished = ".superimage-99.0.0-windows-x64.msi.part";
+        for name in [this.as_str(), "superimage-0.0.1-windows-x64.msi", unfinished, "superimage-99.0.0-windows-x64.msi", "notes.txt"] {
+            std::fs::write(folder.join(name), b"x").unwrap();
+        }
+        remove_older(&folder);
+        let mut left: Vec<String> =
+            std::fs::read_dir(&folder).unwrap().filter_map(Result::ok).map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["notes.txt", this.as_str(), "superimage-99.0.0-windows-x64.msi"]);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

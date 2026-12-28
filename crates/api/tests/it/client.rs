@@ -132,6 +132,40 @@ fn a_write_is_never_repeated_after_a_server_error() {
 }
 
 #[test]
+fn a_write_whose_answer_breaks_off_may_have_been_charged_and_is_not_sent_again() {
+    let accepted = json!({"batchId": "al8oqgd1iit6jdr"}).to_string();
+    let server = serve(vec![
+        // Announces gzip and sends something else, as a broken proxy does.
+        Reply::raw(200, accepted.clone()).header("Content-Encoding", "gzip"),
+        // Announces more than it sends.
+        Reply::raw(200, accepted).without_length().header("Content-Length", 5000),
+    ]);
+    let api = api_for(&server);
+    for broken in ["not gzip", "cut off"] {
+        let error = api.generate(&request()).unwrap_err();
+        assert!(matches!(error, ApiError::NoAnswer(_)) && !error.is_retryable(), "{broken}: {error:?}");
+    }
+    assert_eq!(server.seen().len(), 2, "each was sent once");
+}
+
+#[test]
+fn a_null_reads_like_a_missing_field() {
+    let server = serve(vec![
+        Reply::json(200, json!({"batchId": "b7", "method": null, "type": null, "creditsRemaining": null})),
+        Reply::json(
+            200,
+            json!({"items": [{"id": "i1", "batchId": "b7", "status": "completed", "url": "https://example.com/a.png", "prompt": null, "model": null,
+                              "width": null, "createdAt": null}],
+                   "pagination": {"page": 1, "perPage": null, "totalItems": 1, "totalPages": null}}),
+        ),
+    ]);
+    let api = api_for(&server);
+    assert_eq!(api.generate(&request()).unwrap().batch_id, RemoteId::from("b7"), "the job is paid: its id must come through");
+    let page = api.images(&superimage_api::ImageQuery { batch_id: Some("b7".into()), ..Default::default() }).unwrap();
+    assert_eq!((page.items[0].id.as_str(), page.items[0].prompt.as_str(), page.items[0].width), ("i1", "", 0));
+}
+
+#[test]
 fn listings_follow_every_page_and_stop_at_the_last() {
     let lora = |id: &str| json!({"id": id, "name": id, "slug": id, "triggerWords": ["retro"]});
     // The server caps pages at 2 items and echoes the perPage it was sent, as /models does.

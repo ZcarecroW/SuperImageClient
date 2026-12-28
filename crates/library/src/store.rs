@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 
+use superimage_core::draft::without_folders;
 use superimage_core::png_text;
 use superimage_core::{ImageId, LibraryImage, MediaKind, now_millis};
 
@@ -24,7 +25,7 @@ fn with_metadata<'a>(png: &'a [u8], record: &LibraryImage) -> Cow<'a, [u8]> {
         }
     };
     if !record.params.is_null() {
-        let json = serde_json::to_string(&record.params).unwrap_or_default().replace('\0', "");
+        let json = serde_json::to_string(&without_folders(record.params.clone())).unwrap_or_default().replace('\0', "");
         match png_text::add_text(&out, SUPERIMAGE_KEYWORD, &json) {
             Ok(both) => out = both,
             Err(error) => log::warn!("couldn't write the settings JSON into the PNG: {error}"),

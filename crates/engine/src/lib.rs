@@ -33,6 +33,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::time::{Duration, Instant};
 
+use jiff::ZonedDateTime;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 use superimage_core::budget::Spent;
 use superimage_core::{Account, Cost, ImageId, Job, JobId, RemoteId, Settings, Workspace, now_millis};
@@ -47,7 +50,7 @@ use ownership::Ownership;
 pub use ownership::Role;
 pub use planning::Plan;
 use runner::{Runner, RunnerConfig, Shared, Worker};
-pub use services::{RealOptions, Services, library_database, real as real_services};
+pub use services::{RealOptions, Services, library_database, real as real_services, use_library_folder};
 pub use state::{ClaudeState, CloudState, DirectorState, FeatureSpend, Selection};
 use tasks::TaskOutput;
 pub use tasks::{TaskId, TaskKind, TaskRecord};
@@ -110,6 +113,10 @@ pub struct Session {
     pub(crate) selection: Selection,
     pub(crate) settings: Settings,
     settings_revision: u64,
+    /// The settings and the workspace as they are on disk, as far as this session knows: another
+    /// program (the window, a command, an agent's server) may write there too.
+    settings_on_disk: OnDisk<Settings>,
+    workspace_on_disk: OnDisk<Workspace>,
     pub(crate) services: Services,
     pub(crate) catalog: Catalog,
     pub(crate) account: Option<Account>,
@@ -139,8 +146,11 @@ pub struct Session {
     /// The user said "this time anyway" in the window for the spend that runs now: the monthly
     /// limit lets it through. Only the window sets it, around one command (never MCP or CLI).
     over_limit_once: bool,
-    /// The month warning given last: (start of the budget month, level in %).
-    month_warned: (i64, u8),
+    /// The month warning given last: the budget month and the limits it was about, and the
+    /// level in %.
+    month_warned: (MonthLimits, u8),
+    /// The spending the queued jobs were last checked against the limits with.
+    limits_checked: u64,
     library_revision: u64,
     last_library_check: Option<Instant>,
     latest_library_id: Option<ImageId>,
@@ -156,6 +166,8 @@ impl Session {
         let (settings, settings_notice) = if services.persist { load_settings(&services.config_dir) } else { (Settings::default(), None) };
         let (workspace, workspace_notice) = if services.persist { load_workspace(&services.data_dir) } else { (Workspace::default(), None) };
         let shared = Arc::new(Shared::new());
+        let settings_on_disk = OnDisk { stamp: stamp_of(&services.config_dir.join(SETTINGS_FILE)), content: settings.clone() };
+        let workspace_on_disk = OnDisk { stamp: stamp_of(&services.data_dir.join(WORKSPACE_FILE)), content: workspace.clone() };
         let mut session = Session {
             workspace,
             history: History::default(),
@@ -165,6 +177,8 @@ impl Session {
             selection: Selection::default(),
             settings,
             settings_revision: 0,
+            settings_on_disk,
+            workspace_on_disk,
             services: services.clone(),
             catalog: Catalog::default(),
             account: None,
@@ -187,7 +201,8 @@ impl Session {
             spend_revision: 0,
             spent_today: std::sync::Mutex::new(None),
             over_limit_once: false,
-            month_warned: (0, 0),
+            month_warned: Default::default(),
+            limits_checked: 0,
             library_revision: 0,
             last_library_check: None,
             latest_library_id: None,
@@ -357,13 +372,40 @@ impl Session {
         if !force && (!quiet || self.in_gesture()) {
             return;
         }
-        let path = self.services.data_dir.join("workspace.json");
+        self.adopt_workspace();
+        let path = self.services.data_dir.join(WORKSPACE_FILE);
         match self.workspace.write(env!("CARGO_PKG_VERSION")) {
             Ok(bytes) => match superimage_platform::write_atomic(&path, &bytes) {
-                Ok(()) => self.saved_revision = self.revision,
+                Ok(()) => {
+                    self.saved_revision = self.revision;
+                    self.workspace_on_disk = OnDisk { stamp: stamp_of(&path), content: self.workspace.clone() };
+                }
                 Err(error) => log::warn!("couldn't save the workspace: {error}"),
             },
             Err(error) => log::warn!("couldn't save the workspace: {error}"),
+        }
+    }
+
+    /// Takes over presets, snippets and wildcard lists another program saved meanwhile. The form
+    /// of a window is its own; a command's follows the file while nobody touched it there.
+    fn adopt_workspace(&mut self) {
+        let path = self.services.data_dir.join(WORKSPACE_FILE);
+        let stamp = stamp_of(&path);
+        if !self.services.persist || stamp == self.workspace_on_disk.stamp {
+            return;
+        }
+        self.workspace_on_disk.stamp = stamp;
+        let Some(theirs) = std::fs::read(&path).ok().and_then(|bytes| Workspace::read(&bytes).ok()) else { return };
+        let base = std::mem::replace(&mut self.workspace_on_disk.content, theirs.clone());
+        let before = self.workspace.clone();
+        self.workspace.adopt(&base, &theirs, self.ownership.role != Role::App);
+        self.history.each(|step| step.adopt(&base, &theirs, false));
+        if self.workspace != before {
+            self.revision += 1;
+            // Only what is not in the file yet is worth saving.
+            if self.workspace == theirs {
+                self.saved_revision = self.revision;
+            }
         }
     }
 
@@ -377,8 +419,39 @@ impl Session {
         self.settings_revision
     }
 
-    /// Replaces the settings, applies what changed and saves them.
+    /// Replaces the settings, applies what changed and saves them. What another program wrote
+    /// meanwhile stays.
     pub(crate) fn set_settings(&mut self, settings: Settings) {
+        let path = self.services.config_dir.join(SETTINGS_FILE);
+        let theirs = (self.services.persist && stamp_of(&path) != self.settings_on_disk.stamp).then(|| read_settings(&path)).flatten();
+        let settings = theirs.map_or(settings.clone(), |theirs| theirs.with_changes(&self.settings_on_disk.content, &settings));
+        self.apply_settings(settings);
+        if self.services.persist {
+            match superimage_platform::write_atomic(&path, &self.settings.to_json()) {
+                Ok(()) => self.settings_on_disk = OnDisk { stamp: stamp_of(&path), content: self.settings.clone() },
+                Err(error) => self.notice(Notice::error("Couldn't save the settings", error.to_string())),
+            }
+        }
+    }
+
+    /// Reads the settings again when another program changed them: an agent's server that runs
+    /// for hours must keep to the limits and the account the user chose in the window meanwhile.
+    pub(crate) fn refresh_settings(&mut self) {
+        let path = self.services.config_dir.join(SETTINGS_FILE);
+        let stamp = stamp_of(&path);
+        if !self.services.persist || stamp == self.settings_on_disk.stamp {
+            return;
+        }
+        self.settings_on_disk.stamp = stamp;
+        if let Some(theirs) = read_settings(&path) {
+            self.settings_on_disk.content = theirs.clone();
+            if theirs != self.settings {
+                self.apply_settings(theirs);
+            }
+        }
+    }
+
+    fn apply_settings(&mut self, settings: Settings) {
         let key_changed = settings.active_profile != self.settings.active_profile;
         let claude_path_changed = settings.claude.cli_path != self.settings.claude.cli_path;
         self.settings = settings;
@@ -392,12 +465,16 @@ impl Session {
         if claude_path_changed {
             self.claude.status = None;
         }
-        if self.services.persist {
-            let path = self.services.config_dir.join("settings.json");
-            if let Err(error) = superimage_platform::write_atomic(&path, &self.settings.to_json()) {
-                self.notice(Notice::error("Couldn't save the settings", error.to_string()));
-            }
-        }
+        self.hold_over_limits();
+    }
+
+    /// Where the app itself puts pictures: the library and the folders of the cloud sync. A watch
+    /// folder never takes pictures from there, or every result would be processed again.
+    pub(crate) fn own_folders(&self) -> Vec<PathBuf> {
+        let synced =
+            self.settings.library.sync_connections.iter().filter(|connection| connection.target == superimage_core::sync::SyncTarget::Folder);
+        let synced = synced.map(|connection| connection.path.trim()).filter(|path| !path.is_empty()).map(PathBuf::from);
+        std::iter::once(self.services.library.root().to_path_buf()).chain(synced).collect()
     }
 
     pub(crate) fn update_runner_config(&self) {
@@ -409,6 +486,7 @@ impl Session {
             profiles: self.settings.profiles.iter().map(|profile| profile.id.clone()).collect(),
             // Two programs watching one folder would pay for every picture twice.
             watch_folders: if self.ownership.role == Role::App && self.ownership.owns() { self.settings.watch_folders.clone() } else { Vec::new() },
+            own_folders: self.own_folders(),
             poll_now: !self.services.background,
             cloud_folder: self.settings.library.cloud_folder.clone(),
         });
@@ -621,19 +699,82 @@ impl Session {
         }
         // What the runner noted while it sent the original does not apply to the copy.
         if let Value::Object(params) = &mut copy.params {
-            params.remove("taskId");
-            params.remove("chainedExisting");
+            for noted in ["taskId", "chainedExisting", OVER_LIMIT] {
+                params.remove(noted);
+            }
         }
         copy
     }
 
-    pub(crate) fn queue_jobs(&mut self, jobs: Vec<Job>) -> Vec<JobId> {
+    pub(crate) fn queue_jobs(&mut self, mut jobs: Vec<Job>) -> Vec<JobId> {
+        if self.over_limit_once {
+            for params in jobs.iter_mut().filter_map(|job| job.params.as_object_mut()) {
+                params.insert(OVER_LIMIT.into(), Value::Bool(true));
+            }
+        }
         let ids = {
             let mut queue = self.shared.queue();
             jobs.into_iter().map(|job| queue.push(job)).collect()
         };
         self.shared.wake();
         ids
+    }
+
+    /// Holds queued jobs that would pass a spending limit by now: it was lowered, or something
+    /// cost more than was listed. Resuming the queue looks again.
+    pub(crate) fn hold_over_limits(&mut self) {
+        let budget = &self.settings.budget;
+        let limits =
+            [budget.daily_credits, budget.daily_gems, budget.session_credits, budget.session_gems, budget.monthly_credits, budget.monthly_gems];
+        self.limits_checked = self.spend_revision;
+        if limits.iter().all(Option::is_none) {
+            return;
+        }
+        let mut spent = self.spent();
+        let profile = self.active_profile_id();
+        let mut held = 0;
+        {
+            use superimage_core::JobState;
+            use superimage_core::budget::{BudgetCheck, check};
+            let mut queue = self.shared.queue();
+            let mut waiting: Vec<&mut Job> = queue.jobs.iter_mut().filter(|job| job.profile_id.is_empty() || job.profile_id == profile).collect();
+            // One being sent is as good as paid.
+            waiting.sort_by_key(|job| job.state != JobState::Submitting);
+            for job in waiting.into_iter().filter(|job| matches!(job.state, JobState::Submitting | JobState::Queued)) {
+                let waived = job.params.get(OVER_LIMIT).and_then(Value::as_bool) == Some(true);
+                let reason = match check(budget, spent, &job.estimate) {
+                    BudgetCheck::Blocked { reason } => Some(reason),
+                    BudgetCheck::OverMonthlyLimit { reason } if !waived => Some(reason),
+                    _ => None,
+                };
+                if let Some(reason) = reason.filter(|_| job.state == JobState::Queued) {
+                    job.state = JobState::Held { reason: format!("{reason} Then resume the queue.") };
+                    held += 1;
+                } else {
+                    let cost = job.estimate.cost;
+                    spent = Spent { today: spent.today + cost, session: spent.session + cost, month: spent.month + cost };
+                }
+            }
+            queue.dirty |= held > 0;
+        }
+        if held > 0 {
+            self.notice(Notice::info(
+                "Jobs on hold",
+                format!("{held} job(s) would pass a spending limit and wait on the Queue page. Settings → Costs changes the limits."),
+            ));
+        }
+    }
+
+    /// The same as [`Session::spent`], read from the library now: other programs spend too, and
+    /// a decision about money must not rest on what was so a moment ago.
+    pub(crate) fn spent_now(&self) -> Result<Spent, superimage_library::LibraryError> {
+        let profile = self.active_profile_id();
+        let since = |start| self.services.library.spent_since(start, Some(&profile));
+        Ok(Spent {
+            today: since(start_of_today())?,
+            month: since(start_of_budget_month(self.settings.budget.month_start_day))?,
+            session: self.spent_session,
+        })
     }
 
     /// What has been spent today (this profile, from the library's records) and this session.
@@ -672,12 +813,12 @@ impl Session {
         let used = self.spent().month;
         let Some(share) = superimage_core::budget::month_share(&budget, used) else { return };
         let Some(level) = superimage_core::budget::month_warning(share) else { return };
-        let start = start_of_budget_month(budget.month_start_day);
-        let (warned_start, warned_level) = self.month_warned;
-        if warned_start == start && warned_level >= level {
+        let about = MonthLimits { start: start_of_budget_month(budget.month_start_day), credits: budget.monthly_credits, gems: budget.monthly_gems };
+        let (warned_about, warned_level) = &self.month_warned;
+        if *warned_about == about && *warned_level >= level {
             return;
         }
-        self.month_warned = (start, level);
+        self.month_warned = (about, level);
         let of = |used: f64, limit: Option<f64>, unit: &str| {
             limit.map(|limit| format!("{} of {} {unit}", superimage_core::cost::amount(used), superimage_core::cost::amount(limit)))
         };
@@ -828,6 +969,8 @@ impl Session {
         }
         if self.last_library_check.is_none_or(|at| at.elapsed() >= LIBRARY_CHECK_INTERVAL) {
             self.last_library_check = Some(Instant::now());
+            self.refresh_settings();
+            self.adopt_workspace();
             let latest = self.services.library.latest_id().ok().flatten();
             if latest != self.latest_library_id {
                 self.latest_library_id = latest;
@@ -837,6 +980,9 @@ impl Session {
             self.look_after_queue();
         }
         self.save_workspace(false);
+        if self.limits_checked != self.spend_revision {
+            self.hold_over_limits();
+        }
         self.warn_about_month();
         changed
     }
@@ -876,11 +1022,22 @@ impl Session {
                     }
                 }
             }
+            Event::Refunded { cost, profile } => {
+                self.spent_session =
+                    Cost { credits: (self.spent_session.credits - cost.credits).max(0.0), gems: (self.spent_session.gems - cost.gems).max(0.0) };
+                self.spend_revision += 1;
+                if profile == self.active_profile_id()
+                    && let Some(account) = self.account.as_mut()
+                {
+                    account.credits += cost.credits;
+                    account.gems += cost.gems;
+                }
+            }
             Event::LibraryChanged => self.library_changed(),
             Event::Task { id, result } => self.task_finished(id, result),
             Event::Stream(event) => self.claude.director.log.push(event),
             Event::ClaudeSpent(cost, feature) => self.claude.book(cost, feature),
-            Event::WatchFound { folder, path } => commands::watch_found(self, &folder, path),
+            Event::WatchFound { folder, path, stamp } => commands::watch_found(self, &folder, path, stamp),
             Event::Notice(notice) => self.notice(notice),
         }
     }
@@ -1022,7 +1179,7 @@ impl Drop for Session {
 /// The settings file, or the defaults; when the file was damaged, also what to tell the user
 /// (the damaged file is kept beside it).
 fn load_settings(dir: &std::path::Path) -> (Settings, Option<Notice>) {
-    let path = dir.join("settings.json");
+    let path = dir.join(SETTINGS_FILE);
     match std::fs::read(&path) {
         Ok(bytes) => match Settings::from_json(&bytes) {
             Ok(settings) => (settings, None),
@@ -1045,7 +1202,7 @@ fn load_settings(dir: &std::path::Path) -> (Settings, Option<Notice>) {
 }
 
 fn load_workspace(dir: &std::path::Path) -> (Workspace, Option<Notice>) {
-    let path = dir.join("workspace.json");
+    let path = dir.join(WORKSPACE_FILE);
     match std::fs::read(&path) {
         Ok(bytes) => match Workspace::read(&bytes) {
             Ok(workspace) => (workspace, None),
@@ -1064,39 +1221,69 @@ fn load_workspace(dir: &std::path::Path) -> (Workspace, Option<Notice>) {
     }
 }
 
-/// Unix ms of local midnight today.
+const SETTINGS_FILE: &str = "settings.json";
+const WORKSPACE_FILE: &str = "workspace.json";
+/// Marks a job the user let pass the monthly limit ("this time anyway").
+const OVER_LIMIT: &str = "overLimit";
+
+/// A file as this session last read or wrote it, and what tells that state from a later one.
+struct OnDisk<T> {
+    stamp: Option<(u64, std::time::SystemTime)>,
+    content: T,
+}
+
+fn stamp_of(path: &std::path::Path) -> Option<(u64, std::time::SystemTime)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
+
+fn read_settings(path: &std::path::Path) -> Option<Settings> {
+    let bytes = std::fs::read(path).ok()?;
+    Settings::from_json(&bytes).map_err(|error| log::warn!("the changed settings could not be read: {error}")).ok()
+}
+
+/// The budget month a warning was about, with its limits: a raised limit warns again.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct MonthLimits {
+    start: i64,
+    credits: Option<f64>,
+    gems: Option<f64>,
+}
+
 /// What `Session::spent` cached: (start of the day, start of the budget month, spend and library
 /// revisions, profile) and the amounts (today, this budget month).
 type SpentKey = ((i64, i64, u64, u64, String), (Cost, Cost));
 
 /// The budget month that holds `today`: its first and last day, for a month that starts on
 /// `start_day` (the billing day, say; in shorter months it starts on their last day).
-pub fn budget_month(today: chrono::NaiveDate, start_day: u32) -> (chrono::NaiveDate, chrono::NaiveDate) {
-    use chrono::{Datelike as _, Months};
-    let start_in = |month: chrono::NaiveDate| -> chrono::NaiveDate {
-        let length = month.checked_add_months(Months::new(1)).and_then(|next| next.pred_opt()).map_or(28, |last| last.day());
-        month.with_day(start_day.clamp(1, length)).unwrap_or(month)
+pub fn budget_month(today: Date, start_day: u32) -> (Date, Date) {
+    let start_in = |month: Date| -> Date {
+        let day = i8::try_from(start_day).unwrap_or(i8::MAX).clamp(1, month.days_in_month());
+        month.with().day(day).build().unwrap_or(month)
     };
-    let this_month = today.with_day(1).unwrap_or(today);
-    let this_start = start_in(this_month);
-    let first = if today >= this_start { this_start } else { this_month.checked_sub_months(Months::new(1)).map_or(this_start, start_in) };
-    let next = first.with_day(1).and_then(|month| month.checked_add_months(Months::new(1))).map_or(first, start_in);
-    (first, next.pred_opt().unwrap_or(next))
+    let this_start = start_in(today);
+    let first = if today >= this_start { this_start } else { today.first_of_month().yesterday().map_or(this_start, start_in) };
+    let next = first.last_of_month().tomorrow().map_or(first, start_in);
+    (first, next.yesterday().unwrap_or(next))
 }
 
 /// Unix ms of local midnight on the first day of the current budget month.
 pub fn start_of_budget_month(start_day: u32) -> i64 {
-    let (first, _) = budget_month(chrono::Local::now().date_naive(), start_day);
-    first
-        .and_hms_opt(0, 0, 0)
-        .and_then(|midnight| midnight.and_local_timezone(chrono::Local).earliest())
-        .map_or(0, |midnight| midnight.timestamp_millis())
+    let (first, _) = budget_month(today(), start_day);
+    start_of_day(first)
 }
 
+/// Unix ms of local midnight today.
 pub fn start_of_today() -> i64 {
-    let now = chrono::Local::now();
-    now.date_naive()
-        .and_hms_opt(0, 0, 0)
-        .and_then(|midnight| midnight.and_local_timezone(chrono::Local).earliest())
-        .map_or(0, |midnight| midnight.timestamp_millis())
+    start_of_day(today())
+}
+
+/// Today's local date.
+pub fn today() -> Date {
+    ZonedDateTime::now().date()
+}
+
+/// Unix ms of a local day's first moment (after midnight where the clocks skip it).
+pub fn start_of_day(day: Date) -> i64 {
+    day.to_zoned_datetime(TimeZone::system()).map_or(0, |start| start.timestamp().as_millisecond())
 }

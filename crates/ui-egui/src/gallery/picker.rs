@@ -530,10 +530,12 @@ fn tile(app: &mut App, ui: &mut Ui, t: &Tokens, item: &Item, side: f32, selected
             if hover_on { m.hover_in } else { m.hover_out },
             ease_standard,
         );
+        app.images.show_thumbs_at(side * ui.ctx().pixels_per_point());
         let texture = item.thumb(app);
         let image = texture.as_ref().map(|texture| (texture.id(), texture.resolution_vec2()));
         let loaded = ui.ctx().animate_bool_with_time(response.id.with("loaded"), image.is_some(), m.crossfade);
-        let phase = if loaded < 1.0 && item.ready() { skeleton_phase(ui, fx) } else { 0.0 };
+        let failed = image.is_none() && item.failed(app);
+        let phase = if loaded < 1.0 && item.ready() && !failed { skeleton_phase(ui, fx) } else { 0.0 };
         let caption = (hover > 0.01 || selected).then(|| {
             layout(
                 ui.painter(),
@@ -546,6 +548,9 @@ fn tile(app: &mut App, ui: &mut Ui, t: &Tokens, item: &Item, side: f32, selected
         let look = TileLook { hover, selected, check: None, focus: response.has_focus(), loaded, phase, caption_lift: 0.0 };
         // Inside the tile, so the grid's clip keeps the whole ring (see `tile::paint_ringed`).
         crate::gallery::tile::paint_ringed(ui, rect, response.id, image, caption, look);
+        if failed {
+            icons::paint(ui, rect, Icon::Warning, 24.0, t.text.faint);
+        }
         if !item.ready() {
             ui.painter().text(rect.center(), Align2::CENTER_CENTER, "Being made", FontId::new(t.font.caption, theme::medium()), t.text.muted);
         }

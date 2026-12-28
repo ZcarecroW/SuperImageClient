@@ -4,7 +4,7 @@ use serde_json::{Map, Value, json};
 use superimage_core::draft::{ControlInput, ImageInput, StyleChoice};
 use superimage_core::settings::merge;
 use superimage_core::wildcards::WildcardList;
-use superimage_core::workspace::{Preset, PresetScope, Snippet};
+use superimage_core::workspace::{MAX_PRESETS, MAX_SNIPPETS, MAX_WILDCARD_LISTS, Preset, PresetScope, Snippet};
 use superimage_core::{ComposeMode, Draft, ImageRef, ModelKind};
 
 use super::{CommandSpec, Params, always};
@@ -169,15 +169,19 @@ fn set_draft(session: &mut Session, params: &Value) -> Result<Value, CommandErro
         return Err(CommandError::BadParam { command: DRAFT_SET, name: "params", expected: "an object of form fields" });
     };
     let mut patch = patch.clone();
-    // The model has its own command, which adapts the form to it.
     let model = patch.remove("modelId").or_else(|| patch.remove("model")).and_then(|model| model.as_str().map(str::to_owned));
     // Looked up before anything changes: an unknown model must not leave half of the request done.
-    if let Some(key) = &model
-        && session.model_by_key(key).is_none()
-    {
-        return Err(CommandError::NotFound(format!("There is no model \"{key}\".")));
-    }
-    let label = if patch.len() == 1 && patch.contains_key("prompt") { "Edit prompt" } else { "Change settings" };
+    let model = match model {
+        Some(key) => Some(session.model_by_key(&key).cloned().ok_or_else(|| CommandError::NotFound(format!("There is no model \"{key}\".")))?),
+        None => None,
+    };
+    let label = match (&model, patch.len()) {
+        (Some(_), 0) => "Choose model",
+        (None, 1) if patch.contains_key("prompt") => "Edit prompt",
+        _ => "Change settings",
+    };
+    let sets_seed = patch.contains_key("seed");
+    let current = session.draft_model().cloned();
     session.edit(label, |workspace| {
         let mut value = serde_json::to_value(&workspace.draft).map_err(|error| CommandError::Failed(error.to_string()))?;
         merge(&mut value, &Value::Object(patch));
@@ -189,13 +193,17 @@ fn set_draft(session: &mut Session, params: &Value) -> Result<Value, CommandErro
         draft.count = draft.count.clamp(1, superimage_core::request::MAX_COUNT);
         draft.batch.repeats = draft.batch.repeats.clamp(1, 50);
         draft.batch.random_count = draft.batch.random_count.clamp(1, 200);
+        if let Some(model) = &model {
+            draft.adapt_to(model);
+        }
+        if sets_seed {
+            let seed = draft.seed;
+            crate::planning::set_form_seed(&mut draft, model.as_ref().or(current.as_ref()), seed);
+        }
         workspace.draft = draft;
         Ok(())
     })?;
-    if let Some(model) = model {
-        return set_model(session, &json!({ "model": model }));
-    }
-    Ok(Value::Null)
+    Ok(model.map_or(Value::Null, |model| json!({ "model": model.id, "title": model.title, "kind": model.kind() })))
 }
 
 fn set_model(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
@@ -262,8 +270,9 @@ fn set_image(session: &mut Session, params: &Value) -> Result<Value, CommandErro
 
 fn new_seed(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
     let seed = session.random.next_seed();
+    let model = session.draft_model().cloned();
     session.edit("New seed", |workspace| {
-        workspace.draft.seed = Some(seed);
+        crate::planning::set_form_seed(&mut workspace.draft, model.as_ref(), Some(seed));
         Ok(())
     })?;
     Ok(json!({ "seed": seed }))
@@ -327,7 +336,10 @@ fn from_image(session: &mut Session, params: &Value) -> Result<Value, CommandErr
     if let Some(as_typed) = image.params.get("promptAsTyped").and_then(Value::as_str) {
         stored.prompt = as_typed.to_owned();
     }
-    stored.seed = image.seed.or(stored.seed);
+    if let Some(seed) = image.seed {
+        let model = stored.model_id.as_ref().and_then(|id| session.catalog.model(id));
+        crate::planning::set_form_seed(&mut stored, model, Some(seed));
+    }
     stored.mode = ComposeMode::Single;
     let preset = Preset { scope, draft: stored, ..Preset::default() };
     session.edit("Remix", |workspace| {
@@ -391,6 +403,15 @@ fn set_mode(session: &mut Session, params: &Value) -> Result<Value, CommandError
     Ok(Value::Null)
 }
 
+/// Whether one more fits: a file with more entries than the app reads would not open again.
+fn room(there: usize, most: usize, what: &str) -> Result<(), CommandError> {
+    if there < most {
+        Ok(())
+    } else {
+        Err(CommandError::Failed(format!("There are {there} {what} already, the most the app keeps. Delete some first.")))
+    }
+}
+
 fn scope_of(p: &Params<'_>) -> Result<PresetScope, CommandError> {
     match p.opt_str("scope")?.as_deref() {
         None | Some("everything") => Ok(PresetScope::Everything),
@@ -413,6 +434,7 @@ fn save_preset(session: &mut Session, params: &Value) -> Result<Value, CommandEr
     let scope = scope_of(&p)?;
     let description = p.opt_str("description")?.unwrap_or_default();
     let id = session.edit("Save preset", |workspace| {
+        room(workspace.presets.len(), MAX_PRESETS, "presets")?;
         let id = workspace.next_id();
         let draft = workspace.draft.clone();
         workspace.presets.push(Preset { id, name, scope, draft, description });
@@ -490,6 +512,7 @@ fn add_snippet(session: &mut Session, params: &Value) -> Result<Value, CommandEr
     let category = p.opt_str("category")?.filter(|category| !category.trim().is_empty()).unwrap_or_else(|| "Mine".to_owned());
     let negative = p.bool_or("negative", false)?;
     let id = session.edit("Add snippet", |workspace| {
+        room(workspace.snippets.len(), MAX_SNIPPETS, "snippets")?;
         let id = workspace.next_id();
         workspace.snippets.push(Snippet { id, category, name, text, negative });
         Ok(id)
@@ -556,7 +579,10 @@ fn set_wildcard(session: &mut Session, params: &Value) -> Result<Value, CommandE
     session.edit("Save wildcard list", |workspace| {
         match workspace.wildcards.iter_mut().find(|list| list.name.eq_ignore_ascii_case(&name)) {
             Some(list) => list.values = values,
-            None => workspace.wildcards.push(WildcardList { name: name.clone(), values }),
+            None => {
+                room(workspace.wildcards.len(), MAX_WILDCARD_LISTS, "wildcard lists")?;
+                workspace.wildcards.push(WildcardList { name: name.clone(), values });
+            }
         }
         Ok(())
     })?;

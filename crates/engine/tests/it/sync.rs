@@ -319,3 +319,120 @@ fn the_cloud_cache_reports_its_size_and_clears() {
     assert_eq!(session.cache_usage().unwrap().files, 0);
     assert!(!fixture.session.services().data_dir.join("cache").join("web").join("one").exists());
 }
+
+#[test]
+fn a_picture_the_queue_is_about_to_fetch_is_left_to_its_job() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    session.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(session, json!({"prompt": "a comet", "width": 512, "height": 512}));
+    // Sent and asked for once: the picture is finished right after that, unknown to the job.
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    session.step_runner();
+    session.pump();
+    let JobState::Running { batch_id, .. } = session.jobs()[0].state.clone() else { panic!("{:?}", session.jobs()[0].state) };
+    let id = add(session, json!({"target": "library", "auto": false}));
+    let first = sync(session, &id);
+    assert_eq!((report(&first).downloaded, report(&first).pending), (0, 1), "{first:?}");
+    run_queue(session);
+    let JobState::Done { images, .. } = session.jobs()[0].state.clone() else { panic!("{:?}", session.jobs()[0].state) };
+    let made = session.library().get(images[0]).unwrap().unwrap();
+    assert_eq!((made.batch_id.as_ref(), made.cost_credits), (Some(&batch_id), 1.0), "its job stored it, with what it cost");
+    sync(session, &id);
+    assert_eq!(session.library().search(&LibraryQuery { limit: 10, ..LibraryQuery::default() }).unwrap().total, 1, "and it is there once");
+}
+
+#[test]
+fn a_copy_goes_to_the_recycle_bin_only_when_its_picture_is_really_gone() {
+    let mut fixture = fixture();
+    fixture.session.library().set_recycle_dir(Some(out(&fixture, "recycle-bin")));
+    let trips = folder(&fixture.api, "Trips");
+    let other = folder(&fixture.api, "Not synced");
+    let moving = fixture.api.seed_image(Some(&trips), "a parrot");
+    let leaving = fixture.api.seed_image(Some(&trips), "a mountain");
+    fixture.api.seed_image(Some(&trips), "a harbour");
+    let target = out(&fixture, "mirror");
+    let id = add(
+        &mut fixture.session,
+        json!({"target": "folder", "path": target, "deletions": "mirror", "auto": false, "scope": "folders", "folders": [trips]}),
+    );
+    sync(&mut fixture.session, &id);
+    assert_eq!(files(&target).len(), 3);
+    // One moves between synced folders while they are listed: no listing shows it, yet it is there.
+    fixture.api.hide_from_listings(&moving);
+    fixture.api.move_image(&leaving, Some(&other)).unwrap();
+    let after = sync(&mut fixture.session, &id);
+    let left = files(&target);
+    assert!(left.iter().any(|path| path.contains("parrot")), "it is still in a synced folder: {left:?}");
+    assert!(!left.iter().any(|path| path.contains("mountain")), "this one left the synced folders: {left:?}, {after:?}");
+}
+
+#[test]
+fn a_record_that_cannot_be_read_stops_the_run_instead_of_copying_everything_again() {
+    let mut fixture = fixture();
+    let trips = folder(&fixture.api, "Trips");
+    fixture.api.seed_image(Some(&trips), "a parrot");
+    let target = out(&fixture, "synced");
+    let id = add(&mut fixture.session, json!({"target": "folder", "path": target, "auto": false}));
+    sync(&mut fixture.session, &id);
+    assert_eq!(files(&target).len(), 1);
+    let record = fixture.dir.join("data").join("sync").join(format!("{id}.json"));
+    std::fs::write(&record, "{\"items\": {\"im").unwrap();
+    let broken = sync(&mut fixture.session, &id);
+    assert!(report(&broken).errors.iter().any(|error| error.contains("record")), "{broken:?}");
+    assert_eq!(files(&target).len(), 1, "nothing is there twice");
+    // Another place starts afresh, as the message says.
+    let elsewhere = out(&fixture, "elsewhere");
+    fixture.session.execute(s::SYNC_UPDATE, &json!({"id": id, "path": elsewhere})).unwrap();
+    sync(&mut fixture.session, &id);
+    assert_eq!(files(&elsewhere).len(), 1);
+}
+
+#[test]
+fn a_target_changed_during_a_run_gets_every_picture() {
+    let mut fixture = fixture();
+    let trips = folder(&fixture.api, "Trips");
+    for prompt in ["a parrot", "a mountain", "a harbour"] {
+        fixture.api.seed_image(Some(&trips), prompt);
+    }
+    let (first, second) = (out(&fixture, "first"), out(&fixture, "second"));
+    let id = add(&mut fixture.session, json!({"target": "folder", "path": first, "auto": false}));
+    // The second picture's download waits until the target was changed.
+    let (began, begins) = std::sync::mpsc::channel();
+    let (go, goes) = std::sync::mpsc::channel::<()>();
+    let goes = std::sync::Mutex::new(goes);
+    let count = std::sync::atomic::AtomicUsize::new(0);
+    fixture.api.set_pictures(Box::new(move |_| {
+        if count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 1 {
+            let _ = began.send(());
+            let _ = goes.lock().unwrap().recv_timeout(std::time::Duration::from_secs(5));
+        }
+        superimage_api::MOCK_PNG.to_vec()
+    }));
+    fixture.session.execute(s::SYNC_RUN, &json!({"id": id})).unwrap();
+    begins.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+    fixture.session.execute(s::SYNC_UPDATE, &json!({"id": id, "path": second})).unwrap();
+    go.send(()).unwrap();
+    settle(&mut fixture.session);
+    let after = sync(&mut fixture.session, &id);
+    assert_eq!(files(&second).len(), 3, "the new target has them all: {after:?}");
+}
+
+#[test]
+fn copies_do_not_go_where_a_watch_folder_would_process_them() {
+    let mut fixture = fixture();
+    let watched = out(&fixture, "watched");
+    std::fs::create_dir_all(&watched).unwrap();
+    let session = &mut fixture.session;
+    session.execute(c::WATCH_ADD, &json!({"path": watched.to_string_lossy(), "tool": "removeBackground"})).unwrap();
+    let refused = session.execute(s::SYNC_ADD, &json!({"target": "folder", "path": watched, "auto": false})).unwrap_err();
+    assert!(refused.to_string().contains("watch folder"), "{refused}");
+    // The other way round: the library's own folder and a synced folder are not watched.
+    let synced = fixture.dir.join("synced");
+    add(session, json!({"target": "folder", "path": synced, "auto": false}));
+    std::fs::create_dir_all(&synced).unwrap();
+    for own in [synced, session.library().root().to_path_buf(), fixture.dir.clone()] {
+        let refused = session.execute(c::WATCH_ADD, &json!({"path": own.to_string_lossy(), "tool": "removeBackground"}));
+        assert_eq!(refused.is_err(), own != fixture.dir, "{}: {refused:?}", own.display());
+    }
+}

@@ -9,7 +9,7 @@
 //! per-call `max_cost` above the user's confirmation threshold.
 
 use std::io::{BufRead, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use serde_json::{Map, Value, json};
@@ -45,9 +45,25 @@ const MAX_PREVIEWS: usize = 4;
 const BLOCKED_PREFIXES: &[&str] = &["profile.", "claude.", "watch.add", "watch.update"];
 
 /// Settings an agent may not change through `settings.update`: the spending limits and the
-/// confirmation threshold are the user's alone, and so are the accounts, Claude and the watch
-/// folders (see [`BLOCKED_PREFIXES`]).
-const USER_ONLY_SETTINGS: &[&str] = &["budget", "profiles", "activeProfile", "claude", "watchFolders"];
+/// confirmation threshold are the user's alone, and so are the accounts, Claude, the watch
+/// folders (see [`BLOCKED_PREFIXES`]), the updates and the place of the library.
+const USER_ONLY_SETTINGS: &[&str] = &["budget", "profiles", "activeProfile", "claude", "watchFolders", "updates", "library/dir"];
+
+/// Whether a settings patch changes the setting at `path` ("budget", "library/dir"), also by
+/// replacing or resetting something it is in.
+fn changes(patch: &Value, path: &str) -> bool {
+    let mut at = patch;
+    for key in path.split('/') {
+        match at {
+            Value::Object(map) => match map.get(key) {
+                Some(next) => at = next,
+                None => return false,
+            },
+            _ => return true,
+        }
+    }
+    true
+}
 
 /// Whether `command` with `params` deletes from the Supermachine gallery, which cannot be undone.
 fn deletes_in_cloud(command: &str, params: &Value) -> bool {
@@ -351,7 +367,7 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
             tool(
                 "run_command",
                 "Run an app command",
-                "Runs an app command by id. Commands that spend, touch files, accounts, settings or Claude are refused here; use the typed tools.",
+                "Runs an app command by id. Commands that spend, and the user's accounts, limits, Claude features and watch folders, are refused here; use the typed tools. Local files are read only in the folders this server was given (--allow-read), and an export never replaces a file.",
                 json!({"id": {"type": "string"}, "params": {"type": "object"}}),
                 false,
             ),
@@ -380,7 +396,7 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
             "get_account" => self.get_account(),
             "list_models" => self.list_models(&args),
             "get_model" => self.get_model(&args),
-            "estimate_cost" => self.backend.run("generate.quote", request_params(&args)).map(text_result),
+            "estimate_cost" => self.request(&args).and_then(|params| self.backend.run("generate.quote", params)).map(text_result),
             "generate_image" => self.generate(&args, progress.as_ref(), output),
             "wait_for_jobs" => self.wait_for_jobs(&args, progress.as_ref(), output),
             "run_tool" => self.run_tool(&args, progress.as_ref(), output),
@@ -458,9 +474,16 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
     /// Checks a planned spend against this run's limits and the per-call `max_cost`.
     fn check_spend(&mut self, quote: &Value, max_cost: Option<f64>) -> Result<(f64, f64, u32), BackendError> {
         let credits = quote.pointer("/estimate/cost/credits").and_then(Value::as_f64).unwrap_or(0.0);
-        let gems = quote.pointer("/estimate/cost/gems").and_then(Value::as_f64).unwrap_or(0.0);
+        let least = quote.pointer("/estimate/cost/gems").and_then(Value::as_f64).unwrap_or(0.0);
+        // A model without a published price can cost up to its dearest options: that is what the
+        // limits, `max_cost` and the user's threshold are held against.
+        let gems = quote.pointer("/estimate/gemsUpTo").and_then(Value::as_f64).unwrap_or(least).max(least);
         let images = quote.get("images").and_then(Value::as_u64).unwrap_or(1) as u32;
-        let price = if gems > 0.0 { format!("{credits} credits + {gems} gems") } else { format!("{credits} credits") };
+        let price = match (gems > 0.0, gems > least) {
+            (false, _) => format!("{credits} credits"),
+            (true, false) => format!("{credits} credits + {gems} gems"),
+            (true, true) => format!("{credits} credits + {least} to {gems} gems (Supermachine publishes no exact price)"),
+        };
         if let Some(limit) = self.limits.max_credits
             && self.spent.credits + credits > limit + 1e-9
         {
@@ -511,7 +534,7 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
 
     fn generate(&mut self, args: &Map<String, Value>, progress: Option<&Value>, output: &mut dyn Write) -> Result<Value, BackendError> {
         self.ensure_catalog()?;
-        let params = request_params(args);
+        let params = self.request(args)?;
         let quote = self.backend.run("generate.quote", params.clone())?;
         let (credits, gems, images) = self.check_spend(&quote, args.get("max_cost").and_then(Value::as_f64))?;
         let mut confirmed = params;
@@ -579,6 +602,61 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
         }
         content.insert(0, json!({"type": "text", "text": text.to_string()}));
         Ok(json!({"content": content}))
+    }
+
+    /// The engine's parameters for a generation tool call.
+    fn request(&self, args: &Map<String, Value>) -> Result<Value, BackendError> {
+        let mut params = request_params(args);
+        self.confine_files(&mut params)?;
+        Ok(params)
+    }
+
+    /// Every image reference to a local file, however deep in `value` (a premium model's form, a
+    /// draft), must lie in a folder this server may read.
+    fn confine_files(&self, value: &mut Value) -> Result<(), BackendError> {
+        match value {
+            Value::Object(map) => {
+                if map.get("from").and_then(Value::as_str) == Some("file") {
+                    let path = confined(map.get("value").and_then(Value::as_str).unwrap_or_default(), &self.limits.read_roots)?;
+                    map.insert("value".into(), Value::from(path.to_string_lossy().into_owned()));
+                }
+                map.values_mut().try_for_each(|value| self.confine_files(value))
+            }
+            Value::Array(list) => list.iter_mut().try_for_each(|value| self.confine_files(value)),
+            _ => Ok(()),
+        }
+    }
+
+    /// The files a generic command names: read only in the folders this server may read, and an
+    /// export makes a new file, it never replaces one.
+    fn confine_command(&self, id: &str, params: &mut Value) -> Result<(), BackendError> {
+        self.confine_files(params)?;
+        match id {
+            "library.import" => {
+                for path in params.get_mut("paths").and_then(Value::as_array_mut).into_iter().flatten() {
+                    let allowed = confined(path.as_str().unwrap_or_default(), &self.limits.read_roots)?;
+                    *path = Value::from(allowed.to_string_lossy().into_owned());
+                }
+            }
+            "draft.setImage" => {
+                if let Some(image) = params.get_mut("image").filter(|image| image.is_string())
+                    && let Some(allowed) = self.image_argument(Some(image))?
+                {
+                    *image = allowed;
+                }
+            }
+            "library.exportZip" | "library.contactSheet" => {
+                let path = Path::new(params.get("path").and_then(Value::as_str).unwrap_or_default());
+                if !path.is_absolute() {
+                    return Err(BackendError::new("BAD_PARAM", "Give an absolute path."));
+                }
+                if path.exists() {
+                    return Err(BackendError::new("FILE_EXISTS", format!("{} exists already; name a new file.", path.display())));
+                }
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
     fn image_argument(&self, value: Option<&Value>) -> Result<Option<Value>, BackendError> {
@@ -669,9 +747,11 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
             };
             return Err(BackendError::new("NOT_ALLOWED", format!("{id} is not available through run_command: {why}.")));
         }
-        let params = args.get("params").cloned().unwrap_or(Value::Null);
+        let mut params = args.get("params").cloned().unwrap_or(Value::Null);
+        self.confine_command(id, &mut params)?;
+        // The command takes the patch bare too.
         if id == "settings.update"
-            && let Some(key) = USER_ONLY_SETTINGS.iter().find(|key| params.pointer(&format!("/patch/{key}")).is_some())
+            && let Some(key) = USER_ONLY_SETTINGS.iter().find(|key| changes(params.get("patch").unwrap_or(&params), key))
         {
             return Err(BackendError::new("NOT_ALLOWED", format!("The user changes `{key}` themselves, in the app's Settings.")));
         }
@@ -806,13 +886,15 @@ mod tests {
         calls: Vec<(String, Value)>,
         /// Window requests (`Backend::ui`), such as asking the user to confirm a deletion.
         ui_calls: Vec<(String, Value)>,
+        /// What a request costs (3 credits for two pictures unless set).
+        quote: Option<Value>,
     }
 
     impl Backend for Fake {
         fn run(&mut self, command: &str, params: Value) -> Result<Value, BackendError> {
             self.calls.push((command.to_owned(), params));
             Ok(match command {
-                "generate.quote" => json!({"estimate": {"cost": {"credits": 3.0, "gems": 0.0}}, "images": 2}),
+                "generate.quote" => self.quote.clone().unwrap_or_else(|| json!({"estimate": {"cost": {"credits": 3.0, "gems": 0.0}}, "images": 2})),
                 "generate.request" => json!({"jobs": [1]}),
                 "models.list" => json!([{"id": "m"}]),
                 "cache.status" => json!({"task": 7}),
@@ -897,6 +979,23 @@ mod tests {
     }
 
     #[test]
+    fn a_price_only_known_from_below_counts_as_its_highest() {
+        let quote = json!({"estimate": {"cost": {"credits": 0.0, "gems": 16.0}, "exact": false, "gemsUpTo": 400.0}, "images": 1});
+        let server = |limits| McpServer::new(Fake { quote: Some(quote.clone()), ..Fake::default() }, limits);
+        let ask = |server: &mut McpServer<Fake>, most: Option<f64>| {
+            let mut arguments = json!({"model": "m", "prompt": "x", "wait": false});
+            if let Some(most) = most {
+                arguments["max_cost"] = json!(most);
+            }
+            let (answer, _) = call(server, "generate_image", arguments);
+            answer["result"]["isError"] != true
+        };
+        assert!(!ask(&mut server(Limits { max_gems: Some(100.0), ..Limits::default() }), None), "it may pass this run's limit");
+        assert!(!ask(&mut server(Limits::default()), Some(100.0)), "it may cost more than the caller allows");
+        assert!(ask(&mut server(Limits::default()), Some(400.0)));
+    }
+
+    #[test]
     fn agents_reach_what_the_window_does_except_keys_claude_watch_folders_and_limits() {
         let mut server = McpServer::new(Fake::default(), Limits::default());
         let listed = server.backend.ui_or_list().unwrap();
@@ -915,11 +1014,42 @@ mod tests {
         let (ok, _) = call(&mut server, "run_command", json!({"id": "settings.update", "params": {"patch": {"notifications": {"enabled": false}}}}));
         assert!(ok["result"].get("isError").is_none(), "{ok}");
         for key in USER_ONLY_SETTINGS {
-            let (blocked, _) = call(&mut server, "run_command", json!({"id": "settings.update", "params": {"patch": {*key: {}}}}));
-            assert_eq!(blocked["result"]["isError"], true, "{key}");
+            let change = key.split('/').rev().fold(json!({}), |inner, key| json!({key: inner}));
+            // The engine takes the patch bare as well: that way around must be closed too.
+            for params in [json!({"patch": change}), change.clone()] {
+                let (blocked, _) = call(&mut server, "run_command", json!({"id": "settings.update", "params": params}));
+                assert_eq!(blocked["result"]["isError"], true, "{key}: {params}");
+            }
         }
+        let (blocked, _) = call(&mut server, "run_command", json!({"id": "settings.update", "params": {"patch": {"library": null}}}));
+        assert_eq!(blocked["result"]["isError"], true, "resetting the library's settings resets its place");
         let ran: Vec<&str> = server.backend.calls.iter().map(|(command, _)| command.as_str()).collect();
         assert_eq!(ran, ["settings.update"], "only the allowed patch ran");
+    }
+
+    #[test]
+    fn files_are_read_only_where_the_user_allows_it_whichever_parameter_names_them() {
+        let folder = std::env::temp_dir().join(format!("superimage-mcp-test-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("open")).unwrap();
+        let (open, private) = (folder.join("open").join("a.png"), folder.join("private.png"));
+        std::fs::write(&open, b"x").unwrap();
+        std::fs::write(&private, b"x").unwrap();
+        let limits = Limits { read_roots: vec![folder.join("open")], ..Limits::default() };
+        let mut server = McpServer::new(Fake::default(), limits);
+        let mut refused = |tool: &str, arguments: Value| call(&mut server, tool, arguments).0["result"].get("isError").is_some();
+        let form = |path: &Path| json!({"model": "m", "prompt": "x", "wait": false, "inputs": {"frames": [{"from": "file", "value": path}]}});
+        let command = |id: &str, params: Value| json!({"id": id, "params": params});
+        for (path, wrong) in [(&private, true), (&open, false)] {
+            assert_eq!(refused("generate_image", form(path)), wrong, "a premium form, {path:?}");
+            assert_eq!(refused("estimate_cost", form(path)), wrong);
+            assert_eq!(refused("run_command", command("library.import", json!({"paths": [path]}))), wrong, "an import, {path:?}");
+            assert_eq!(refused("run_command", command("draft.setImage", json!({"slot": "img2img", "image": path}))), wrong);
+            assert_eq!(refused("run_command", command("draft.set", json!({"img2img": {"image": {"from": "file", "value": path}}}))), wrong);
+        }
+        assert!(!refused("run_command", command("draft.setImage", json!({"slot": "img2img", "image": 12}))), "a library image needs no folder");
+        assert!(refused("run_command", command("library.exportZip", json!({"path": private}))), "an export replaces nothing");
+        assert!(!refused("run_command", command("library.exportZip", json!({"path": folder.join("new.zip")}))));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

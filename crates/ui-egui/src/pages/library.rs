@@ -257,6 +257,18 @@ impl LibraryPage {
         matches!(self.tab, Tab::Cloud)
     }
 
+    /// Shows the pictures on this computer (from "Show in library" elsewhere): the grid, not a
+    /// comparison left open.
+    pub fn show_local(&mut self) {
+        self.tab = Tab::Local;
+        self.view = View::default();
+    }
+
+    /// The cloud videos picked (Delete acts on them while they are shown).
+    pub fn picked_videos(&self) -> &[RemoteId] {
+        if self.cloud.videos { &self.cloud.selected } else { &[] }
+    }
+
     /// Shows the Supermachine cloud tab.
     pub fn show_cloud(&mut self) {
         self.tab = Tab::Cloud;
@@ -706,6 +718,7 @@ fn grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = GAP;
         egui::ScrollArea::vertical().id_salt("library-grid").auto_shrink([false, false]).show_rows(ui, side, rows, |ui, range| {
+            crate::gallery::tile::reveal_row(app, ui, &grid, range.start, side + GAP);
             for row in range {
                 let start = row * columns;
                 if start >= results.images.len() {
@@ -773,10 +786,17 @@ fn compare_view(app: &mut App, view: &mut CompareView, ui: &mut Ui, t: &Tokens) 
         }
         ui.advance_cursor_after_rect(area);
     });
-    if app.dialog.is_none() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+    if closes(app, ui) {
         open = false;
     }
     open
+}
+
+/// Whether Esc is meant for the view under everything else: not for a dialog, the large view, the
+/// command palette or a menu over it.
+fn closes(app: &App, ui: &Ui) -> bool {
+    let covered = app.dialog.is_some() || app.gallery.lightbox.is_some() || app.palette.open || app.menu_open;
+    !covered && ui.input(|input| input.key_pressed(egui::Key::Escape))
 }
 
 fn side_by_side(app: &mut App, images: &[LibraryImage], ui: &mut Ui, t: &Tokens, area: Rect) {
@@ -1004,7 +1024,7 @@ fn sheet_view(app: &mut App, pending: &mut Vec<Pending>, sheet: &mut SheetView, 
         let params = json!({"cells": cells, "columns": columns.len() * per_cell});
         save_sheet(app, pending, params, ordered.len(), "comparison-grid.png");
     }
-    if app.dialog.is_none() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+    if closes(app, ui) {
         open = false;
     }
     open
@@ -1237,7 +1257,8 @@ fn folders(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
             let selected = !page.cloud.videos && page.cloud.folder.as_ref() == Some(&folder.id);
             // The app's own folder (where new pictures go) shows the Create mark.
             let icon = if own.as_ref() == Some(&folder.id) { Icon::Create } else { Icon::Folder };
-            let row = widgets::list_row(ui, Some(icon), &folder.name, &folder.image_count.to_string(), selected);
+            // Known by its folder, not by its place: a refresh must not put an open menu on another.
+            let row = ui.push_id(&folder.id, |ui| widgets::list_row(ui, Some(icon), &folder.name, &folder.image_count.to_string(), selected)).inner;
             if row.clicked() && !selected {
                 browse_folder(app, page, Some(folder.id.clone()));
             }
@@ -1466,6 +1487,7 @@ fn cloud_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = GAP;
         egui::ScrollArea::vertical().id_salt("cloud-grid").auto_shrink([false, false]).show_rows(ui, side, rows, |ui, range| {
+            crate::gallery::tile::reveal_row(app, ui, &grid, range.start, side + GAP);
             for row in range {
                 let start = row * columns;
                 if start >= cloud.images.len() {
@@ -1528,6 +1550,7 @@ fn video_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
     let side = ((width - GAP * (columns as f32 - 1.0)) / columns as f32).floor().max(1.0);
     let rows = cloud.videos.len().div_ceil(columns) + usize::from(cloud.videos_has_next);
     let order: Vec<RemoteId> = cloud.videos.iter().map(|video| video.id.clone()).collect();
+    app.gallery.shown = Some(crate::gallery::Shown::Videos);
     let mut wants_more = false;
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = GAP;
@@ -1565,7 +1588,8 @@ fn video_grid(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
 
 /// A cloud video: its still with a play mark, status, the "in library" mark and selection.
 fn video_tile(app: &mut App, ui: &mut Ui, t: &Tokens, video: &RemoteVideo, side: f32, selected: bool, in_library: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    let (_, rect) = ui.allocate_space(vec2(side, side));
+    let response = ui.interact(rect, egui::Id::unique(("video-tile", &video.id)), Sense::click());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, CornerRadius::ZERO, t.surface.sunken);
     match video.thumbnail.as_deref().and_then(|url| app.images.web(url)) {
@@ -1820,7 +1844,7 @@ fn sync_strip(app: &mut App, page: &mut LibraryPage, ui: &mut Ui, t: &Tokens) {
             .map(|connection| app.session.sync_status(&connection.id))
             .filter(|status| status.running)
             .fold((0, 0), |(done, total), status| (done + status.done, total + status.total));
-        let fraction = (total > 0).then(|| done as f32 / total as f32);
+        let fraction = (total > 0).then_some(done as f32 / total as f32);
         widgets::progress(ui, fraction, ui.available_width());
         ui.add_space(t.space.tight);
     }
@@ -1967,9 +1991,11 @@ fn sync_dialog(app: &mut App, page: &mut LibraryPage, ctx: &egui::Context, t: &T
             None => close = connections_view(app, &mut dialog, ui, t),
         }
     });
-    if !close && !modal.should_close() {
+    // Asked once: it takes the Esc it reacts to.
+    let leave = modal.should_close();
+    if !close && !leave {
         page.cloud.sync = Some(dialog);
-    } else if modal.should_close() && dialog.editor.is_some() {
+    } else if leave && dialog.editor.is_some() {
         // Esc in the form goes back to the list.
         page.cloud.sync = Some(SyncDialog::default());
     }
@@ -2076,7 +2102,7 @@ fn connection_card(app: &mut App, ui: &mut Ui, t: &Tokens, connection: &SyncConn
         ui.add(egui::Label::new(RichText::new(describe(app, connection)).size(t.font.label).color(t.text.muted)).wrap());
         ui.add_space(t.space.stack);
         if status.running {
-            let fraction = (status.total > 0).then(|| status.done as f32 / status.total as f32);
+            let fraction = (status.total > 0).then_some(status.done as f32 / status.total as f32);
             widgets::progress(ui, fraction, ui.available_width());
             ui.add_space(t.space.tight);
             let phase = if status.phase.is_empty() { "Syncing".to_owned() } else { status.phase.clone() };

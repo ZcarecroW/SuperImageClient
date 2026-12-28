@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use superimage_api::{Api, ApiError, ImageQuery, RateBudget};
 use superimage_core::naming::{self, NameFields};
 use superimage_core::remote::{Folder, FolderSort, RemoteImage};
+use superimage_core::settings::WatchFolder;
 use superimage_core::sync::{
     self as plan_sync, AUTO_INTERVAL_MINUTES, SyncConnection, SyncDeletions, SyncManifest, SyncReport, SyncTarget, SyncedItem,
 };
@@ -32,6 +33,7 @@ use superimage_library::{CacheUsage, DiskCache, SaveSource, name_fields, save_fi
 
 use crate::commands::{CLOUD_FOLDERS, CommandSpec, Params, always, needs_key};
 use crate::commands::{Downloader, Hiccups, Remote, Trouble};
+use crate::runner::Shared;
 use crate::tasks::{TaskId, TaskKind, TaskOutput};
 use crate::{CommandError, Session};
 
@@ -59,6 +61,9 @@ const START_DELAY: Duration = Duration::from_secs(8);
 const AFTER_GENERATION_DELAY: Duration = Duration::from_secs(20);
 /// How often [`tick`] looks at the clock and the queue.
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// Most pictures a mirroring run asks for one by one before it recycles their copies; the rest
+/// waits for the next run.
+const MAX_GONE_CHECKS: usize = 200;
 /// The manifest is saved after this many new copies (a crash repeats at most this many).
 const SAVE_EVERY: usize = 20;
 /// Bytes in a MB of the cache setting.
@@ -141,6 +146,10 @@ pub struct SyncStatus {
     /// Unix ms when the last run ended (0: never).
     pub last_run: i64,
     pub last_report: Option<SyncReport>,
+    /// Counts how often what the connection delivered was forgotten (another target, removed): a
+    /// run from before that must not write its record any more.
+    #[serde(skip)]
+    forgotten: u64,
 }
 
 /// What is kept of a connection's last run between starts.
@@ -256,6 +265,14 @@ fn status_key(id: &str) -> String {
 
 fn manifest_key(id: &str) -> String {
     format!("sync.{id}")
+}
+
+/// Where the records of connections that copy into a folder are (`<id>.json`), below the data
+/// folder: such a connection goes on where it was when the library moves somewhere else.
+const RECORDS_DIR: &str = "sync";
+
+fn record_file(records: &Path, id: &str) -> PathBuf {
+    records.join(format!("{}.json", naming::sanitize_file_name(id)))
 }
 
 // --- Schedule --------------------------------------------------------------------------------
@@ -381,6 +398,8 @@ fn start(session: &mut Session, connections: Vec<SyncConnection>) -> TaskId {
         downloader: Downloader::new(session, &[]),
         template: session.settings.export.name_template.clone(),
         statuses: session.sync.statuses.clone(),
+        shared: session.shared.clone(),
+        records: session.services.data_dir.join(RECORDS_DIR),
     };
     let label = match connections.as_slice() {
         [one] => format!("Syncing {}", display_name(one)),
@@ -440,8 +459,9 @@ fn list(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
     }))
 }
 
-/// Reads the connection fields of `params` into `connection`.
-fn read_fields(command: &'static str, params: &Value, connection: &mut SyncConnection) -> Result<(), CommandError> {
+/// Reads the connection fields of `params` into `connection`. `watched`: the watch folders, which
+/// its copies must not land in.
+fn read_fields(command: &'static str, params: &Value, connection: &mut SyncConnection, watched: &[WatchFolder]) -> Result<(), CommandError> {
     let p = Params::new(command, params);
     let bad = |name: &'static str, expected: &'static str| CommandError::BadParam { command, name, expected };
     if let Some(name) = p.opt_str("name")? {
@@ -464,8 +484,17 @@ fn read_fields(command: &'static str, params: &Value, connection: &mut SyncConne
     }
     connection.auto = p.bool_or("auto", connection.auto)?;
     connection.repair();
-    match connection.problem() {
-        Some(problem) => Err(CommandError::Failed(problem.to_owned())),
+    if let Some(problem) = connection.problem() {
+        return Err(CommandError::Failed(problem.to_owned()));
+    }
+    // Its copies would be new pictures there, and what the tool makes of them comes back through
+    // the cloud.
+    let path = Path::new(connection.path.trim());
+    let watched = watched.iter().find(|folder| crate::watch::inside(Path::new(folder.path.trim()), path));
+    match watched.filter(|_| connection.target == SyncTarget::Folder) {
+        Some(folder) => {
+            Err(CommandError::Failed(format!("{} is a watch folder: every copy would be processed. Choose another folder.", folder.path.trim())))
+        }
         None => Ok(()),
     }
 }
@@ -476,7 +505,7 @@ fn add(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
         return Err(CommandError::Failed("Add a Supermachine account first (Settings → Accounts).".into()));
     }
     let mut connection = SyncConnection { profile_id: profile, created_at: now_millis(), ..SyncConnection::default() };
-    read_fields(SYNC_ADD, params, &mut connection)?;
+    read_fields(SYNC_ADD, params, &mut connection, &session.settings.watch_folders)?;
     let taken: HashSet<&str> = session.settings.library.sync_connections.iter().map(|known| known.id.as_str()).collect();
     let mut n = now_millis();
     while taken.contains(format!("sync-{n:x}").as_str()) {
@@ -501,9 +530,13 @@ fn find_connection(session: &Session, command: &'static str, params: &Value) -> 
 fn update(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let before = find_connection(session, SYNC_UPDATE, params)?;
     let mut connection = before.clone();
-    read_fields(SYNC_UPDATE, params, &mut connection)?;
-    // Copies in another place are not this target's: it starts afresh.
+    read_fields(SYNC_UPDATE, params, &mut connection, &session.settings.watch_folders)?;
+    // Copies in another place are not this target's: it starts afresh, and a run that still fills
+    // the old one stops.
     if connection.target != before.target || connection.path != before.path {
+        if let Some(task) = session.sync_task() {
+            session.cancel_task(task);
+        }
         forget(session, &connection.id);
     }
     let mut settings = session.settings.clone();
@@ -521,7 +554,6 @@ fn remove(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
         session.cancel_task(task);
     }
     forget(session, &connection.id);
-    session.sync.statuses().remove(&connection.id);
     let mut settings = session.settings.clone();
     settings.library.sync_connections.retain(|known| known.id != connection.id);
     session.set_settings(settings);
@@ -531,6 +563,16 @@ fn remove(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
 /// Forgets what a connection delivered and how its last run went.
 fn forget(session: &Session, id: &str) {
     let library = &session.services.library;
+    // Held until the record is gone, so a run that ends now does not write it again after that.
+    let mut statuses = session.sync.statuses();
+    let status = statuses.entry(id.to_owned()).or_default();
+    *status = SyncStatus { running: status.running, forgotten: status.forgotten + 1, ..SyncStatus::default() };
+    let file = record_file(&session.services.data_dir.join(RECORDS_DIR), id);
+    if let Err(error) = std::fs::remove_file(&file)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("couldn't reset the sync record {}: {error}", file.display());
+    }
     for key in [manifest_key(id), status_key(id)] {
         if let Err(error) = library.cache_put(&key, "{}") {
             log::warn!("couldn't reset the sync record {key}: {error}");
@@ -605,12 +647,17 @@ pub fn reserve_wait(reads: &RateBudget, now_secs: f64) -> Option<Duration> {
     (wait > 0.0).then(|| Duration::from_secs_f64(wait.min(61.0)))
 }
 
-/// One read for a sync: waits for the reserve first, and drops the answer when the run was
-/// cancelled meanwhile (an account change sets the flag before it changes the key).
+/// One read for a sync, see [`answer`].
 fn read<T>(api: &dyn Api, cancel: &AtomicBool, call: impl FnOnce() -> Result<T, ApiError>) -> Result<T, Stop> {
+    answer(api, cancel, call).ok_or(Stop::Cancelled)?.map_err(|error| Stop::Failed(error.to_string()))
+}
+
+/// Waits for the reserve first, and drops the answer (`None`) when the run was cancelled
+/// meanwhile: an account change sets the flag before it changes the key.
+fn answer<T>(api: &dyn Api, cancel: &AtomicBool, call: impl FnOnce() -> Result<T, ApiError>) -> Option<Result<T, ApiError>> {
     loop {
         if cancel.load(Ordering::Relaxed) {
-            return Err(Stop::Cancelled);
+            return None;
         }
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |since| since.as_secs_f64());
         match reserve_wait(&api.rate_status().reads, now) {
@@ -619,10 +666,7 @@ fn read<T>(api: &dyn Api, cancel: &AtomicBool, call: impl FnOnce() -> Result<T, 
         }
     }
     let result = call();
-    if cancel.load(Ordering::Relaxed) {
-        return Err(Stop::Cancelled);
-    }
-    result.map_err(|error| Stop::Failed(error.to_string()))
+    (!cancel.load(Ordering::Relaxed)).then_some(result)
 }
 
 /// Every picture of a cloud folder, page by page within the read budget (`cloud.download` of a
@@ -658,6 +702,10 @@ struct Worker {
     downloader: Downloader,
     template: String,
     statuses: Statuses,
+    /// The queue: pictures its jobs still wait for are theirs to fetch.
+    shared: Arc<Shared>,
+    /// [`RECORDS_DIR`] below the data folder.
+    records: PathBuf,
 }
 
 impl Worker {
@@ -674,18 +722,44 @@ impl Worker {
         });
     }
 
-    fn load_manifest(&self, id: &str) -> SyncManifest {
-        self.downloader.library.cache_get(&manifest_key(id)).ok().flatten().and_then(|(json, _)| serde_json::from_str(&json).ok()).unwrap_or_default()
+    /// What the connection delivered so far. A record that is there but cannot be read ends the
+    /// run: without it, everything would be copied a second time.
+    fn load_manifest(&self, connection: &SyncConnection) -> Result<SyncManifest, String> {
+        let unreadable = |error: String| {
+            format!(
+                "The record of what was copied could not be read, so nothing was copied (it would all be there twice): {error}. Try again; if it stays like this, remove the connection and add it again."
+            )
+        };
+        if connection.target == SyncTarget::Folder {
+            match std::fs::read(record_file(&self.records, &connection.id)) {
+                Ok(json) => return serde_json::from_slice(&json).map_err(|error| unreadable(error.to_string())),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(unreadable(error.to_string())),
+            }
+        }
+        match self.downloader.library.cache_get(&manifest_key(&connection.id)) {
+            Ok(Some((json, _))) => serde_json::from_str(&json).map_err(|error| unreadable(error.to_string())),
+            Ok(None) => Ok(SyncManifest::default()),
+            Err(error) => Err(unreadable(error.to_string())),
+        }
     }
 
-    fn save_manifest(&self, id: &str, manifest: &SyncManifest) {
-        match serde_json::to_string(manifest) {
-            Ok(json) => {
-                if let Err(error) = self.downloader.library.cache_put(&manifest_key(id), &json) {
-                    log::warn!("couldn't save the sync record of {id}: {error}");
-                }
+    /// `as_of`: [`SyncStatus::forgotten`] when the run began.
+    fn save_manifest(&self, connection: &SyncConnection, manifest: &SyncManifest, as_of: u64) {
+        let id = connection.id.as_str();
+        // Not while the connection is being reset, and not after.
+        let statuses = self.statuses.lock().unwrap_or_else(PoisonError::into_inner);
+        if statuses.get(id).map_or(0, |status| status.forgotten) != as_of {
+            return;
+        }
+        let saved = serde_json::to_string(manifest).map_err(|error| error.to_string()).and_then(|json| match connection.target {
+            SyncTarget::Folder => {
+                superimage_platform::write_atomic(&record_file(&self.records, id), json.as_bytes()).map_err(|error| error.to_string())
             }
-            Err(error) => log::warn!("couldn't save the sync record of {id}: {error}"),
+            SyncTarget::Library => self.downloader.library.cache_put(&manifest_key(id), &json).map_err(|error| error.to_string()),
+        });
+        if let Err(error) = saved {
+            log::warn!("couldn't save the sync record of {id}: {error}");
         }
     }
 
@@ -728,7 +802,8 @@ impl Worker {
             }
             SyncTarget::Library => None,
         };
-        let mut manifest = self.load_manifest(id);
+        let as_of = self.statuses.lock().unwrap_or_else(PoisonError::into_inner).get(id).map_or(0, |status| status.forgotten);
+        let mut manifest = self.load_manifest(connection)?;
         // 1. The synced folders.
         self.phase(id, "Listing the cloud folders".to_owned(), 0, 0);
         let folders = match read(api, cancel, || api.folders(FolderSort::Oldest)) {
@@ -783,6 +858,12 @@ impl Worker {
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
+            // One the queue is about to fetch gets its settings, its cost and its place in a grid
+            // from its job: a later run finds it in the library.
+            if self.shared.busy_batches().contains(&image.batch_id) {
+                report.pending += 1;
+                continue;
+            }
             self.phase(id, format!("Copying {} of {total}", index + 1), index, total);
             match self.deliver(root.as_deref(), &manifest, folder, image, index + 1, total) {
                 Ok((item, copied)) => {
@@ -808,7 +889,7 @@ impl Worker {
             }
             unsaved += 1;
             if unsaved >= SAVE_EVERY {
-                self.save_manifest(id, &manifest);
+                self.save_manifest(connection, &manifest, as_of);
                 unsaved = 0;
             }
         }
@@ -840,11 +921,55 @@ impl Worker {
                 // Nothing at all listed looks like a fault, not like an emptied gallery.
                 report.held = plan.gone.len() as u64;
             } else {
-                *changed |= self.handle_gone(connection, root.as_deref(), &plan.gone, &mut manifest, report);
+                let gone = self.really_gone(connection, &plan.gone, &manifest, cancel, report);
+                *changed |= self.handle_gone(connection, root.as_deref(), &gone, &mut manifest, report);
             }
         }
-        self.save_manifest(id, &manifest);
+        self.save_manifest(connection, &manifest, as_of);
         Ok(())
+    }
+
+    /// Which pictures that were not listed have left the synced folders. Folders are listed one
+    /// after another, so one that moved meanwhile shows in none of them: before a copy goes to the
+    /// recycle bin (with its rating and notes, in the library), Supermachine is asked for the
+    /// picture itself.
+    fn really_gone(
+        &self,
+        connection: &SyncConnection,
+        gone: &[String],
+        manifest: &SyncManifest,
+        cancel: &AtomicBool,
+        report: &mut SyncReport,
+    ) -> Vec<String> {
+        if connection.deletions != SyncDeletions::Mirror {
+            return gone.to_vec();
+        }
+        let api = self.downloader.api.as_ref();
+        let mut sure = Vec::new();
+        let mut asked = 0;
+        for remote in gone {
+            if manifest.items.get(remote).is_none_or(|item| !item.owned) {
+                sure.push(remote.clone());
+                continue;
+            }
+            if asked == MAX_GONE_CHECKS {
+                report.held += 1;
+                continue;
+            }
+            asked += 1;
+            self.phase(&connection.id, format!("Checking {asked} of {} that are gone", gone.len().min(MAX_GONE_CHECKS)), asked, gone.len());
+            match answer(api, cancel, || api.image(&RemoteId::from(remote.as_str()))) {
+                None => break,
+                Some(Err(ApiError::NotFound(_))) => sure.push(remote.clone()),
+                Some(Ok(image)) if image.id.is_empty() || image.folder_id.as_ref().is_none_or(|folder| !connection.includes(folder)) => {
+                    sure.push(remote.clone())
+                }
+                // Still there in a synced folder (the next run finds it), or nobody knows.
+                Some(Ok(_)) => {}
+                Some(Err(_)) => report.held += 1,
+            }
+        }
+        sure
     }
 
     /// Copies one picture. Returns the record and whether a copy was made (a library target

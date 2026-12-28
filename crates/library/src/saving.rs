@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use superimage_core::naming::{self, NameFields};
 use superimage_core::{ImageId, LibraryImage};
 
+use crate::files::local_time;
 use crate::{Library, LibraryError, files};
 
 /// Highest " (n)" tried for one name.
@@ -126,13 +127,7 @@ pub fn name_fields(image: &LibraryImage) -> NameFields {
 
 /// `("2026-12-02", "153012")` for Unix milliseconds, in local time; empty for an impossible time.
 pub fn local_date_time(millis: i64) -> (String, String) {
-    match chrono::DateTime::from_timestamp_millis(millis) {
-        Some(time) => {
-            let local = time.with_timezone(&chrono::Local);
-            (local.format("%Y-%m-%d").to_string(), local.format("%H%M%S").to_string())
-        }
-        None => (String::new(), String::new()),
-    }
+    local_time(millis).map_or_else(Default::default, |time| (time.date().to_string(), time.strftime("%H%M%S").to_string()))
 }
 
 impl Library {

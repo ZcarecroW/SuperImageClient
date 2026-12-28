@@ -110,7 +110,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             CLAUDE_STORYBOARD_QUEUE,
             "Generate the series",
             "Queues one job per planned shot with the form's model and settings.",
-            "{shots?: [index], confirm?}",
+            "{shots?: [index], confirm?, estimate?}",
             storyboard_on,
             storyboard_queue,
         )
@@ -411,7 +411,8 @@ fn storyboard_queue(session: &mut Session, params: &Value) -> Result<Value, Comm
     let profile = session.active_profile_id();
     let mut base = session.draft().clone();
     base.mode = ComposeMode::Single;
-    if !board.negative_prompt.trim().is_empty() && session.draft_model().is_some_and(|model| model.kind() == ModelKind::Classic) {
+    // Models without a negative prompt leave it out.
+    if !board.negative_prompt.trim().is_empty() {
         base.negative_prompt = board.negative_prompt.clone();
     }
     let group = format!("story{}", superimage_core::now_millis());
@@ -435,8 +436,11 @@ fn storyboard_queue(session: &mut Session, params: &Value) -> Result<Value, Comm
         }
         jobs.extend(plan.jobs);
     }
-    let cost = jobs.iter().map(|job| job.estimate.cost).sum();
-    super::generate::guard(session, CLAUDE_STORYBOARD_QUEUE, cost, confirmed)?;
+    let estimate: superimage_core::Estimate = jobs.iter().map(|job| job.estimate.clone()).sum();
+    if p.bool_or("estimate", false)? {
+        return Ok(json!({ "jobCount": jobs.len(), "estimate": estimate }));
+    }
+    super::generate::guard(session, CLAUDE_STORYBOARD_QUEUE, &estimate, confirmed)?;
     let ids = session.queue_jobs(jobs);
     Ok(json!({ "jobs": ids }))
 }
@@ -496,7 +500,8 @@ fn director(session: &mut Session, params: &Value) -> Result<Value, CommandError
         ));
     };
     // Its budget is what it may spend: above the ask-before amount, the user confirms it first.
-    super::generate::guard(session, CLAUDE_DIRECTOR, superimage_core::Cost::credits(budget), p.bool_or("confirm", false)?)?;
+    let planned = superimage_core::Estimate::exact(superimage_core::Cost::credits(budget));
+    super::generate::guard(session, CLAUDE_DIRECTOR, &planned, p.bool_or("confirm", false)?)?;
     let briefs: Vec<ModelBrief> =
         session.catalog.models.iter().filter(|model| model.kind() != ModelKind::Video).map(|model| tasks::brief(model, None)).collect();
     let prepared = tasks::director(&goal, budget, max_images, &briefs, review);
@@ -541,7 +546,10 @@ fn stop(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     for id in &running {
         session.cancel_task(*id);
     }
-    session.claude.director.cancel.store(true, Ordering::Relaxed);
+    // Stopping one task (which the director's own may be) leaves the others at work.
+    if only.is_none() {
+        session.claude.director.cancel.store(true, Ordering::Relaxed);
+    }
     Ok(json!({ "stopped": running.len() }))
 }
 
@@ -587,6 +595,11 @@ fn apply_suggestion(session: &mut Session, params: &Value) -> Result<Value, Comm
         }
         Ok(())
     })?;
+    // Taken: it is not offered again when the prompt changes.
+    if matches!(what.as_str(), "rewrite" | "translation") {
+        session.claude.rewrite = None;
+        session.claude.translation = None;
+    }
     Ok(Value::Null)
 }
 
@@ -598,13 +611,16 @@ pub(crate) fn apply(session: &mut Session, _id: TaskId, output: TaskOutput) -> V
             state.ideas = ideas;
             serde_json::to_value(&state.ideas).unwrap_or_default()
         }
+        // The form offers the newest answer: an older one of the other kind is out of date.
         TaskOutput::Rewrite(rewrite) => {
             let value = serde_json::to_value(&rewrite).unwrap_or_default();
             state.rewrite = Some(rewrite);
+            state.translation = None;
             value
         }
         TaskOutput::Translation(text) => {
             state.translation = Some(text.clone());
+            state.rewrite = None;
             json!({ "text": text })
         }
         TaskOutput::Critique { image, critique } => {

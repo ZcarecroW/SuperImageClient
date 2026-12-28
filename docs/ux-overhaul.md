@@ -16,7 +16,7 @@ This file records what was decided in the interview. Implementation follows it i
 - **egui_extras 0.38:** tables. Its date picker is not used; the budget period uses a house month and day stepper.
 - **egui_plot 0.39:** usage charts.
 - **egui_commonmark 0.27:** help texts, Claude answers and release notes.
-- **drag 2.1:** dragging files out of the window, on Windows and macOS. Linux offers Copy and Show in folder instead.
+- **drag 2.2:** dragging files out of the window, on Windows and macOS. Linux offers Copy and Show in folder instead.
 - **arboard `file_list`:** copying several files.
 - **opener 0.9 `reveal`:** showing a file in the file manager.
 - **notify 9 with notify-debouncer-full 0.8:** watch folders.

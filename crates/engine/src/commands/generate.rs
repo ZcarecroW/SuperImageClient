@@ -3,11 +3,11 @@
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use superimage_core::budget::{self, BudgetCheck};
-use superimage_core::{Cost, Draft, ImageRef, Job, JobId, JobState, LibraryImage, MediaKind, ToolKind, now_millis};
+use superimage_core::{Cost, Draft, Estimate, ImageRef, Job, JobId, JobState, LibraryImage, MediaKind, ToolKind, now_millis};
 
 use super::{CommandSpec, Params, always, needs_catalog, needs_key};
 use crate::planning::{self, Plan, PlanContext};
-use crate::tasks::{TaskId, TaskKind, TaskOutput};
+use crate::tasks::{TaskKind, TaskOutput};
 use crate::{CommandError, Notice, Session};
 
 pub const GENERATE_ESTIMATE: &str = "generate.estimate";
@@ -16,6 +16,7 @@ pub const GENERATE_SHOWCASE: &str = "generate.showcase";
 pub const GENERATE_VARIATIONS: &str = "generate.variations";
 pub const GENERATE_DRY_RUN: &str = "generate.dryRun";
 pub const GENERATE_REQUEST: &str = "generate.request";
+pub const GENERATE_REQUESTS: &str = "generate.requests";
 pub const GENERATE_QUOTE: &str = "generate.quote";
 pub const QUEUE_LIST: &str = "queue.list";
 pub const QUEUE_CANCEL: &str = "queue.cancel";
@@ -76,8 +77,8 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             GENERATE_VARIATIONS,
             "Variations",
             "Generate",
-            "Makes the image again with new seeds (same model, prompt and settings).",
-            "{id?, count?: 1-8, confirm?}",
+            "Makes the image again with new seeds (same model, prompt and settings). With estimate, only the price (nothing is queued).",
+            "{id?, count?: 1-8, confirm?, estimate?}",
             variations,
         )
     },
@@ -91,6 +92,18 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             "Queues one request built from the parameters, without touching the Create form (for scripts and agents).",
             REQUEST_PARAMS,
             request,
+        )
+    },
+    CommandSpec {
+        spends: true,
+        enabled: needs_catalog,
+        ..spec(
+            GENERATE_REQUESTS,
+            "Generate several requests",
+            "Generate",
+            "Queues several requests (each as in generate.request) as one: they are priced, checked against the limits and confirmed together, all or none. With estimate, only the price.",
+            "{requests: [{model, prompt, …}], confirm?, estimate?}",
+            requests,
         )
     },
     CommandSpec {
@@ -133,7 +146,12 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         )
     },
     CommandSpec { enabled: not_paused, ..spec(QUEUE_PAUSE, "Pause queue", "Queue", "Stops sending new jobs; running ones finish.", "{}", pause) },
-    CommandSpec { enabled: paused, ..spec(QUEUE_RESUME, "Resume queue", "Queue", "Sends queued and held jobs again.", "{}", resume) },
+    CommandSpec {
+        // The jobs on hold are paid for once they go out.
+        spends: true,
+        enabled: paused,
+        ..spec(QUEUE_RESUME, "Resume queue", "Queue", "Sends queued and held jobs again, as far as the spending limits allow.", "{}", resume)
+    },
     spec(QUEUE_CLEAR, "Clear finished jobs", "Queue", "Removes finished, failed and cancelled jobs from the list.", "{}", clear_finished),
     spec(QUEUE_MOVE, "Move job", "Queue", "Moves a waiting job up or down the queue.", "{id, by: -1|1}", move_job),
     CommandSpec {
@@ -269,6 +287,37 @@ fn request(session: &mut Session, params: &Value) -> Result<Value, CommandError>
     queue_plan(session, GENERATE_REQUEST, plan, confirmed)
 }
 
+fn requests(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
+    let p = Params::new(GENERATE_REQUESTS, params);
+    let confirmed = p.bool_or("confirm", false)?;
+    let list = match p.get("requests") {
+        Some(Value::Array(list)) if !list.is_empty() => list,
+        _ => {
+            return Err(CommandError::BadParam {
+                command: GENERATE_REQUESTS,
+                name: "requests",
+                expected: "a list of requests, each as in generate.request",
+            });
+        }
+    };
+    let mut all = Plan::default();
+    for params in list {
+        let plan = request_plan(session, params, GENERATE_REQUESTS)?;
+        all.jobs.extend(plan.jobs);
+        for warning in plan.warnings {
+            if !all.warnings.contains(&warning) {
+                all.warnings.push(warning);
+            }
+        }
+        all.split_note = all.split_note.or(plan.split_note);
+    }
+    let all = planning::finish(all).map_err(|error| CommandError::Failed(error.to_string()))?;
+    if p.bool_or("estimate", false)? {
+        return Ok(serde_json::to_value(&all).unwrap_or_default());
+    }
+    queue_plan(session, GENERATE_REQUESTS, all, confirmed)
+}
+
 fn quote(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let plan = request_plan(session, params, GENERATE_QUOTE)?;
     Ok(serde_json::to_value(&plan).unwrap_or_default())
@@ -288,7 +337,10 @@ fn estimate(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
 }
 
 /// Checks the budget and the balance; asks for confirmation above the threshold.
-pub(crate) fn guard(session: &Session, command: &'static str, cost: Cost, confirmed: bool) -> Result<(), CommandError> {
+pub(crate) fn guard(session: &mut Session, command: &'static str, estimate: &Estimate, confirmed: bool) -> Result<(), CommandError> {
+    let cost = estimate.cost;
+    // The limits as they are now: another window or a command may have changed them.
+    session.refresh_settings();
     // The jobs still waiting take their share first. Those under way are paid: the balance and
     // the spending below have them already.
     let waiting = crate::runner::unpaid_cost(&session.shared.queue(), &session.active_profile_id());
@@ -309,9 +361,11 @@ pub(crate) fn guard(session: &Session, command: &'static str, cost: Cost, confir
             )));
         }
     }
-    let spent = session.spent();
+    let spent = session.spent_now().map_err(|error| {
+        CommandError::Failed(format!("The spending records could not be read, so the limits cannot be checked and nothing was started: {error}"))
+    })?;
     let committed = budget::Spent { today: spent.today + waiting, session: spent.session + waiting, month: spent.month + waiting };
-    match budget::check(&session.settings.budget, committed, cost) {
+    match budget::check(&session.settings.budget, committed, estimate) {
         BudgetCheck::Allowed => Ok(()),
         BudgetCheck::Blocked { reason } => Err(CommandError::Blocked(reason)),
         // The window's "this time anyway" also answers the usual question.
@@ -323,7 +377,7 @@ pub(crate) fn guard(session: &Session, command: &'static str, cost: Cost, confir
 }
 
 fn queue_plan(session: &mut Session, command: &'static str, plan: Plan, confirmed: bool) -> Result<Value, CommandError> {
-    guard(session, command, plan.estimate.cost, confirmed)?;
+    guard(session, command, &plan.estimate, confirmed)?;
     let images = plan.images;
     let estimate = plan.estimate.clone();
     let warnings = plan.warnings.clone();
@@ -383,7 +437,7 @@ fn variations(session: &mut Session, params: &Value) -> Result<Value, CommandErr
     }
     draft.mode = superimage_core::ComposeMode::Batch;
     draft.batch = superimage_core::draft::BatchSettings { repeats: count, ..Default::default() };
-    draft.seed = None;
+    planning::set_form_seed(&mut draft, None, None);
     draft.count = 1;
     let seed = session.random.next_u64();
     let profile = session.active_profile_id();
@@ -391,6 +445,9 @@ fn variations(session: &mut Session, params: &Value) -> Result<Value, CommandErr
     let mut plan = planning::plan(&draft, &context).map_err(|error| CommandError::Failed(error.to_string()))?;
     for job in &mut plan.jobs {
         job.parent = Some(id);
+    }
+    if p.bool_or("estimate", false)? {
+        return Ok(serde_json::to_value(&plan).unwrap_or_default());
     }
     queue_plan(session, GENERATE_VARIATIONS, plan, confirmed)
 }
@@ -464,8 +521,8 @@ fn retry(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     if jobs.is_empty() {
         return Err(CommandError::NotFound("No failed or cancelled job with that id.".into()));
     }
-    let cost: Cost = jobs.iter().map(|job| job.estimate.cost).sum();
-    guard(session, QUEUE_RETRY, cost, params.get("confirm").and_then(Value::as_bool).unwrap_or(false))?;
+    let estimate: Estimate = jobs.iter().map(|job| job.estimate.clone()).sum();
+    guard(session, QUEUE_RETRY, &estimate, params.get("confirm").and_then(Value::as_bool).unwrap_or(false))?;
     // The new jobs replace the failed ones: a second click finds nothing left to retry, so a
     // double click cannot pay twice.
     let retried: Vec<JobId> = jobs.iter().map(|job| job.id).collect();
@@ -495,6 +552,8 @@ fn resume(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
         }
         queue.dirty = true;
     }
+    session.refresh_settings();
+    session.hold_over_limits();
     session.shared.wake();
     Ok(Value::Null)
 }
@@ -562,7 +621,7 @@ fn run_tool(session: &mut Session, params: &Value) -> Result<Value, CommandError
     validate_tool_settings(tool, &settings)?;
     let confirmed = p.bool_or("confirm", false)?;
     let job = tool_job_for(session, tool, image, second, settings);
-    guard(session, TOOL_RUN, job.estimate.cost, confirmed)?;
+    guard(session, TOOL_RUN, &job.estimate, confirmed)?;
     let ids = session.queue_jobs(vec![job]);
     Ok(json!({ "jobs": ids }))
 }
@@ -622,29 +681,37 @@ fn describe(session: &mut Session, params: &Value) -> Result<Value, CommandError
         name: "image",
         expected: "an image (library id, file or URL)",
     })?;
-    guard(session, TOOL_DESCRIBE, Cost::credits(ToolKind::ImageToPrompt.cost()), true)?;
+    guard(session, TOOL_DESCRIBE, &Estimate::exact(Cost::credits(ToolKind::ImageToPrompt.cost())), true)?;
     let api = session.services.api.clone();
     let library = session.services.library.clone();
     let label = image.describe();
+    let profile = session.active_profile_id();
+    let (about, payer) = (label.clone(), profile.clone());
     let id = session.start_task(TaskKind::ImageToPrompt, "Describing the image", move |_| {
         let bytes = crate::runner::read_image(&library, api.as_ref(), &image).map_err(|error| error.to_string())?;
         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
         let answer = api.image_to_prompt(&encoded).map_err(|error| crate::runner::describe_api_error(&error))?;
-        Ok(TaskOutput::Described { text: answer.prompt })
+        let credits = if answer.credits_cost > 0.0 { answer.credits_cost } else { ToolKind::ImageToPrompt.cost() };
+        Ok(TaskOutput::Described { about, profile: payer, text: answer.prompt, credits, credits_left: answer.credits_remaining })
     });
     session.claude.descriptions.retain(|(name, _)| name != &label);
     Ok(json!({ "task": id }))
 }
 
-pub(crate) fn described(session: &mut Session, id: TaskId, text: String) -> Value {
-    let label = session.tasks.get(&id).map(|task| task.label.clone()).unwrap_or_default();
+/// An image was described: `about` names it, `profile` paid `credits` for it.
+pub(crate) fn described(session: &mut Session, about: String, profile: String, text: String, credits: f64, credits_left: Option<f64>) -> Value {
     // Paid like the other tools, so it counts in today's spending and the statistics too.
-    let credits = ToolKind::ImageToPrompt.cost();
     session.spent_session += Cost::credits(credits);
     session.spend_revision += 1;
+    session.shared.note_balance(&profile, credits_left, None);
+    if profile == session.active_profile_id()
+        && let Some(account) = session.account.as_mut()
+    {
+        account.credits = credits_left.unwrap_or(account.credits - credits);
+    }
     let event = superimage_core::library::SpendEvent {
         at: now_millis(),
-        profile_id: session.active_profile_id(),
+        profile_id: profile,
         kind: serde_json::to_value(ToolKind::ImageToPrompt).ok().and_then(|kind| kind.as_str().map(str::to_owned)).unwrap_or_default(),
         model_title: ToolKind::ImageToPrompt.label().to_owned(),
         credits,
@@ -655,7 +722,7 @@ pub(crate) fn described(session: &mut Session, id: TaskId, text: String) -> Valu
         log::warn!("couldn't record spending: {error}");
     }
     session.library_changed();
-    session.claude.descriptions.push((label, text.clone()));
+    session.claude.descriptions.push((about, text.clone()));
     json!({ "prompt": text })
 }
 

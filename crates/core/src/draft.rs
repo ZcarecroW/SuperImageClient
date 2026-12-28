@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 use crate::grid::GridPlan;
 use crate::ids::{ImageId, RemoteId};
-use crate::remote::{Model, ModelKind};
+use crate::remote::{Model, ModelKind, number};
 use crate::request::{ClassicRequest, ControlNet, DEFAULT_SAMPLER, GenerationOptions, Img2Img, MAX_COUNT};
 use crate::wildcards::WildcardMode;
 
@@ -30,6 +30,27 @@ impl ImageRef {
             ImageRef::Url(url) => url.rsplit('/').next().unwrap_or(url).to_owned(),
         }
     }
+}
+
+/// `params` of a picture as they may leave this computer (inside the file, in an export): an input
+/// image from disk keeps its name and loses its folders, which name the user.
+pub fn without_folders(mut params: Value) -> Value {
+    fn walk(value: &mut Value) {
+        match value {
+            Value::Object(map) => {
+                if map.get("from").and_then(Value::as_str) == Some("file")
+                    && let Some(Value::String(path)) = map.get_mut("value")
+                {
+                    *path = path.rsplit(['/', '\\']).next().unwrap_or_default().to_owned();
+                }
+                map.values_mut().for_each(walk);
+            }
+            Value::Array(list) => list.iter_mut().for_each(walk),
+            _ => {}
+        }
+    }
+    walk(&mut params);
+    params
 }
 
 /// The three ways the Create page turns the form into jobs.
@@ -291,7 +312,7 @@ impl Draft {
             // Keep values that still mean something; fill the rest from the schema's defaults.
             let mut values = Map::new();
             for field in &schema.inputs {
-                let kept = self.gem_values.get(&field.name).cloned().filter(|value| !value.is_null());
+                let kept = self.gem_values.get(&field.name).filter(|value| field.accepts(value)).cloned();
                 let value = kept.or_else(|| (!field.default.is_null()).then(|| field.default.clone()));
                 if let Some(value) = value {
                     values.insert(field.name.clone(), value);
@@ -316,7 +337,7 @@ impl Draft {
     pub fn images_per_job(&self, model: Option<&Model>) -> u32 {
         match model.map(Model::kind) {
             Some(ModelKind::GemImage | ModelKind::Video) => {
-                self.gem_values.get("numberResults").and_then(Value::as_f64).map_or(1, |n| n.round().clamp(1.0, 20.0) as u32)
+                self.gem_values.get("numberResults").and_then(number).map_or(1, |n| n.round().clamp(1.0, 20.0) as u32)
             }
             _ => self.count.clamp(1, MAX_COUNT),
         }
@@ -379,6 +400,34 @@ mod tests {
         assert!(draft.controlnet.is_none(), "the model has no ControlNet");
         let request = draft.classic_request(&model, "a fox", Some(7), None, None).unwrap();
         assert_eq!((request.width, request.steps, request.seed), (draft.width, 20, Some(7)));
+    }
+
+    #[test]
+    fn a_premium_form_keeps_only_what_the_next_model_understands() {
+        let schema = serde_json::json!({"inputs": [
+            {"name": "positivePrompt", "type": "textarea", "required": true},
+            {"name": "dimensions", "type": "dropdown", "default": "1280x720", "options": [{"value": "1280x720"}, {"value": "1920x1080"}]},
+            {"name": "duration", "type": "slider", "default": 5, "min": 3, "max": 8},
+            {"name": "audio", "type": "boolean", "default": false},
+            {"name": "numberResults", "type": "dropdown", "default": "1", "options": [{"value": "1"}, {"value": "2"}]},
+            {"name": "frameImages", "type": "dropzone", "maxFiles": 2},
+            {"name": "inputImage", "type": "dropzone"},
+        ]});
+        let model = Model { type_name: "video".into(), input_schema: serde_json::from_value(schema).unwrap(), ..Default::default() };
+        let image = serde_json::json!({"from": "library", "value": 7});
+        let values = serde_json::json!({
+            "dimensions": "1366x768", "duration": 10, "audio": true, "numberResults": 2, "frameImages": [image, image], "inputImage": [image, image],
+        });
+        let mut draft = Draft { prompt: "an eagle".into(), gem_values: values.as_object().cloned().unwrap(), ..Default::default() };
+        draft.adapt_to(&model);
+        assert_eq!(draft.gem_values["dimensions"], "1280x720", "a size this model does not offer");
+        assert_eq!(draft.gem_values["duration"], 5, "longer than this model goes");
+        assert_eq!(draft.gem_values["audio"], true, "still means the same");
+        assert_eq!(draft.gem_values["frameImages"].as_array().map(Vec::len), Some(2));
+        assert!(!draft.gem_values.contains_key("inputImage"), "two pictures do not fit a slot for one");
+        assert_eq!(draft.images_per_job(Some(&model)), 2);
+        draft.gem_values.insert("numberResults".into(), "2".into());
+        assert_eq!(draft.images_per_job(Some(&model)), 2, "an option may be a text");
     }
 
     #[test]

@@ -18,7 +18,7 @@ use egui::{
 use serde_json::{Value, json};
 use superimage_claude::StreamEvent;
 use superimage_claude::tasks::PromptIdea;
-use superimage_core::{ClaudeTask, Estimate, ImageId, LibraryQuery, Model, ModelKind};
+use superimage_core::{ClaudeTask, Estimate, ImageId, LibraryQuery, Model};
 use superimage_engine::commands as c;
 use superimage_engine::{NoticeKind, TaskKind};
 
@@ -255,6 +255,8 @@ pub struct AssistantPage {
     tag_recent: bool,
     tag_count: u32,
     generate_all: Option<GenerateAll>,
+    /// What the planned series costs: (form revision, catalog, shots), and the price.
+    series_price: Option<((u64, i64, usize), Option<String>)>,
     /// Untagged pictures by (library revision, how many).
     untagged: Option<(u64, u32, Vec<ImageId>)>,
 }
@@ -279,12 +281,18 @@ impl Default for AssistantPage {
             tag_recent: true,
             tag_count: 10,
             generate_all: None,
+            series_price: None,
             untagged: None,
         }
     }
 }
 
 impl AssistantPage {
+    /// "Generate all" was queued (also by the answer to a question about its price).
+    pub fn all_queued(&mut self) {
+        self.generate_all = None;
+    }
+
     /// Shows `tab` the next time the page is drawn.
     pub fn open(&mut self, tab: Tab) {
         self.tab = tab;
@@ -295,14 +303,15 @@ impl AssistantPage {
     /// "Try it": opens `tab` with the example of its card filled in. Nothing runs yet.
     pub fn try_example(&mut self, tab: Tab) {
         match tab {
-            Tab::Ideas => self.idea = EXAMPLE_IDEA.to_owned(),
-            Tab::Storyboard => {
+            // What the user typed stays: the example is for an empty field.
+            Tab::Ideas if self.idea.trim().is_empty() => self.idea = EXAMPLE_IDEA.to_owned(),
+            Tab::Storyboard if self.story.trim().is_empty() => {
                 self.story = EXAMPLE_STORY.to_owned();
                 self.style = EXAMPLE_STYLE.to_owned();
                 self.shots = EXAMPLE_SHOTS;
             }
-            Tab::Advisor => self.goal = EXAMPLE_GOAL.to_owned(),
-            Tab::Director => {
+            Tab::Advisor if self.goal.trim().is_empty() => self.goal = EXAMPLE_GOAL.to_owned(),
+            Tab::Director if self.director_goal.trim().is_empty() => {
                 self.director_goal = EXAMPLE_DIRECTOR.to_owned();
                 self.budget = EXAMPLE_BUDGET.to_owned();
                 self.max_images = EXAMPLE_PICTURES;
@@ -311,6 +320,7 @@ impl AssistantPage {
                 self.tag_recent = true;
                 self.tag_count = EXAMPLE_TAGGED;
             }
+            Tab::Ideas | Tab::Storyboard | Tab::Advisor | Tab::Director => {}
         }
         self.open(tab);
     }
@@ -1124,7 +1134,7 @@ fn ideas(app: &mut App, ui: &mut Ui, t: &Tokens) {
 fn request_for(model: &Model, draft: &superimage_core::Draft, idea: &PromptIdea) -> Value {
     let mut params =
         json!({"model": model.id, "prompt": idea.prompt, "width": draft.width, "height": draft.height, "count": draft.count, "title": idea.title});
-    if model.kind() == ModelKind::Classic && !idea.negative_prompt.is_empty() {
+    if !idea.negative_prompt.is_empty() {
         params["negativePrompt"] = json!(idea.negative_prompt);
     }
     params
@@ -1162,22 +1172,19 @@ fn generate_all(app: &mut App, ui: &mut Ui, t: &Tokens, found: &[PromptIdea]) {
         }
         widgets::faint(ui, "Your limits still apply. Nothing is queued until you press Queue.");
         ui.horizontal(|ui| {
-            if widgets::button(ui, "Queue them", Variant::Accent).clicked() {
-                let mut queued = 0;
-                for mut params in requests {
-                    params["confirm"] = json!(true);
-                    if app.run(c::GENERATE_REQUEST, params).is_some() {
-                        queued += 1;
-                    }
-                }
+            // All or none, with one question at most; the card stays until they are queued.
+            if widgets::button(ui, "Queue them", Variant::Accent).clicked()
+                && app.run(c::GENERATE_REQUESTS, json!({"requests": requests, "confirm": true})).is_some()
+            {
                 app.assistant.generate_all = None;
-                if queued > 0 {
-                    app.toast(
-                        NoticeKind::Success,
-                        "Queued",
-                        format!("{}. Results appear on the Create page and in the Library.", crate::widgets::count(queued, "request", "requests")),
-                    );
-                }
+                app.toast(
+                    NoticeKind::Success,
+                    "Queued",
+                    format!(
+                        "{}. Results appear on the Create page and in the Library.",
+                        crate::widgets::count(requests.len(), "request", "requests")
+                    ),
+                );
             }
             if widgets::button(ui, "Cancel", Variant::Ghost).clicked() {
                 app.assistant.generate_all = None;
@@ -1189,17 +1196,19 @@ fn generate_all(app: &mut App, ui: &mut Ui, t: &Tokens, found: &[PromptIdea]) {
 /// Prices every idea with `generate.quote` (no request to Supermachine).
 fn price_all(app: &mut App, model: &Model, found: &[PromptIdea], prompts: Vec<String>) -> GenerateAll {
     let draft = app.session.draft().clone();
-    let requests: Vec<Value> = found.iter().map(|idea| request_for(model, &draft, idea)).collect();
+    let mut requests = Vec::new();
     let mut estimate = Estimate::exact(superimage_core::Cost::ZERO);
     let mut images = 0;
     let mut problem = None;
-    for params in &requests {
-        match app.session.execute(c::GENERATE_QUOTE, params) {
+    for params in found.iter().map(|idea| request_for(model, &draft, idea)) {
+        match app.session.execute(c::GENERATE_QUOTE, &params) {
             Ok(plan) => {
                 let one: Estimate = serde_json::from_value(plan["estimate"].clone()).unwrap_or_default();
                 estimate = estimate + one;
                 images += plan["images"].as_u64().unwrap_or(0);
+                requests.push(params);
             }
+            // They are queued all or none: one that cannot be made is left out, and said so.
             Err(error) => problem = Some(error.to_string()),
         }
     }
@@ -1277,7 +1286,11 @@ fn storyboard(app: &mut App, ui: &mut Ui, t: &Tokens) {
         ),
         None => widgets::faint(ui, "Choose a model on the Create page first: the shots use its settings."),
     };
-    let label = format!("Generate the series ({} shots)", board.shots.len());
+    let price = model.as_ref().and_then(|_| series_price(app, board.shots.len()));
+    let label = match price {
+        Some(price) => format!("Generate the series ({} shots · {price})", board.shots.len()),
+        None => format!("Generate the series ({} shots)", board.shots.len()),
+    };
     let response = ui.add_enabled_ui(model.is_some(), |ui| widgets::icon_text_button(ui, Icon::Create, &label, Variant::Accent)).inner;
     if response.clicked()
         && let Some(answer) = app.run(c::CLAUDE_STORYBOARD_QUEUE, json!({}))
@@ -1285,6 +1298,20 @@ fn storyboard(app: &mut App, ui: &mut Ui, t: &Tokens) {
         let jobs = answer["jobs"].as_array().map_or(0, Vec::len);
         app.toast(NoticeKind::Success, "Series queued", format!("{} for \"{}\".", crate::widgets::count(jobs, "job", "jobs"), board.title));
     }
+}
+
+/// What the planned series costs with the form's model and settings, computed when those change.
+fn series_price(app: &mut App, shots: usize) -> Option<String> {
+    let key = (app.session.revision(), app.session.catalog().fetched_at, shots);
+    if let Some((seen, price)) = &app.assistant.series_price
+        && *seen == key
+    {
+        return price.clone();
+    }
+    let plan = app.session.execute(c::CLAUDE_STORYBOARD_QUEUE, &json!({"estimate": true})).ok();
+    let price = plan.and_then(|plan| serde_json::from_value::<Estimate>(plan["estimate"].clone()).ok()).map(|estimate| estimate.describe());
+    app.assistant.series_price = Some((key, price.clone()));
+    price
 }
 
 // --- Model advisor ---------------------------------------------------------------------------------
@@ -1449,6 +1476,7 @@ fn director_log(app: &mut App, ui: &mut Ui, t: &Tokens) {
     if !running {
         ui.add_space(t.space.item);
         if widgets::icon_text_button(ui, Icon::Library, "Show the pictures it made", Variant::Secondary).clicked() {
+            app.library.show_local();
             app.go(Page::Library);
             app.toast(NoticeKind::Info, "Search for the tag director", "The director tags the pictures it likes best with \"director\".");
         }

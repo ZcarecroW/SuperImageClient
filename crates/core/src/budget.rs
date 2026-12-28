@@ -2,7 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::cost::{Cost, amount};
+use crate::cost::{Cost, Estimate, amount};
 use crate::settings::BudgetSettings;
 
 /// What has been spent so far.
@@ -62,8 +62,10 @@ pub fn month_warning(share: f64) -> Option<u8> {
     MONTH_WARNINGS.iter().rev().copied().find(|level| share + 1e-9 >= f64::from(*level) / 100.0)
 }
 
-/// Checks a planned spend of `cost` against the limits.
-pub fn check(settings: &BudgetSettings, spent: Spent, cost: Cost) -> BudgetCheck {
+/// Checks a planned spend against the limits. Where only the least it costs is known, the limits
+/// go by that, and the question before it starts names the most.
+pub fn check(settings: &BudgetSettings, spent: Spent, estimate: &Estimate) -> BudgetCheck {
+    let cost = estimate.cost;
     let limits = [
         (settings.daily_credits, spent.today.credits, cost.credits, "today's credit limit"),
         (settings.daily_gems, spent.today.gems, cost.gems, "today's gem limit"),
@@ -103,9 +105,17 @@ pub fn check(settings: &BudgetSettings, spent: Spent, cost: Cost) -> BudgetCheck
         }
     }
     let ask_credits = settings.confirm_above_credits > 0.0 && cost.credits > settings.confirm_above_credits + 1e-9;
-    let ask_gems = settings.confirm_above_gems > 0.0 && cost.gems > settings.confirm_above_gems + 1e-9;
+    let ask_gems = settings.confirm_above_gems > 0.0 && estimate.at_most().gems > settings.confirm_above_gems + 1e-9;
     if ask_credits || ask_gems {
-        return BudgetCheck::NeedsConfirmation { reason: format!("This will cost {}.", cost.describe()) };
+        let reason = match estimate.open_ended() {
+            Some(most) => format!(
+                "This costs at least {}. Supermachine says the exact price only when it accepts the job; with this model's dearest options it is {} gems.",
+                cost.describe(),
+                amount(most)
+            ),
+            None => format!("This will cost {}.", cost.describe()),
+        };
+        return BudgetCheck::NeedsConfirmation { reason };
     }
     BudgetCheck::Allowed
 }
@@ -118,9 +128,9 @@ mod tests {
     fn a_hard_limit_blocks_before_the_threshold_asks() {
         let settings = BudgetSettings { confirm_above_credits: 5.0, daily_credits: Some(10.0), ..Default::default() };
         let spent = Spent { today: Cost::credits(8.0), session: Cost::credits(8.0), month: Cost::credits(8.0) };
-        assert!(matches!(check(&settings, spent, Cost::credits(3.0)), BudgetCheck::Blocked { .. }));
-        assert!(matches!(check(&settings, Spent::default(), Cost::credits(6.0)), BudgetCheck::NeedsConfirmation { .. }));
-        assert_eq!(check(&settings, Spent::default(), Cost::credits(5.0)), BudgetCheck::Allowed);
+        assert!(matches!(check(&settings, spent, &Estimate::exact(Cost::credits(3.0))), BudgetCheck::Blocked { .. }));
+        assert!(matches!(check(&settings, Spent::default(), &Estimate::exact(Cost::credits(6.0))), BudgetCheck::NeedsConfirmation { .. }));
+        assert_eq!(check(&settings, Spent::default(), &Estimate::exact(Cost::credits(5.0))), BudgetCheck::Allowed);
     }
 
     #[test]
@@ -128,14 +138,21 @@ mod tests {
         let settings = BudgetSettings { confirm_above_credits: 5.0, monthly_credits: Some(100.0), ..Default::default() };
         let month = |credits| Spent { month: Cost::credits(credits), ..Spent::default() };
         assert!(
-            matches!(check(&settings, month(98.0), Cost::credits(6.0)), BudgetCheck::OverMonthlyLimit { .. }),
+            matches!(check(&settings, month(98.0), &Estimate::exact(Cost::credits(6.0))), BudgetCheck::OverMonthlyLimit { .. }),
             "over: the limit wins over asking"
         );
-        assert!(matches!(check(&settings, month(90.0), Cost::credits(6.0)), BudgetCheck::NeedsConfirmation { .. }), "under: the usual question");
-        assert_eq!(check(&settings, month(100.0), Cost::credits(0.0)), BudgetCheck::Allowed, "nothing to pay passes even at the limit");
+        assert!(
+            matches!(check(&settings, month(90.0), &Estimate::exact(Cost::credits(6.0))), BudgetCheck::NeedsConfirmation { .. }),
+            "under: the usual question"
+        );
+        assert_eq!(
+            check(&settings, month(100.0), &Estimate::exact(Cost::credits(0.0))),
+            BudgetCheck::Allowed,
+            "nothing to pay passes even at the limit"
+        );
         // A hard daily limit is stricter than the monthly one: no override for it.
         let daily = BudgetSettings { daily_credits: Some(1.0), ..settings };
-        assert!(matches!(check(&daily, month(98.0), Cost::credits(6.0)), BudgetCheck::Blocked { .. }));
+        assert!(matches!(check(&daily, month(98.0), &Estimate::exact(Cost::credits(6.0))), BudgetCheck::Blocked { .. }));
     }
 
     #[test]
@@ -154,7 +171,19 @@ mod tests {
     fn gems_and_credits_are_judged_separately() {
         let settings = BudgetSettings { confirm_above_credits: 100.0, confirm_above_gems: 50.0, daily_gems: Some(0.0), ..Default::default() };
         // A credit job is not stopped by a zero gem limit.
-        assert_eq!(check(&settings, Spent::default(), Cost::credits(3.0)), BudgetCheck::Allowed);
-        assert!(matches!(check(&settings, Spent::default(), Cost::gems(10.0)), BudgetCheck::Blocked { .. }));
+        assert_eq!(check(&settings, Spent::default(), &Estimate::exact(Cost::credits(3.0))), BudgetCheck::Allowed);
+        assert!(matches!(check(&settings, Spent::default(), &Estimate::exact(Cost::gems(10.0))), BudgetCheck::Blocked { .. }));
+    }
+
+    #[test]
+    fn a_price_nobody_publishes_is_asked_about_with_the_most_it_can_be() {
+        let settings = BudgetSettings { confirm_above_gems: 50.0, daily_gems: Some(500.0), ..Default::default() };
+        let open = Estimate { gems_up_to: Some(41_760.0), exact: false, ..Estimate::exact(Cost::gems(16.0)) };
+        match check(&settings, Spent::default(), &open) {
+            BudgetCheck::NeedsConfirmation { reason } => assert!(reason.contains("at least 16 gems") && reason.contains("41760"), "{reason}"),
+            other => panic!("16 gems are below the threshold, 41,760 are not: {other:?}"),
+        }
+        let used = Spent { today: Cost::gems(490.0), ..Spent::default() };
+        assert!(matches!(check(&settings, used, &open), BudgetCheck::Blocked { .. }), "not even the least fits");
     }
 }

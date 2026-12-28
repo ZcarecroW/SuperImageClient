@@ -23,12 +23,12 @@ use superimage_api::{Api, ApiError, ImageQuery, MAX_DOWNLOAD_BYTES};
 use superimage_core::library::SpendEvent;
 use superimage_core::naming::{self, NameFields};
 use superimage_core::remote::{RemoteStatus, Submitted};
-use superimage_core::request::{ControlNet, Img2Img};
+use superimage_core::request::{ClassicRequest, ControlNet, GemRequest, Img2Img, ToolRequest};
 use superimage_core::settings::{GenerationSettings, WatchFolder};
 use superimage_core::{Cost, ImageId, ImageRef, Job, JobId, JobRequest, JobState, LibraryImage, MediaKind, RemoteId, now_millis};
 use superimage_library::{AddOptions, Library, SaveSource};
 
-use crate::events::Event;
+use crate::events::{Event, Notice};
 use crate::watch::Delivery;
 
 /// Job parameter listing the remote ids a chained job's batch held before it was sent.
@@ -37,10 +37,15 @@ const EXISTING_KEY: &str = "chainedExisting";
 const MAX_INPUT_BYTES: u64 = 50 * 1024 * 1024;
 /// Pictures of a batch asked for at once. A batch that was continued holds older ones too.
 const BATCH_PAGE: u32 = 100;
+/// A batch that holds this many is not continued: new pictures might not be on the page asked for.
+const BATCH_FULL: usize = BATCH_PAGE as usize - 20;
 /// Submission attempts for errors worth retrying.
 const MAX_ATTEMPTS: u32 = 3;
 /// Finished jobs kept in the persisted queue.
 const KEEP_FINISHED: usize = 300;
+/// The longest wait for the write budget to come back, a window and a little. A reset time further
+/// off only says that this computer's clock is wrong.
+const MAX_BUDGET_WAIT_MS: i64 = 65_000;
 /// Running jobs checked (and downloaded) at the same time.
 const MAX_CHECKS: usize = 12;
 /// The first wait before Supermachine is asked whether it is back; each further one doubles.
@@ -140,7 +145,8 @@ impl QueueState {
                 JobState::Submitting => JobState::Failed {
                     error: "The app closed while this job was being sent. Check the cloud gallery before sending it again.".into(),
                 },
-                JobState::Downloading { batch_id } => JobState::Running { batch_id, since: now_millis() },
+                // The time the app was closed does not count against the job.
+                JobState::Running { batch_id, .. } | JobState::Downloading { batch_id } => JobState::Running { batch_id, since: now_millis() },
                 JobState::Queued | JobState::Held { .. } => {
                     held += 1;
                     JobState::Held { reason: "Restored after a restart. Resume the queue to send it.".into() }
@@ -161,6 +167,9 @@ pub(crate) struct RunnerConfig {
     /// Every account there is: a job of one that was removed cannot go on.
     pub profiles: Vec<String>,
     pub watch_folders: Vec<WatchFolder>,
+    /// Where the app itself puts pictures (the library, the folders of the cloud sync): never
+    /// watched.
+    pub own_folders: Vec<PathBuf>,
     /// Poll without waiting between checks (tests that step the runner by hand).
     pub poll_now: bool,
     /// The cloud folder new pictures go into unless a job names one (empty: none).
@@ -193,6 +202,9 @@ pub(crate) struct Shared {
     recovered_at: AtomicI64,
     /// One writer of the saved queue at a time, so an older copy never replaces a newer one.
     saving: Mutex<()>,
+    /// What each account had left when Supermachine said so last: the only way to learn what a job
+    /// without a published price did cost.
+    balances: Mutex<HashMap<String, Cost>>,
 }
 
 impl Shared {
@@ -209,7 +221,27 @@ impl Shared {
             cloud_folder: Default::default(),
             recovered_at: AtomicI64::new(0),
             saving: Mutex::new(()),
+            balances: Mutex::default(),
         }
+    }
+
+    /// Notes what `profile` has left now; returns what was known before.
+    pub fn note_balance(&self, profile: &str, credits: Option<f64>, gems: Option<f64>) -> Option<Cost> {
+        let mut balances = self.balances.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = balances.get(profile).copied();
+        if let (Some(credits), Some(gems)) = (credits.or(before.map(|cost| cost.credits)), gems.or(before.map(|cost| cost.gems))) {
+            balances.insert(profile.to_owned(), Cost { credits, gems });
+        }
+        before
+    }
+
+    fn forget_balance(&self, profile: &str) {
+        self.balances.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(profile);
+    }
+
+    /// The batches of jobs that are not finished yet.
+    pub fn busy_batches(&self) -> HashSet<RemoteId> {
+        self.queue().jobs.iter().filter_map(|job| batch_of(&job.state).cloned()).collect()
     }
 
     /// Lets an idle window look at what changed.
@@ -372,7 +404,7 @@ impl Runner {
         let watcher = self
             .watcher
             .get_or_insert_with(|| crate::watch::Watcher::new(self.worker.events.clone(), !config.poll_now, shared.waker.clone(), self.started_at));
-        watcher.sync(&config.watch_folders);
+        watcher.sync(&config.watch_folders, &config.own_folders);
         if shared.rescan.swap(false, Ordering::Relaxed) {
             watcher.rescan();
         }
@@ -466,6 +498,21 @@ impl Runner {
     }
 }
 
+/// A job's request, ready to go out.
+enum Ready {
+    Classic(ClassicRequest),
+    Gem(GemRequest),
+    Tool(ToolRequest),
+}
+
+/// The batch a job under way waits for.
+fn batch_of(state: &JobState) -> Option<&RemoteId> {
+    match state {
+        JobState::Running { batch_id, .. } | JobState::Downloading { batch_id } => Some(batch_id),
+        _ => None,
+    }
+}
+
 /// How a job's results were fetched: what is here, what is not, and whether trying again helps.
 #[derive(Default)]
 struct Fetched {
@@ -545,7 +592,8 @@ impl Worker {
             return None;
         }
         let writes = self.api.rate_status().writes;
-        if writes.limit > 0 && writes.remaining == 0 && writes.reset_at * 1000 > now {
+        let wait = writes.reset_at.saturating_mul(1000).saturating_sub(now);
+        if writes.limit > 0 && writes.remaining == 0 && (1..=MAX_BUDGET_WAIT_MS).contains(&wait) {
             return None;
         }
         let queue = self.shared.queue();
@@ -610,11 +658,38 @@ impl Worker {
         }
         // On disk before it goes out: if the app dies now, the next start must not send (and pay
         // for) it again.
-        self.persist();
+        if !self.persist() {
+            let reason =
+                "The queue could not be saved (is the disk full?), so nothing is sent: it might be paid for twice. Resume the queue to try again.";
+            self.set_state(job.id, JobState::Held { reason: reason.into() });
+            return;
+        }
+        // A picture of a watch folder that was replaced meanwhile: its newer one has its own job.
+        if Delivery::of(&job).is_some_and(|delivery| !delivery.source_unchanged()) {
+            self.finish(&job, JobState::Cancelled);
+            let notice =
+                Notice::info("Watch folder", format!("{}: the picture was replaced before its turn; the newer one is processed.", job.label));
+            let _ = self.events.send(Event::Notice(notice));
+            return;
+        }
         let job = crate::cloud_folder::with_cloud_folder(job, self.api.as_ref(), &self.shared.cloud_folder, &config.cloud_folder, &config.profile_id);
-        // Looking up the folder takes a while when Supermachine is slow, and nothing is sent yet:
-        // the job waits if the app closes, Supermachine is gone, or another account came into use
-        // (which would pay for this one's job).
+        let ready = match self.prepare(&job) {
+            Ok(ready) => ready,
+            // Nothing was sent, so nothing was charged, whatever went wrong.
+            Err(error) => {
+                let passing = error.is_outage() || error.is_retryable();
+                if !(passing && self.try_later(&job, &error)) {
+                    self.finish(&job, JobState::Failed { error: describe_api_error(&error) });
+                }
+                return;
+            }
+        };
+        if !job.estimate.exact {
+            self.look_at_balance(&config.profile_id);
+        }
+        // Looking up the folder and fetching the input pictures takes a while when Supermachine is
+        // slow, and nothing is sent yet: the job waits if the app closes, Supermachine is gone, or
+        // another account came into use (which would pay for this one's job).
         if self.stopping() || self.api.health().outage.is_some() || !self.shared.config().serves(&job) {
             self.set_state(job.id, JobState::Queued);
             return;
@@ -622,7 +697,12 @@ impl Worker {
         if !self.still_wanted(job.id) {
             return;
         }
-        match self.send(&job) {
+        let answer = match &ready {
+            Ready::Classic(request) => self.api.generate(request),
+            Ready::Gem(request) => self.api.generate_gem(request),
+            Ready::Tool(request) => self.api.tool(request),
+        };
+        match answer {
             Ok(submitted) => {
                 let now = now_millis();
                 // A premium task id lets later work on its results continue it (previousTaskId).
@@ -653,36 +733,40 @@ impl Worker {
                 self.record_spend(&job, &submitted, config);
             }
             Err(error) => {
-                if self.refused_by_model(&job, &error) {
+                if self.refused_by_model(&job, &error) || (error.is_retryable() && self.try_later(&job, &error)) {
                     return;
                 }
-                let retry = {
-                    let mut queue = self.shared.queue();
-                    let attempts = queue.job(job.id).map_or(0, |job| job.attempts) + 1;
-                    if let Some(stored) = queue.job_mut(job.id) {
-                        stored.attempts = attempts;
-                    }
-                    let retry = error.is_retryable() && attempts < MAX_ATTEMPTS;
-                    if retry {
-                        let wait = match &error {
-                            ApiError::RateLimited { retry_after_secs } => *retry_after_secs as i64 * 1000,
-                            _ => 4000 * i64::from(attempts),
-                        };
-                        queue.retry_at.insert(job.id, now_millis() + wait);
-                    }
-                    retry
-                };
-                if retry {
-                    self.set_state(job.id, JobState::Queued);
-                } else if matches!(error, ApiError::Server { .. } | ApiError::NoAnswer(_)) {
-                    // Never sent again on its own: Supermachine may have charged it already.
-                    let error = format!("{} {MAYBE_CHARGED}", describe_api_error(&error));
-                    self.finish(&job, JobState::Failed { error });
-                } else {
-                    self.finish(&job, JobState::Failed { error: describe_api_error(&error) });
+                let mut why = describe_api_error(&error);
+                // Never sent again on its own: Supermachine may have charged it already. (An answer
+                // that cannot be read came after it was accepted.)
+                if matches!(error, ApiError::Server { .. } | ApiError::NoAnswer(_) | ApiError::Decode(_) | ApiError::TooLarge(_)) {
+                    why = format!("{why} {MAYBE_CHARGED}");
                 }
+                self.finish(&job, JobState::Failed { error: why });
             }
         }
+    }
+
+    /// Puts a job that could not be sent back in the queue for a later try. Returns false when it
+    /// was tried often enough.
+    fn try_later(&self, job: &Job, error: &ApiError) -> bool {
+        {
+            let mut queue = self.shared.queue();
+            let attempts = queue.job(job.id).map_or(0, |job| job.attempts) + 1;
+            if let Some(stored) = queue.job_mut(job.id) {
+                stored.attempts = attempts;
+            }
+            if attempts >= MAX_ATTEMPTS {
+                return false;
+            }
+            let wait = match error {
+                ApiError::RateLimited { retry_after_secs } => *retry_after_secs as i64 * 1000,
+                _ => 4000 * i64::from(attempts),
+            };
+            queue.retry_at.insert(job.id, now_millis() + wait);
+        }
+        self.set_state(job.id, JobState::Queued);
+        true
     }
 
     /// Handles the two refusals the model listing does not predict (nothing was charged):
@@ -734,18 +818,38 @@ impl Worker {
         false
     }
 
-    fn record_spend(&self, job: &Job, submitted: &Submitted, config: &RunnerConfig) {
-        let cost = job.estimate.cost;
-        // What the job was charged, for its details: Supermachine's own figure where it names one.
-        {
-            let mut queue = self.shared.queue();
-            if let Some(stored) = queue.job_mut(job.id) {
-                // Also for a job that was cancelled while it was sent: it was accepted.
-                stored.timing.started_at.get_or_insert(now_millis());
-                stored.timing.charged = Some(Cost { credits: submitted.credits_cost.unwrap_or(cost.credits), gems: cost.gems });
-                queue.dirty = true;
+    /// Where only the balance will tell what a job cost, it has to be the balance right before it:
+    /// what was spent on supermachine.art meanwhile is not this job's.
+    fn look_at_balance(&self, profile: &str) {
+        match self.api.account() {
+            Ok(account) => {
+                self.shared.note_balance(profile, Some(account.credits), Some(account.gems));
+            }
+            // The price known at least counts then.
+            Err(error) => {
+                log::debug!("no balance before a job without a fixed price: {error}");
+                self.shared.forget_balance(profile);
             }
         }
+    }
+
+    /// What the job was charged: Supermachine's own figure where it names one, the price list
+    /// where that is exact, else what left the balance (at least the price known).
+    fn charged(&self, job: &Job, submitted: &Submitted, profile: &str) -> Cost {
+        let listed = job.estimate.cost;
+        let before = self.shared.note_balance(profile, submitted.credits_remaining, submitted.gems_remaining);
+        let taken = |listed: f64, before: Option<f64>, left: Option<f64>| match (before, left) {
+            (Some(before), Some(left)) if !job.estimate.exact && listed > 0.0 => (before - left).max(listed),
+            _ => listed,
+        };
+        Cost {
+            credits: submitted.credits_cost.unwrap_or_else(|| taken(listed.credits, before.map(|cost| cost.credits), submitted.credits_remaining)),
+            gems: taken(listed.gems, before.map(|cost| cost.gems), submitted.gems_remaining),
+        }
+    }
+
+    fn record_spend(&self, job: &Job, submitted: &Submitted, config: &RunnerConfig) {
+        let cost = self.charged(job, submitted, &config.profile_id);
         let event = SpendEvent {
             at: now_millis(),
             profile_id: config.profile_id.clone(),
@@ -755,8 +859,19 @@ impl Worker {
             gems: cost.gems,
             images: job.expected,
         };
-        if let Err(error) = self.library.record_spend(&event) {
+        let recorded = self.library.record_spend(&event);
+        if let Err(error) = &recorded {
             log::warn!("couldn't record spending: {error}");
+        }
+        {
+            let mut queue = self.shared.queue();
+            if let Some(stored) = queue.job_mut(job.id) {
+                // Also for a job that was cancelled while it was sent: it was accepted.
+                stored.timing.started_at.get_or_insert(now_millis());
+                stored.timing.charged = Some(cost);
+                stored.timing.spend = recorded.ok();
+                queue.dirty = true;
+            }
         }
         if let Some(model) = &job.model_id
             && let Err(error) = self.library.touch_model(model)
@@ -766,18 +881,46 @@ impl Worker {
         let _ = self.events.send(Event::Spent { cost, credits_left: submitted.credits_remaining, gems_left: submitted.gems_remaining });
     }
 
+    /// Books back what Supermachine refunds: `failed` of the `total` results of a job it accepted.
+    fn refund(&self, job: &Job, failed: usize, total: usize) {
+        if failed == 0 || total == 0 {
+            return;
+        }
+        let share = failed.min(total) as f64 / total as f64;
+        let charged = {
+            let mut queue = self.shared.queue();
+            let Some(stored) = queue.job_mut(job.id) else { return };
+            let Some(charged) = stored.timing.charged else { return };
+            stored.timing.charged = Some(charged * (1.0 - share));
+            queue.dirty = true;
+            charged
+        };
+        let back = charged * share;
+        if back.is_zero() {
+            return;
+        }
+        if let Some(spend) = job.timing.spend
+            && let Err(error) = self.library.refund_spend(spend, back, u32::try_from(failed).unwrap_or(u32::MAX))
+        {
+            log::warn!("couldn't book back a refund: {error}");
+        }
+        let _ = self.events.send(Event::Refunded { cost: back, profile: job.profile_id.clone() });
+    }
+
     /// The library image this job continues, for `previousBatchId` / `previousTaskId`: the
     /// batch it came from on Supermachine and the premium task that made it.
     fn chained_from(&self, job: &Job) -> (Option<RemoteId>, Option<String>) {
         let Some(parent) = job.parent.and_then(|id| self.library.get(id).ok().flatten()) else { return (None, None) };
-        // Old gallery items carry batch 0: that links to nothing.
-        let batch = parent.batch_id.filter(|batch| !batch.is_empty() && batch.as_str() != "0");
+        // Old gallery items carry batch 0: that links to nothing. A batch another job still waits
+        // for is not continued either: each would take the other's pictures for its own.
+        let taken = |batch: &RemoteId| self.shared.queue().jobs.iter().any(|other| other.id != job.id && batch_of(&other.state) == Some(batch));
+        let batch = parent.batch_id.filter(|batch| !batch.is_empty() && batch.as_str() != "0" && !taken(batch));
         let task = parent.params.get("taskId").and_then(Value::as_str).filter(|task| !task.is_empty()).map(str::to_owned);
         (batch, task)
     }
 
-    /// Sends the job's request, with its input images read and encoded.
-    fn send(&self, job: &Job) -> Result<Submitted, ApiError> {
+    /// The job's request with its input images read and encoded. Nothing paid is sent here.
+    fn prepare(&self, job: &Job) -> Result<Ready, ApiError> {
         match &job.request {
             JobRequest::Classic { request, img2img, controlnet } => {
                 let mut request = request.clone();
@@ -799,7 +942,7 @@ impl Worker {
                     let kind = request.controlnet.as_ref().map_or_else(|| "canny".to_owned(), |control| control.kind.clone());
                     request.controlnet = Some(ControlNet { image: self.encode(source)?, module_id: 1, kind });
                 }
-                self.api.generate(&request)
+                Ok(Ready::Classic(request))
             }
             JobRequest::Gem { request, video } => {
                 let mut request = request.clone();
@@ -813,7 +956,7 @@ impl Worker {
                     values.insert(name, self.encode_value(value)?);
                 }
                 request.form_values = values;
-                self.api.generate_gem(&request)
+                Ok(Ready::Gem(request))
             }
             JobRequest::Tool { request, image, second_image } => {
                 let mut request = request.clone();
@@ -821,16 +964,17 @@ impl Worker {
                 if let Some(second) = second_image {
                     request.second_image = Some(self.encode(second)?);
                 }
-                self.api.tool(&request)
+                Ok(Ready::Tool(request))
             }
         }
     }
 
     /// Notes in the job which results `batch` holds before a request chained to it is sent, so
-    /// polling leaves them out. Returns false when the batch could not be listed.
+    /// polling leaves them out. Returns false when the batch could not be listed, or is so full
+    /// that new results might not show.
     fn remember_existing(&self, job: &Job, batch: &RemoteId, video: bool) -> bool {
         let items = if video { self.video_items(batch) } else { self.image_items(batch) };
-        let Ok(items) = items else { return false };
+        let Some(items) = items.ok().filter(|items| items.len() < BATCH_FULL) else { return false };
         let ids: Vec<Value> = items.into_iter().map(|item| Value::from(item.remote_id.0)).collect();
         let mut queue = self.shared.queue();
         let Some(stored) = queue.job_mut(job.id) else { return false };
@@ -934,6 +1078,8 @@ impl Worker {
             return;
         }
         let first_error = items.iter().find_map(|item| item.error.clone());
+        let (total, failed) = (items.len(), items.len() - completed.len() - unfinished);
+        self.refund(&job, failed, total);
         if fetched.stored.is_empty() && fetched.saved.is_empty() {
             let error = fetched.error.or(first_error).unwrap_or_else(|| "Supermachine reported the job as failed without a reason.".to_owned());
             self.finish(&job, JobState::Failed { error });
@@ -943,8 +1089,7 @@ impl Worker {
         if let Some(delivery) = &delivery {
             lines.push(self.deliver(delivery, &fetched.stored, &mut fetched.saved));
         }
-        // Some of a set came, some did not: say so, they were paid for.
-        let (total, failed) = (items.len(), items.len() - completed.len() - unfinished);
+        // Some of a set came, some did not: say so.
         if failed > 0 {
             lines.push(format!("{failed} of {total} failed: {}.", first_error.as_deref().unwrap_or("no reason given").trim_end_matches('.')));
         }
@@ -1071,8 +1216,8 @@ impl Worker {
             model_title: if job.model_title.is_empty() { item.model_slug.clone() } else { job.model_title.clone() },
             params: params.clone(),
             seed: item.seed,
-            cost_credits: job.estimate.cost.credits * share,
-            cost_gems: job.estimate.cost.gems * share,
+            cost_credits: job.timing.charged.unwrap_or(job.estimate.cost).credits * share,
+            cost_gems: job.timing.charged.unwrap_or(job.estimate.cost).gems * share,
             created_at: now_millis(),
             title: text("title").map(|title| if count > 1 { format!("{title} ({})", index + 1) } else { title }).unwrap_or_default(),
             parent_id: job.parent,
@@ -1091,28 +1236,29 @@ impl Worker {
         self.library.add(&bytes, record, &options).map(|stored| stored.id).map_err(NotFetched::for_good)
     }
 
-    /// Saves the queue if it changed (and is this session's to save).
-    pub fn persist(&self) {
+    /// Saves the queue if it changed (and is this session's to save). Returns false when that
+    /// failed: what is on disk is older than what is here.
+    pub fn persist(&self) -> bool {
         if !self.shared.owns_queue.load(Ordering::Relaxed) {
-            return;
+            return true;
         }
         let _one_at_a_time = self.shared.saving.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let jobs = {
             let mut queue = self.shared.queue();
             if !queue.dirty {
-                return;
+                return true;
             }
             queue.dirty = false;
             queue.persistable()
         };
-        match serde_json::to_string(&jobs) {
-            Ok(json) => {
-                if let Err(error) = self.library.cache_put(crate::ownership::SAVED, &json) {
-                    log::warn!("couldn't save the queue: {error}");
-                }
-            }
-            Err(error) => log::warn!("couldn't save the queue: {error}"),
+        let saved = serde_json::to_string(&jobs)
+            .map_err(|error| error.to_string())
+            .and_then(|json| self.library.cache_put(crate::ownership::SAVED, &json).map_err(|error| error.to_string()));
+        if let Err(error) = &saved {
+            log::warn!("couldn't save the queue: {error}");
+            self.shared.queue().dirty = true;
         }
+        saved.is_ok()
     }
 
     // --- Watch folder results ------------------------------------------------------------------

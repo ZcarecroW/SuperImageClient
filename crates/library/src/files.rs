@@ -6,6 +6,9 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
+
 use crate::LibraryError;
 
 /// Where image files go, relative to the library root.
@@ -47,17 +50,18 @@ fn new_stem(created_at: i64) -> String {
     hasher.write_u32(std::process::id());
     hasher.write_i64(superimage_core::now_millis());
     let random = hasher.finish() >> 24;
-    let when = chrono::DateTime::from_timestamp_millis(created_at)
-        .map(|time| time.with_timezone(&chrono::Local).format("%Y%m%d-%H%M%S").to_string())
-        .unwrap_or_else(|| "00000000-000000".to_owned());
+    let when = local_time(created_at).map_or_else(|| "00000000-000000".to_owned(), |time| time.strftime("%Y%m%d-%H%M%S").to_string());
     format!("{when}-{random:010x}")
+}
+
+/// Unix milliseconds in this computer's time zone (`None` for a time outside the years a calendar holds).
+pub(crate) fn local_time(millis: i64) -> Option<ZonedDateTime> {
+    Some(Timestamp::from_millisecond(millis).ok()?.to_zoned_datetime(TimeZone::system()))
 }
 
 /// `images/YYYY/MM/` for a creation time (local time, the way people browse their folders).
 fn month_dir(created_at: i64) -> String {
-    let month = chrono::DateTime::from_timestamp_millis(created_at)
-        .map(|time| time.with_timezone(&chrono::Local).format("%Y/%m").to_string())
-        .unwrap_or_else(|| "0000/00".to_owned());
+    let month = local_time(created_at).map_or_else(|| "0000/00".to_owned(), |time| time.strftime("%Y/%m").to_string());
     format!("{IMAGES_DIR}/{month}")
 }
 

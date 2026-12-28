@@ -6,7 +6,7 @@ use std::ops::{Add, AddAssign, Mul};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::remote::{Model, ModelKind, values_match};
+use crate::remote::{Model, ModelKind, number, values_match};
 use crate::request::ToolKind;
 
 /// An amount of the two currencies.
@@ -88,28 +88,47 @@ pub struct Estimate {
     pub exact: bool,
     /// Why the price is uncertain, for the "i" hint.
     pub note: Option<String>,
+    /// The most gems it can cost, when `cost` is only the least: the model's dearest options.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gems_up_to: Option<f64>,
 }
 
 impl Estimate {
     pub fn exact(cost: Cost) -> Self {
-        Self { cost, exact: true, note: None }
+        Self { cost, exact: true, note: None, gems_up_to: None }
     }
 
+    /// "3 credits", "≈ 4 credits", "from 16 gems" (the least it costs, when only that is known).
     pub fn describe(&self) -> String {
-        if self.exact { self.cost.describe() } else { format!("≈ {}", self.cost.describe()) }
+        match (self.exact, self.open_ended()) {
+            (true, _) => self.cost.describe(),
+            (false, Some(_)) => format!("from {}", self.cost.describe()),
+            (false, None) => format!("≈ {}", self.cost.describe()),
+        }
+    }
+
+    /// The most gems it can cost, when that is more than `cost` says.
+    pub fn open_ended(&self) -> Option<f64> {
+        self.gems_up_to.filter(|most| *most > self.cost.gems + 1e-9)
+    }
+
+    /// The dearest it can become.
+    pub fn at_most(&self) -> Cost {
+        Cost { credits: self.cost.credits, gems: self.open_ended().unwrap_or(self.cost.gems) }
     }
 
     /// This estimate for a part of the job (`factor` of its images): a job split in two.
     pub fn scaled(&self, factor: f64) -> Estimate {
         let factor = if factor.is_finite() { factor.max(0.0) } else { 1.0 };
-        Estimate { cost: Cost { credits: self.cost.credits * factor, gems: self.cost.gems * factor }, exact: self.exact, note: self.note.clone() }
+        Estimate { cost: self.cost * factor, exact: self.exact, note: self.note.clone(), gems_up_to: self.gems_up_to.map(|most| most * factor) }
     }
 }
 
 impl Add for Estimate {
     type Output = Estimate;
     fn add(self, other: Estimate) -> Estimate {
-        Estimate { cost: self.cost + other.cost, exact: self.exact && other.exact, note: self.note.or(other.note) }
+        let gems_up_to = (self.gems_up_to.is_some() || other.gems_up_to.is_some()).then(|| self.at_most().gems + other.at_most().gems);
+        Estimate { cost: self.cost + other.cost, exact: self.exact && other.exact, note: self.note.or(other.note), gems_up_to }
     }
 }
 
@@ -131,6 +150,7 @@ pub fn classic(model: &Model, width: u32, height: u32, count: u32) -> Estimate {
                 cost: Cost::credits(each * f64::from(count.max(1))),
                 exact: false,
                 note: Some(format!("{} does not list a price for this size.", model.title)),
+                gems_up_to: None,
             }
         }
     }
@@ -141,7 +161,8 @@ pub fn classic(model: &Model, width: u32, height: u32, count: u32) -> Estimate {
 /// model's stated minimum and is marked inexact.
 pub fn gem(model: &Model, values: &Map<String, Value>) -> Estimate {
     let Some(schema) = model.schema() else {
-        return Estimate { cost: Cost::gems(model.gem_price.unwrap_or(0.0)), exact: false, note: Some("The model has no input schema.".into()) };
+        let note = Some("The model has no input schema.".into());
+        return Estimate { cost: Cost::gems(model.gem_price.unwrap_or(0.0)), exact: false, note, gems_up_to: None };
     };
     let base = schema.base_cost.filter(|cost| *cost > 0.0).or(model.gem_price).unwrap_or(0.0);
     let mut factor = 1.0;
@@ -164,7 +185,7 @@ pub fn gem(model: &Model, values: &Map<String, Value>) -> Estimate {
             }
         }
         if field.name == "numberResults" {
-            results = value.as_f64().or_else(|| value.as_str().and_then(|text| text.parse().ok())).unwrap_or(1.0).max(1.0);
+            results = number(value).unwrap_or(1.0).max(1.0);
         }
         if field.name == "duration" && field.options.is_empty() {
             priced_by_duration = true;
@@ -179,6 +200,7 @@ pub fn gem(model: &Model, values: &Map<String, Value>) -> Estimate {
             note: Some(
                 "Supermachine does not publish a base price for this model; this is its minimum. The final price depends on the options.".into(),
             ),
+            gems_up_to: schema.max_cost,
         };
     }
     if priced_by_duration || computed + 1e-9 < floor {
@@ -186,6 +208,7 @@ pub fn gem(model: &Model, values: &Map<String, Value>) -> Estimate {
             cost: Cost::gems(computed.max(floor)),
             exact: false,
             note: Some("The price depends on the duration; Supermachine charges the exact amount.".into()),
+            gems_up_to: schema.max_cost,
         };
     }
     Estimate::exact(Cost::gems(computed))
@@ -255,6 +278,21 @@ mod tests {
         assert!((estimate.cost.gems - 2016.0).abs() < 1e-6);
         // Defaults cost the base price.
         assert!((gem(&video(), &Map::new()).cost.gems - 560.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_model_without_a_published_price_says_the_least_and_the_most_it_costs() {
+        let mut model = video();
+        model.gem_price = Some(0.0);
+        if let Some(schema) = &mut model.input_schema {
+            (schema.base_cost, schema.min_cost, schema.max_cost) = (Some(0.0), Some(16.0), Some(41_760.0));
+        }
+        let estimate = gem(&model, &Map::new());
+        assert_eq!((estimate.exact, estimate.cost.gems, estimate.open_ended()), (false, 16.0, Some(41_760.0)));
+        assert_eq!(estimate.describe(), "from 16 gems");
+        let both = estimate + Estimate::exact(Cost::gems(4.0));
+        assert_eq!((both.cost.gems, both.at_most().gems), (20.0, 41_764.0), "a plan's most is the sum of its jobs' most");
+        assert_eq!(Estimate::exact(Cost::gems(4.0)).at_most(), Cost::gems(4.0));
     }
 
     #[test]

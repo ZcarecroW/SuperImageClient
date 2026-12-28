@@ -255,3 +255,41 @@ fn a_folder_that_answers_late_does_not_replace_the_one_opened_after_it() {
     assert!(answer.is_ok(), "a script that waits for it still gets it: {answer:?}");
     assert_eq!(live.session.cloud().folder.as_ref().map(|folder| folder.as_str()), Some("quick"), "the open folder stays");
 }
+
+#[test]
+fn a_job_cancelled_while_it_is_prepared_is_not_sent() {
+    let mut live = live();
+    // Before a job goes out the app looks up its cloud folder: that takes a while here.
+    live.server.stick("/v1/folders");
+    upscale(&mut live);
+    assert!(within(&mut live, Duration::from_secs(5), |_, server| server.seen("GET /v1/folders") > 0), "it is being prepared");
+    let id = live.session.jobs()[0].id;
+    live.session.execute(c::QUEUE_CANCEL, &json!({"ids": [id]})).unwrap();
+    live.server.recover();
+    assert!(!within(&mut live, Duration::from_secs(3), |_, server| server.seen("POST /v1/tools/upscale") > 0), "nothing is paid");
+    assert_eq!(live.session.jobs()[0].state, JobState::Cancelled);
+}
+
+#[test]
+fn a_job_prepared_for_one_account_is_not_sent_with_the_key_of_the_next() {
+    let mut live = live();
+    let first = live.session.active_profile_id();
+    live.session.execute(c::PROFILE_ADD, &json!({"name": "Second", "key": "sk-second-000000"})).unwrap();
+    super::settle(&mut live.session);
+    let second = live.session.active_profile_id();
+    live.session.execute(c::PROFILE_SWITCH, &json!({"id": first})).unwrap();
+    super::settle(&mut live.session);
+    live.server.stick("/v1/folders");
+    upscale(&mut live);
+    assert!(within(&mut live, Duration::from_secs(5), |_, server| server.seen("GET /v1/folders") > 0), "it is being prepared");
+    live.session.execute(c::PROFILE_SWITCH, &json!({"id": second})).unwrap();
+    live.server.recover();
+    assert!(!within(&mut live, Duration::from_secs(3), |_, server| server.seen("POST /v1/tools/upscale") > 0), "the second account does not pay");
+    assert_eq!(live.session.jobs()[0].state, JobState::Queued);
+    live.session.execute(c::PROFILE_SWITCH, &json!({"id": first})).unwrap();
+    assert!(
+        within(&mut live, Duration::from_secs(20), |jobs, _| matches!(jobs[0].state, JobState::Done { .. })),
+        "{:?}",
+        live.session.jobs()[0].state
+    );
+}

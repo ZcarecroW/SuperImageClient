@@ -120,7 +120,7 @@ fn icons() -> Result<(), Vec<String>> {
     use resvg::{tiny_skia, usvg};
     let dir = std::path::Path::new("assets/app-icon");
     let svg = std::fs::read_to_string(dir.join("superimage.svg")).map_err(|error| vec![error.to_string()])?;
-    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).map_err(|error| vec![error.to_string()])?;
+    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &usvg::Resolvers::default()).map_err(|error| vec![error.to_string()])?;
     let mut ico_images = Vec::new();
     for &size in ICON_SIZES {
         let mut pixmap = tiny_skia::Pixmap::new(size, size).ok_or_else(|| vec![format!("no pixmap for {size}")])?;

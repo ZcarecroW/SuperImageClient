@@ -1171,6 +1171,7 @@ fn recent(app: &mut App, ui: &mut Ui, t: &Tokens) {
             response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, selected, &name));
             if response.double_clicked() {
                 app.focus_image(image.id);
+                app.library.show_local();
                 app.go(Page::Library);
             } else if response.clicked() {
                 app.tools.image = Some(ImageRef::Library(image.id));

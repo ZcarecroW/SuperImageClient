@@ -25,10 +25,13 @@ commands that every front end uses.
   sender at a time (in order, within the write budget of 10/min and the parallel-jobs setting)
   and one thread per job that is checked (reads: 60/min). They download the results into the
   library, record spending, and deliver watch folder results (output folder, file names, the
-  original). A call that hangs holds up its own job, never the others or the window.
+  original). A call that hangs holds up its own job, never the others or the window. A job is
+  prepared first (cloud folder, input pictures); right before it is sent the runner looks again
+  whether it is still wanted, its account is in use and Supermachine answers.
 - **When Supermachine does not answer**: `api` gives up on silence, not on size (`timeout` for a
   read's answer, three times that for a write, 30 s without a byte in a body), never repeats a
-  write without an answer (it may have been charged), and reports `health()`. During an outage
+  write unless it surely never went out (`write_error`; anything else may have been charged), and
+  reports `health()`. During an outage
   the runner sends and checks nothing; a probe asks after 5 s, then ever less often (at most every
   minute). That time does not count against a job's time limit. The window shows it in the title
   bar and on the Queue page. Closing never waits for the network: at most 3 s for a job that is
@@ -39,17 +42,28 @@ commands that every front end uses.
   jobs and hands unfinished ones over when it closes. Jobs persist in the library's cache table;
   after a restart, waiting jobs are held until the user resumes. A job is only ever sent with
   the key of the account it was made for.
+- **Settings and workspace shared by programs**: each session knows `settings.json` and
+  `workspace.json` as it last read them. When another program changed one, only this session's own
+  changes are applied to what is there now (`Settings::with_changes`, `Workspace::adopt`), and
+  `generate::guard` reads the limits again before every paid start. A window keeps its own form.
 - **Watch folders** (`engine/src/watch.rs`): one thread owns the OS watchers (notify 9 through
   notify-debouncer-full; polling for network drives) and reports each new picture once, after
   it settled (size stable, no writer, whole, header decodes). What was seen in a folder that
-  cannot be read for a moment stays seen. The runner keeps it in step with
+  cannot be read for a moment stays seen (network drives report every file as gone and new again).
+  Folders the app itself writes to are never watched. The runner keeps it in step with
   the settings; `watch.rescan` lists the folders again when the window regains focus.
 - **Tasks**: one-off work (catalog refresh, account, cloud gallery, Claude calls, imports,
   exports) on its own thread, answered with a task id; the result lands in the session.
 - **Planning** turns the form into jobs: single, batch (wildcards × repeats), X/Y grid (shared
   seed, cells adapted to each model's sizes), showcase, variations, storyboard shots.
 - **Costs** are computed locally from the catalog (`core::cost`); `generate::guard` checks the
-  balance, the budgets and the confirmation threshold before anything is queued.
+  balance, the budgets and the confirmation threshold before anything is queued. A price that is
+  only known from below ("from 16 gems") is held against the limits at its highest and booked as
+  what left the balance. Queued jobs that a lowered limit no longer covers go on hold. What
+  Supermachine refunds (failed pictures) is booked back.
+- **Cloud sync** (`engine/src/sync.rs`): one way, listing folder by folder. Pictures a running job
+  waits for are left to it, a copy is recycled only after Supermachine was asked for its picture,
+  and a record that cannot be read stops the run instead of copying everything again.
 
 ## Undo
 

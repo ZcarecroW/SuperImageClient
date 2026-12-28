@@ -5,7 +5,7 @@ use egui::{Align, Color32, CornerRadius, Frame, Layout, Margin, Rect, RichText, 
 use serde_json::{Map, Value, json};
 use superimage_core::draft::ImageRef;
 use superimage_core::grid::AxisKind;
-use superimage_core::remote::{FieldKind, Model, ModelKind, SchemaField};
+use superimage_core::remote::{FieldKind, Model, ModelKind, SchemaField, number};
 use superimage_core::request::{CONTROLNET_TYPES, SAMPLERS};
 use superimage_core::wildcards::WildcardMode;
 use superimage_core::{ClaudeTask, ComposeMode, Draft, JobState, LibraryImage, LibraryQuery};
@@ -38,6 +38,10 @@ const BUSY_BAR: f32 = 40.0;
 /// The chip that holds the helpers that do not fit, and the least widths of its menu, of the
 /// Improve menu and of its instruction field.
 const MORE: &str = "More";
+/// The most of the work area's height the prompt field takes before it scrolls, and the least it
+/// may always have.
+const PROMPT_SHARE: f32 = 0.4;
+const PROMPT_LEAST: f32 = 80.0;
 const MORE_MENU_WIDTH: f32 = 160.0;
 const IMPROVE_MENU_WIDTH: f32 = 240.0;
 const INSTRUCTION_WIDTH: f32 = 170.0;
@@ -58,6 +62,8 @@ struct PriceLine {
 #[derive(Default)]
 pub struct CreatePage {
     pub model_picker: bool,
+    /// The open model picker has put the keyboard into its search field.
+    model_picker_focused: bool,
     model_query: String,
     negative_open: bool,
     advanced_open: bool,
@@ -74,11 +80,30 @@ pub struct CreatePage {
     /// Height of the floating prompt box when last drawn (0: not yet): the feed scrolls its last
     /// row clear of it.
     prompt_height: f32,
+    /// Where the settings were drawn last, see [`CreatePage::has_keyboard`].
+    settings_rect: Option<Rect>,
+    /// The prompt box as drawn last: a picture dropped on it becomes the reference.
+    prompt_rect: Option<Rect>,
+}
+
+impl CreatePage {
+    /// Whether a picture dragged to `pos` is over the prompt box.
+    pub fn takes_drop_at(&self, pos: egui::Pos2) -> bool {
+        self.prompt_rect.is_some_and(|rect| rect.contains(pos))
+    }
+
+    /// Whether what is typed goes into the form: its prompts or one of its settings (not the chat,
+    /// a note on a picture, or an idea for Claude).
+    pub fn has_keyboard(&self, ctx: &egui::Context) -> bool {
+        let Some(focused) = ctx.memory(|memory| memory.focused()) else { return false };
+        [egui::Id::unique("prompt"), egui::Id::unique("negative")].contains(&focused)
+            || self.settings_rect.is_some_and(|rect| ctx.read_response(focused).is_some_and(|field| rect.contains(field.rect.center())))
+    }
 }
 
 pub fn show(app: &mut App, ui: &mut Ui) {
     let t = Tokens::get(ui.ctx());
-    egui::Panel::left("create-settings")
+    let settings_panel = egui::Panel::left("create-settings")
         .default_size(t.size.sidebar)
         .size_range(260.0..=460.0)
         .resizable(true)
@@ -86,6 +111,7 @@ pub fn show(app: &mut App, ui: &mut Ui) {
         .show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| settings(app, ui, &t));
         });
+    app.create.settings_rect = Some(settings_panel.response.rect);
     let floating = crate::gallery::details::dock(app, ui, crate::gallery::Source::Local, "create-inspector", 0.0);
     let central = egui::CentralPanel::default().frame(Frame::NONE).show(ui, |ui| {
         let mut area = ui.max_rect();
@@ -488,7 +514,7 @@ fn advanced(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model
                 );
                 gesture(app, &response, "Change guidance");
                 if response.changed() {
-                    app.run(c::DRAFT_SET, json!({"guidance": value}));
+                    app.run(c::DRAFT_SET, json!({"guidance": widgets::exact(value)}));
                 }
                 widgets::mono(ui, format!("{value:.1}"));
             },
@@ -518,7 +544,7 @@ fn advanced(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, model: &Model
                 let response = widgets::slider(ui, &mut value, 0.0..=1.0, 0.05, 130.0, "Strength");
                 gesture(app, &response, "Change strength");
                 if response.changed() {
-                    app.run(c::DRAFT_SET_IMAGE, json!({"slot": "img2img", "image": input.image, "strength": value}));
+                    app.run(c::DRAFT_SET_IMAGE, json!({"slot": "img2img", "image": input.image, "strength": widgets::exact(value)}));
                 }
                 widgets::mono(ui, format!("{value:.2}"));
             });
@@ -662,15 +688,16 @@ fn schema_field(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, field: &S
                         widgets::faint(ui, image.describe());
                     }
                     ui.horizontal(|ui| {
-                        let multiple = field.multiple || field.max_files.is_some_and(|max| max > 1);
+                        let multiple = field.takes_several();
                         let choose =
                             widgets::icon_text_button(ui, Icon::Folder, if images.is_empty() { "Choose…" } else { "Add…" }, Variant::Secondary);
                         let verb = if images.is_empty() { "Choose" } else { "Add to" };
-                        if widgets::named(choose, &format!("{verb} {}…", field.label())).clicked() {
-                            let picked = app.platform.pick_images.as_ref().map(|pick| pick(multiple)).unwrap_or_default();
-                            for path in picked {
-                                app.run(c::DRAFT_SET_IMAGE, json!({"slot": field.name, "image": path.to_string_lossy(), "append": multiple}));
-                            }
+                        if widgets::named(choose, &format!("{verb} {}…", field.label()))
+                            .on_hover_text("Recent pictures, the library, your cloud gallery or a file.")
+                            .clicked()
+                        {
+                            let target = crate::gallery::picker::Target::Draft { slot: field.name.clone(), append: multiple };
+                            crate::gallery::picker::open(app, target, field.label());
                         }
                         if let Some(focused) = app.session.focused_image()
                             && widgets::button(ui, "Use selected", Variant::Ghost).clicked()
@@ -735,30 +762,18 @@ fn schema_field(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, field: &S
             let (low, high) = (field.min.unwrap_or(0.0), field.max.unwrap_or(f64::from(u16::MAX)));
             widgets::row(ui, field.label(), help, |ui, _| {
                 if field.kind == FieldKind::Slider && high > low && high - low <= 10_000.0 {
-                    let mut number = value.as_f64().or_else(|| value.as_str().and_then(|text| text.parse().ok())).unwrap_or(low) as f32;
-                    let step = field.step.unwrap_or(1.0) as f32;
-                    let response = widgets::slider(ui, &mut number, low as f32..=high as f32, step, 130.0, field.label());
+                    let mut slid = number(&value).unwrap_or(low) as f32;
+                    let step = slider_step(field.step, low, high) as f32;
+                    let response = widgets::slider(ui, &mut slid, low as f32..=high as f32, step, 130.0, field.label());
                     gesture(app, &response, "Change setting");
                     if response.changed() {
-                        set(app, json!(if step >= 1.0 { Value::from(number.round() as i64) } else { Value::from(f64::from(number)) }));
+                        set(app, json_number(widgets::exact(slid)));
                     }
-                    widgets::mono(ui, format!("{number}"));
+                    widgets::mono(ui, widgets::exact(slid).to_string());
                 } else {
-                    let mut text = match &value {
-                        Value::Null => String::new(),
-                        Value::String(text) => text.clone(),
-                        other => other.to_string(),
-                    };
-                    let response = ui.add(egui::TextEdit::singleline(&mut text).desired_width(120.0).hint_text("automatic"));
                     let name = format!("{} (empty: automatic)", field.label());
-                    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, true, &name));
-                    if response.changed() {
-                        let parsed = text
-                            .trim()
-                            .parse::<f64>()
-                            .ok()
-                            .map(|number| if number.fract() == 0.0 { Value::from(number as i64) } else { Value::from(number) });
-                        set(app, parsed.unwrap_or(Value::Null));
+                    if let Some(typed) = widgets::number_field(ui, &field.name, number(&value), "automatic", &name, 120.0) {
+                        set(app, typed.map_or(Value::Null, json_number));
                     }
                 }
             });
@@ -783,6 +798,18 @@ fn schema_field(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft, field: &S
             });
         }
     }
+}
+
+/// The step of a schema's slider: its own, else whole numbers, or hundredths of a range that has
+/// no whole numbers to offer (0 to 1).
+fn slider_step(step: Option<f64>, low: f64, high: f64) -> f64 {
+    step.filter(|step| *step > 0.0)
+        .unwrap_or_else(|| if low.fract() == 0.0 && high.fract() == 0.0 && high - low >= 2.0 { 1.0 } else { (high - low) / 100.0 })
+}
+
+/// A number for the API: whole numbers without a decimal point, as the schemas write them.
+fn json_number(number: f64) -> Value {
+    if number.fract() == 0.0 && number.abs() < 1e15 { Value::from(number as i64) } else { Value::from(number) }
 }
 
 fn batch_settings(app: &mut App, ui: &mut Ui, t: &Tokens, draft: &Draft) {
@@ -885,7 +912,7 @@ fn presets(app: &mut App, ui: &mut Ui, t: &Tokens) {
         widgets::faint(ui, "No presets yet.");
     }
     for preset in presets {
-        ui.horizontal(|ui| {
+        ui.push_id(preset.id, |ui| {
             let response = widgets::list_row(ui, None, &preset.name, preset.scope.label(), false);
             let response = if preset.description.is_empty() { response } else { response.on_hover_text(&preset.description) };
             if response.clicked() {
@@ -1027,10 +1054,16 @@ fn prompt_box(app: &mut App, ui: &mut Ui, t: &Tokens, area: Rect) {
         .show(ui.ctx(), |ui| {
             ui.set_width(width);
             let shadows = ui.painter().add(egui::Shape::Noop);
+            // A picture from the grid is over it: letting go makes it the reference.
+            let dragged_here =
+                app.gallery.drag.carries() && ui.input(|input| input.pointer.latest_pos()).is_some_and(|pos| app.create.takes_drop_at(pos));
+            let frame = if dragged_here { frame.stroke(Stroke::new(2.0, t.accent.solid)) } else { frame };
             let shown = frame.show(ui, |ui| {
                 ui.set_width(width - 24.0);
-                prompt_contents(app, ui, t);
+                // A long prompt scrolls in its box, or the box would grow out of the window.
+                prompt_contents(app, ui, t, (area.height() * PROMPT_SHARE).max(PROMPT_LEAST));
             });
+            app.create.prompt_rect = Some(shown.response.rect);
             let height = shown.response.rect.height();
             if (height - app.create.prompt_height).abs() > 0.5 {
                 // The feed below planned its room with the old height.
@@ -1044,7 +1077,8 @@ fn prompt_box(app: &mut App, ui: &mut Ui, t: &Tokens, area: Rect) {
         });
 }
 
-fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
+/// `tallest`: how high the prompt field may grow.
+fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens, tallest: f32) {
     let draft = app.session.draft().clone();
     let model = app.session.draft_model().cloned();
     if app.create.ideas_open {
@@ -1064,7 +1098,11 @@ fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
         ui.add_space(4.0);
     }
     let mut prompt = draft.prompt.clone();
-    let response = widgets::text_area(ui, &mut prompt, "Describe the picture… (Ctrl+Enter generates)", 2, egui::Id::unique("prompt"));
+    let response = egui::ScrollArea::vertical()
+        .id_salt("prompt-scroll")
+        .max_height(tallest)
+        .show(ui, |ui| widgets::text_area(ui, &mut prompt, "Describe the picture… (Ctrl+Enter generates)", 2, egui::Id::unique("prompt")))
+        .inner;
     if response.gained_focus() {
         app.session.begin_gesture("Edit prompt");
     }
@@ -1079,19 +1117,33 @@ fn prompt_contents(app: &mut App, ui: &mut Ui, t: &Tokens) {
         .is_none_or(|model| model.kind() == ModelKind::Classic || model.schema().is_some_and(|schema| schema.field("negativePrompt").is_some()));
     if app.create.negative_open && classic {
         ui.add_space(4.0);
-        let mut negative = draft.negative_prompt.clone();
-        let response =
-            widgets::text_area(ui, &mut negative, "Negative prompt: what to avoid (blurry, text, extra fingers…)", 1, egui::Id::unique("negative"));
+        // Older forms of premium models keep it with the model's own fields.
+        let premium = model.as_ref().is_some_and(|model| model.kind() != ModelKind::Classic);
+        let older = draft.gem_values.get("negativePrompt").and_then(Value::as_str).filter(|_| premium && draft.negative_prompt.is_empty());
+        let mut negative = older.map_or_else(|| draft.negative_prompt.clone(), str::to_owned);
+        let response = egui::ScrollArea::vertical()
+            .id_salt("negative-scroll")
+            .max_height(tallest / 2.0)
+            .show(ui, |ui| {
+                widgets::text_area(
+                    ui,
+                    &mut negative,
+                    "Negative prompt: what to avoid (blurry, text, extra fingers…)",
+                    1,
+                    egui::Id::unique("negative"),
+                )
+            })
+            .inner;
         if response.gained_focus() {
             app.session.begin_gesture("Edit negative prompt");
         }
         if response.changed() {
-            let field = if model.as_ref().is_some_and(|model| model.kind() != ModelKind::Classic) {
-                json!({"gemValues": {"negativePrompt": negative}})
+            let fields = if premium {
+                json!({"negativePrompt": negative, "gemValues": {"negativePrompt": negative}})
             } else {
                 json!({"negativePrompt": negative})
             };
-            app.run(c::DRAFT_SET, field);
+            app.run(c::DRAFT_SET, fields);
         }
         if response.lost_focus() {
             app.session.commit_gesture();
@@ -1620,7 +1672,8 @@ fn model_picker(app: &mut App, ctx: &egui::Context, t: &Tokens) {
         .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
         .show(ctx, |ui| {
             let field = widgets::text_field(ui, &mut app.create.model_query, "Search models", f32::INFINITY);
-            if !field.has_focus() && app.create.model_query.is_empty() && !ui.memory(|memory| memory.has_focus(field.id)) {
+            // Once, when it opens: Tab goes on to the list.
+            if !std::mem::replace(&mut app.create.model_picker_focused, true) {
                 field.request_focus();
             }
             let query = app.create.model_query.to_lowercase();
@@ -1674,6 +1727,7 @@ fn model_picker(app: &mut App, ctx: &egui::Context, t: &Tokens) {
     }
     if !open || ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
         app.create.model_picker = false;
+        app.create.model_picker_focused = false;
         app.create.model_query.clear();
     }
 }

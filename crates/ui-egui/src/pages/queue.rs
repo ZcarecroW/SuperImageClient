@@ -10,11 +10,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use chrono::{Datelike as _, NaiveDate, TimeZone as _};
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Key as EguiKey, Layout, Margin, Rect, RichText, Sense, Stroke, Ui, UiBuilder,
     Vec2, pos2, vec2,
 };
+use jiff::civil::Date;
 use serde_json::{Value, json};
 use superimage_core::{Cost, Estimate, ImageId, Job, JobId, JobRequest, JobState, LibraryImage, now_millis};
 use superimage_engine::NoticeKind;
@@ -26,6 +26,7 @@ use crate::fx::tiles::{SkeletonStyle, cover_uv, paint_skeleton, rounded_image, s
 use crate::gallery::actions::{self, Action};
 use crate::gallery::{self, Item, Key, Picks, Source};
 use crate::icons::{self, Icon};
+use crate::pages::{days_between, local_time};
 use crate::theme::{self, Tokens};
 use crate::widgets::{self, Variant};
 
@@ -169,6 +170,8 @@ fn float(app: &mut App, ctx: &egui::Context, area: Rect, job: &Job) {
     let width = gallery::details::float_width(&t, area);
     let rect = Rect::from_min_max(pos2(area.right() - width, area.top()), area.max);
     egui::Area::new(egui::Id::unique("queue-details-float")).order(egui::Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
+        // As large as the panel, or the mouse wheel would go to the list under it.
+        ui.expand_to_include_rect(rect);
         let radius = CornerRadius::ZERO;
         crate::fx::depth::paint_shadows(ui.painter(), rect, radius, &t.fx.elevation.popover);
         ui.painter().rect_filled(rect, radius, t.surface.panel);
@@ -484,6 +487,7 @@ fn job_actions(app: &mut App, ui: &mut Ui, t: &Tokens, job: &Job) {
         if library.on_hover_text(LIBRARY_HELP).clicked() {
             app.run(c::LIBRARY_SELECT, json!({"ids": pictures, "focus": pictures[0]}));
             app.ui.show_inspector = true;
+            app.library.show_local();
             app.go(Page::Library);
         }
     }
@@ -867,8 +871,8 @@ fn history(app: &mut App, ui: &mut Ui, t: &Tokens, jobs: &[Job], style: &RowStyl
     finished.sort_by_key(|job| std::cmp::Reverse((ended(job), job.id.0)));
     let retry = finished.iter().any(|job| matches!(job.state, JobState::Failed { .. } | JobState::Cancelled));
     let style = RowStyle { actions: if retry { ONE_BUTTON } else { 0.0 }, ..*style };
-    let today = chrono::Local::now().date_naive();
-    let mut days: Vec<(NaiveDate, Vec<&Job>)> = Vec::new();
+    let today = superimage_engine::today();
+    let mut days: Vec<(Date, Vec<&Job>)> = Vec::new();
     for job in finished {
         let day = local_day(ended(job)).unwrap_or(today);
         match days.last_mut() {
@@ -893,18 +897,18 @@ fn history(app: &mut App, ui: &mut Ui, t: &Tokens, jobs: &[Job], style: &RowStyl
 }
 
 /// A day's name: Today, Yesterday, a weekday this week, else the date.
-fn day_label(day: NaiveDate, today: NaiveDate) -> String {
-    match (today - day).num_days() {
+fn day_label(day: Date, today: Date) -> String {
+    match days_between(day, today) {
         0 => "Today".to_owned(),
         1 => "Yesterday".to_owned(),
-        2..=6 => day.format("%A").to_string(),
-        _ if day.year() == today.year() => day.format("%A, %-d %B").to_string(),
-        _ => day.format("%-d %B %Y").to_string(),
+        2..=6 => day.strftime("%A").to_string(),
+        _ if day.year() == today.year() => day.strftime("%A, %-d %B").to_string(),
+        _ => day.strftime("%-d %B %Y").to_string(),
     }
 }
 
-fn local_day(millis: i64) -> Option<NaiveDate> {
-    chrono::Local.timestamp_millis_opt(millis).single().map(|time| time.date_naive())
+fn local_day(millis: i64) -> Option<Date> {
+    local_time(millis).map(|time| time.date())
 }
 
 // --- Rows ----------------------------------------------------------------------------------------
@@ -1607,32 +1611,33 @@ fn words(ms: i64) -> String {
 
 /// "14:32" for a row's time column.
 fn clock_time(millis: i64) -> String {
-    chrono::Local.timestamp_millis_opt(millis).single().map(|time| time.format("%H:%M").to_string()).unwrap_or_default()
+    local_time(millis).map(|time| time.strftime("%H:%M").to_string()).unwrap_or_default()
 }
 
 /// "14:32:05" today, "yesterday 14:32", else "2026-11-30 14:32".
 fn exact_time(millis: i64) -> String {
-    let Some(time) = chrono::Local.timestamp_millis_opt(millis).single() else { return String::new() };
-    let today = chrono::Local::now().date_naive();
-    match (today - time.date_naive()).num_days() {
-        0 => time.format("%H:%M:%S").to_string(),
-        1 => format!("yesterday {}", time.format("%H:%M")),
-        _ => time.format("%Y-%m-%d %H:%M").to_string(),
+    let Some(time) = local_time(millis) else { return String::new() };
+    match days_between(time.date(), superimage_engine::today()) {
+        0 => time.strftime("%H:%M:%S").to_string(),
+        1 => format!("yesterday {}", time.strftime("%H:%M")),
+        _ => time.strftime("%Y-%m-%d %H:%M").to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use jiff::civil::date;
+
     use super::*;
 
     #[test]
     fn days_read_as_people_say_them() {
-        let today = NaiveDate::from_ymd_opt(2026, 12, 2).unwrap();
+        let today = date(2026, 12, 2);
         assert_eq!(day_label(today, today), "Today");
-        assert_eq!(day_label(NaiveDate::from_ymd_opt(2026, 12, 1).unwrap(), today), "Yesterday");
-        assert_eq!(day_label(NaiveDate::from_ymd_opt(2026, 11, 28).unwrap(), today), "Saturday");
-        assert_eq!(day_label(NaiveDate::from_ymd_opt(2026, 10, 5).unwrap(), today), "Monday, 5 October");
-        assert_eq!(day_label(NaiveDate::from_ymd_opt(2025, 12, 31).unwrap(), today), "31 December 2025");
+        assert_eq!(day_label(date(2026, 12, 1), today), "Yesterday");
+        assert_eq!(day_label(date(2026, 11, 28), today), "Saturday");
+        assert_eq!(day_label(date(2026, 10, 5), today), "Monday, 5 October");
+        assert_eq!(day_label(date(2025, 12, 31), today), "31 December 2025");
     }
 
     #[test]

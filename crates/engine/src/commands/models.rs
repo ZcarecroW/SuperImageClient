@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 
+use jiff::tz::TimeZone;
 use serde_json::{Value, json};
 use superimage_api::ModelList;
 use superimage_core::first_seen::{Listed, Seen};
@@ -125,7 +126,14 @@ pub(crate) const SPECS: &[CommandSpec] = &[
     ),
     CommandSpec {
         query: true,
-        ..spec(STATS_USAGE, "Usage statistics", "Account", "Credits and gems spent per day, model and kind.", "{days?}", usage)
+        ..spec(
+            STATS_USAGE,
+            "Usage statistics",
+            "Account",
+            "Credits and gems spent per day, model and kind, for every account or one of them.",
+            "{days?, profile?: profile id or \"active\"}",
+            usage,
+        )
     },
     CommandSpec {
         query: true,
@@ -447,6 +455,7 @@ pub(crate) fn account_loaded(session: &mut Session, profile_id: &str, account: A
     }
     // Ignore an answer that arrives after the user switched to another profile.
     if session.active_profile_id() == profile_id || profile_id.is_empty() {
+        session.shared.note_balance(profile_id, Some(account.credits), Some(account.gems));
         session.account = Some(account.clone());
         session.account_error = None;
     }
@@ -631,10 +640,12 @@ fn update_settings(session: &mut Session, params: &Value) -> Result<Value, Comma
 }
 
 fn usage(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
-    let days = Params::new(STATS_USAGE, params).opt_u64("days")?.unwrap_or(30).clamp(1, 3650) as i64;
-    let since = crate::start_of_today() - (days - 1) * 86_400_000;
-    let offset = chrono::Local::now().offset().local_minus_utc() / 60;
-    let report = session.library().usage(since, offset).map_err(failed)?;
+    let params = Params::new(STATS_USAGE, params);
+    let days = params.opt_u64("days")?.unwrap_or(30).clamp(1, 3650) as i64;
+    let profile = params.opt_str("profile")?.map(|id| if id == "active" { session.active_profile_id() } else { id });
+    // The first moment of the first day: counted in days, not in 24 hours, or a clock change would cut it.
+    let first = crate::today().checked_sub(jiff::Span::new().days(days - 1)).unwrap_or_else(|_| crate::today());
+    let report = session.library().usage(crate::start_of_day(first), &TimeZone::system(), profile.as_deref()).map_err(failed)?;
     Ok(json!({ "days": days, "report": report, "spent": session.spent() }))
 }
 

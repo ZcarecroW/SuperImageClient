@@ -16,6 +16,11 @@ pub(crate) struct History {
 }
 
 impl History {
+    /// Changes every step alike (what another program added is there before and after an undo).
+    pub(crate) fn each(&mut self, mut change: impl FnMut(&mut Workspace)) {
+        self.undo.iter_mut().chain(&mut self.redo).chain(&mut self.gesture).for_each(|(_, step)| change(step));
+    }
+
     pub(crate) fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }

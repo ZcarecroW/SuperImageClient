@@ -5,6 +5,14 @@ description: Use when writing or reviewing blocking HTTP/JSON client code in Rus
 
 # Blocking HTTP/JSON in Rust: ureq 3.5, base64 0.23, sha2 0.11, semver 1
 
+**In use since 2026-12-28: ureq 3.6.1** (tests and a release build ran with it). Different from the text below:
+- The feature `rustls` now brings **aws-lc-rs** instead of ring (hybrid post-quantum key exchange; builds on Windows
+  without cmake or NASM). Its licence (see `cargo metadata`) fits the GPL-3.0.
+- **For a paid POST only a list of surely-before-sending errors may be tried again** (`write_error` in
+  `crates/api/src/http.rs`): a 2xx whose body breaks off (bad gzip, too short), a damaged TLS record and errors without a
+  kind count as "no answer, maybe charged". `transport_error` alone called them "network", and the job was paid twice.
+- `null` fields are dropped before an answer is read (`drop_nulls`): `#[serde(default)]` does not cover `null`.
+
 Your training data probably describes ureq 2.x and sha2 0.10. Their APIs do **not compile**
 against these versions (see "ureq 2.x idioms that no longer compile" below). Every snippet
 here was compiled with `cargo clippy -- -D warnings` and run against https://api.github.com,

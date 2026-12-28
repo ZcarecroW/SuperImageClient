@@ -8,8 +8,11 @@
 //!   stay the same for a moment, no program has it open for writing (Windows), it ends like a
 //!   whole image and its header decodes; then it is reported once;
 //! - hidden and temporary names (`.x.png`, `~x.png`, `x.png.part`, `x.crdownload`) never count, a
-//!   renamed file counts under its new name, and the output folder and `processed/` are never
-//!   watched (results would come back as new pictures);
+//!   temporary file renamed counts under its new name, and the output folder, `processed/`, the
+//!   library and the folders of the cloud sync are never watched (results would come back as new
+//!   pictures, and be paid for again and again);
+//! - what was seen stays seen for as long as the app runs, also under a new name: a network drive
+//!   that goes away for a moment comes back with the same pictures;
 //! - the folders are listed again when the window regains focus (`watch.rescan`), when notify
 //!   asks for it, and every minute.
 //!
@@ -59,6 +62,8 @@ const GIVE_UP: Duration = Duration::from_secs(600);
 const MAX_DEPTH: usize = 8;
 /// Most files one listing of a folder looks at.
 const MAX_FILES: usize = 50_000;
+/// Pictures remembered as seen before those that are gone are forgotten.
+const MAX_SEEN: usize = 2 * MAX_FILES;
 
 /// What happens to a watch folder job's result and its original, decided when the file was found
 /// (so later changes to the folder do not change jobs already queued). Stored in the job's
@@ -79,6 +84,9 @@ pub(crate) struct Delivery {
     /// The output file-name template.
     pub template: String,
     pub original: WatchOriginal,
+    /// The original's length and modified time (Unix ms) when it was found: a newer picture under
+    /// the same name is not this job's to move away, or to send in its place.
+    pub stamp: Option<(u64, i64)>,
 }
 
 impl Default for Delivery {
@@ -91,12 +99,13 @@ impl Default for Delivery {
             library: true,
             template: WatchFolder::DEFAULT_TEMPLATE.to_owned(),
             original: WatchOriginal::Leave,
+            stamp: None,
         }
     }
 }
 
 impl Delivery {
-    pub fn new(folder: &WatchFolder, source: &Path) -> Self {
+    pub fn new(folder: &WatchFolder, source: &Path, stamp: Option<(u64, i64)>) -> Self {
         let output = folder.output_folder.trim().to_owned();
         Self {
             folder: folder.id.clone(),
@@ -107,6 +116,16 @@ impl Delivery {
             output,
             template: folder.template().to_owned(),
             original: folder.original,
+            stamp,
+        }
+    }
+
+    /// Whether the original is still the picture that was found (`true` when that is unknown, or
+    /// when it is gone: whoever needs it says so).
+    pub fn source_unchanged(&self) -> bool {
+        match (self.stamp, stamp_of(Path::new(&self.source))) {
+            (Some(found), Some(now)) => found == (now.length, now.modified_ms()),
+            _ => true,
         }
     }
 
@@ -137,6 +156,9 @@ pub(crate) fn finish_original(delivery: &Delivery, library: &superimage_library:
     let source = Path::new(&delivery.source);
     if delivery.original == WatchOriginal::Leave || !source.is_file() {
         return Ok(None);
+    }
+    if !delivery.source_unchanged() {
+        return Ok(Some("The original was replaced by a newer picture meanwhile, so it stays.".to_owned()));
     }
     match delivery.original {
         WatchOriginal::Leave => Ok(None),
@@ -178,12 +200,33 @@ pub(crate) fn move_to_processed(root: &Path, source: &Path) -> io::Result<PathBu
 /// What the watcher found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Found {
-    Image { folder: String, path: PathBuf },
+    Image { folder: String, path: PathBuf, stamp: (u64, i64) },
     Problem { folder: String, message: String },
 }
 
-/// (length, modified): a changed stamp means new content.
-type Stamp = (u64, Option<SystemTime>);
+/// What tells one state of a file from another. The created time makes a picture new again that was
+/// deleted and copied back (a copy keeps the modified time).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Stamp {
+    length: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+}
+
+impl Stamp {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        Self { length: metadata.len(), modified: metadata.modified().ok(), created: metadata.created().ok() }
+    }
+
+    fn modified_ms(&self) -> i64 {
+        self.modified.map_or(0, unix_ms)
+    }
+
+    /// When the file came to be, as far as the file system knows (Unix ms).
+    fn born(&self) -> i64 {
+        self.created.or(self.modified).map_or(0, unix_ms)
+    }
+}
 
 struct Pending {
     stamp: Stamp,
@@ -211,41 +254,54 @@ pub(crate) struct Spec {
     pub subfolders: bool,
     pub poll: Option<Duration>,
     pub output: Option<PathBuf>,
+    /// Where the app itself puts pictures: the library and the folders of the cloud sync.
+    pub own: Vec<PathBuf>,
     pub added_at: i64,
 }
 
 impl Spec {
-    fn of(folder: &WatchFolder) -> Self {
+    fn of(folder: &WatchFolder, own: &[PathBuf]) -> Self {
         Self {
             id: folder.id.clone(),
             root: PathBuf::from(folder.path.trim()),
             subfolders: folder.subfolders,
             poll: folder.poll.then(|| Duration::from_secs(u64::from(folder.poll_interval()))),
             output: (!folder.output_folder.trim().is_empty()).then(|| PathBuf::from(folder.output_folder.trim())),
+            own: own.to_vec(),
             added_at: folder.added_at,
         }
     }
 
-    /// Paths never watched: `processed/` and the output folder (results would loop).
+    /// Paths never watched, or results would loop: `processed/`, the output folder, the app's own
+    /// folders.
     fn excluded(&self, path: &Path) -> bool {
-        inside(path, &self.root.join(WatchFolder::PROCESSED)) || self.output.as_ref().is_some_and(|output| inside(path, output))
+        inside(path, &self.root.join(WatchFolder::PROCESSED)) || self.output.iter().chain(&self.own).any(|dir| inside(path, dir))
     }
 
     /// Whether `path` is a picture this folder watches.
     fn wants(&self, path: &Path) -> bool {
-        if !is_candidate(path) || self.excluded(path) || !inside(path, &self.root) {
+        if !is_candidate(path) || self.excluded(path) || !inside(path, &self.root) || self.in_hidden_folder(path) {
             return false;
         }
         self.subfolders || path.parent().is_some_and(|parent| same_path(parent, &self.root))
+    }
+
+    /// Whether a folder between the root and the file is hidden (listing the root skips those).
+    fn in_hidden_folder(&self, path: &Path) -> bool {
+        path.ancestors().skip(1).take_while(|dir| !same_path(dir, &self.root)).any(hidden)
     }
 }
 
 struct Folder {
     spec: Spec,
+    /// Every picture dealt with, for as long as the app runs: one that is not there now may only
+    /// be out of reach.
     seen: HashMap<PathBuf, Stamp>,
     pending: HashMap<PathBuf, Pending>,
     /// The first listing takes what is there as the baseline.
     listed: bool,
+    /// The file system the root was on when it was listed: an empty mount point is another one.
+    device: Option<u64>,
     /// Unix ms: on the first listing, files created before it are the baseline.
     cutoff: i64,
     /// The problem last reported, so an unreachable share is reported once, not every listing.
@@ -254,6 +310,22 @@ struct Folder {
     /// Folders the last listing could not read (a network drive's hiccup): what was seen there
     /// stays seen, or every picture in them would count as new, and be paid for again.
     unread: Vec<PathBuf>,
+}
+
+impl Folder {
+    /// Whether the picture with this stamp is one that was dealt with: under this name, or under
+    /// another one it does not have any more.
+    fn knows(&self, path: &Path, stamp: &Stamp) -> bool {
+        self.seen.get(path) == Some(stamp)
+            || (stamp.created.is_some() && self.seen.iter().any(|(known, seen)| seen == stamp && !same_path(known, path) && !known.exists()))
+    }
+
+    /// Forgets pictures that are gone once there are very many.
+    fn trim(&mut self, present: &HashSet<PathBuf>) {
+        if self.seen.len() > MAX_SEEN {
+            self.seen.retain(|path, _| present.contains(path) || self.unread.iter().any(|dir| inside(path, dir)));
+        }
+    }
 }
 
 /// The watch state: which files were seen, which are settling. No threads, no OS watchers.
@@ -273,8 +345,10 @@ impl Core {
 
     /// Brings the folders in line with the settings: returns the folders to (re)start and the ids
     /// to stop. A changed folder keeps what it has seen; files already there count as old.
-    pub fn sync(&mut self, folders: &[WatchFolder]) -> (Vec<Spec>, Vec<String>) {
-        let wanted: Vec<Spec> = folders.iter().filter(|folder| folder.enabled && !folder.path.trim().is_empty()).map(Spec::of).collect();
+    /// `own`: where the app itself puts pictures.
+    pub fn sync(&mut self, folders: &[WatchFolder], own: &[PathBuf]) -> (Vec<Spec>, Vec<String>) {
+        let wanted: Vec<Spec> =
+            folders.iter().filter(|folder| folder.enabled && !folder.path.trim().is_empty()).map(|folder| Spec::of(folder, own)).collect();
         let stopped: Vec<String> = self.folders.keys().filter(|id| !wanted.iter().any(|spec| &spec.id == *id)).cloned().collect();
         for id in &stopped {
             self.folders.remove(id);
@@ -298,6 +372,7 @@ impl Core {
                         seen: HashMap::new(),
                         pending: HashMap::new(),
                         listed: false,
+                        device: None,
                         cutoff,
                         problem: None,
                         last_listed: None,
@@ -332,22 +407,26 @@ impl Core {
             }
         };
         folder.problem = None;
-        let first = !folder.listed;
+        // Another file system than last time: what is on it now was not there to be seen before.
+        let device = device_of(&folder.spec.root);
+        let first = !folder.listed || device != folder.device;
         folder.listed = true;
+        folder.device = device;
         let mut present = HashSet::new();
-        for (path, stamp, born) in files {
+        for (path, stamp) in files {
             present.insert(path.clone());
-            if folder.seen.get(&path) == Some(&stamp) || folder.pending.contains_key(&path) {
+            if folder.pending.contains_key(&path) {
                 continue;
             }
-            if born < folder.cutoff && (first || folder.unread.iter().any(|dir| inside(&path, dir))) {
+            let old = stamp.born() < folder.cutoff && (first || folder.unread.iter().any(|dir| inside(&path, dir)));
+            if old || folder.knows(&path, &stamp) {
                 folder.seen.insert(path, stamp);
                 continue;
             }
             folder.pending.insert(path, Pending::new(stamp, now));
         }
-        folder.seen.retain(|path, _| present.contains(path) || unread.iter().any(|dir| inside(path, dir)));
         folder.unread = unread;
+        folder.trim(&present);
         None
     }
 
@@ -364,17 +443,23 @@ impl Core {
     /// Change events of folder `id`. Returns whether the folder must be listed again.
     pub fn on_events(&mut self, id: &str, events: &[DebouncedEvent], now: Instant) -> bool {
         let Some(folder) = self.folders.get_mut(id) else { return false };
+        if !folder.listed {
+            // What is old is not known before the first listing.
+            return true;
+        }
         let mut rescan = false;
         for event in events {
             rescan |= event.event.need_rescan();
             let (appeared, gone) = classify(&event.event.kind, &event.event.paths);
             for path in gone {
+                // Not forgotten: a polled network drive reports every picture as gone when it does
+                // not answer once, and as new when it does again.
                 folder.pending.remove(path);
-                folder.seen.remove(path);
             }
             for path in appeared.into_iter().filter(|path| folder.spec.wants(path)) {
                 let Some(stamp) = stamp_of(path) else { continue };
-                if folder.seen.get(path) == Some(&stamp) {
+                if folder.knows(path, &stamp) {
+                    folder.seen.insert(path.clone(), stamp);
                     continue;
                 }
                 folder.pending.entry(path.clone()).or_insert(Pending::new(stamp, now));
@@ -394,6 +479,10 @@ impl Core {
                     done.push((path.clone(), None, None));
                     continue;
                 };
+                if folder.seen.get(path) == Some(&stamp) {
+                    done.push((path.clone(), None, None));
+                    continue;
+                }
                 if stamp != pending.stamp {
                     pending.stamp = stamp;
                     pending.stable_since = now;
@@ -406,7 +495,7 @@ impl Core {
                 if pending.checks < 2 || now.duration_since(pending.stable_since) < self.settle {
                     continue;
                 }
-                let mut whole = stamp.0 > 0 && no_writer_open(path);
+                let mut whole = stamp.length > 0 && no_writer_open(path);
                 if whole && completeness(path) == Completeness::Incomplete {
                     whole = !pending.decoded && now.duration_since(pending.unchanged_since) >= TRAILING && {
                         pending.decoded = true;
@@ -430,7 +519,7 @@ impl Core {
                 let Some(stamp) = stamp else { continue };
                 folder.seen.insert(path.clone(), stamp);
                 found.push(match problem {
-                    None => Found::Image { folder: id.clone(), path },
+                    None => Found::Image { folder: id.clone(), path, stamp: (stamp.length, stamp.modified_ms()) },
                     Some(problem) => Found::Problem { folder: id.clone(), message: format!("{}: {problem}", path.display()) },
                 });
             }
@@ -440,13 +529,12 @@ impl Core {
 }
 
 struct Listing {
-    files: Vec<(PathBuf, Stamp, i64)>,
+    files: Vec<(PathBuf, Stamp)>,
     /// Folders that could not be read, or not to the end.
     unread: Vec<PathBuf>,
 }
 
-/// The pictures in a folder (and its subfolders when watched), with their stamp and creation
-/// time (Unix ms; a copy gets a new creation time and keeps its modified time).
+/// The pictures in a folder (and its subfolders when watched), with their stamps.
 fn list_images(spec: &Spec) -> io::Result<Listing> {
     let mut out = Vec::new();
     let mut unread = Vec::new();
@@ -481,8 +569,7 @@ fn list_images(spec: &Spec) -> io::Result<Listing> {
                 unread.push(path);
                 continue;
             };
-            let born = metadata.created().or_else(|_| metadata.modified()).map_or(0, unix_ms);
-            out.push((path, (metadata.len(), metadata.modified().ok()), born));
+            out.push((path, Stamp::of(&metadata)));
             if out.len() >= MAX_FILES {
                 unread.push(spec.root.clone());
                 return Ok(Listing { files: out, unread });
@@ -539,7 +626,22 @@ pub(crate) fn inside(path: &Path, dir: &Path) -> bool {
 
 fn stamp_of(path: &Path) -> Option<Stamp> {
     let metadata = std::fs::metadata(path).ok()?;
-    metadata.is_file().then(|| (metadata.len(), metadata.modified().ok()))
+    metadata.is_file().then(|| Stamp::of(&metadata))
+}
+
+/// The number of the file system a folder is on. Windows has none to compare: a drive that is not
+/// there cannot be listed, while on Unix its mount point is an empty folder.
+fn device_of(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::fs::metadata(path).ok().map(|metadata| metadata.dev())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
 }
 
 fn unix_ms(time: SystemTime) -> i64 {
@@ -613,7 +715,8 @@ fn decodes_whole(path: &Path) -> bool {
 pub(crate) type Waker = Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send>>>>;
 
 enum Msg {
-    Sync(Vec<WatchFolder>),
+    /// The watch folders, and where the app itself puts pictures.
+    Sync(Vec<WatchFolder>, Vec<PathBuf>),
     Rescan,
     Events(String, DebounceEventResult),
     Shutdown,
@@ -622,8 +725,8 @@ enum Msg {
 /// Watches the folders the settings name. Owned by the queue runner.
 pub(crate) struct Watcher {
     mode: Mode,
-    /// The folders last synced, to skip syncing when nothing changed.
-    folders: Vec<WatchFolder>,
+    /// What was synced last, to skip syncing when nothing changed.
+    synced: (Vec<WatchFolder>, Vec<PathBuf>),
 }
 
 enum Mode {
@@ -645,25 +748,26 @@ impl Watcher {
                 Thread { core: Core::new(SETTLE, started_at), backends: HashMap::new(), tx: own, events: thread_events, waker }.run(rx)
             });
             match spawned {
-                Ok(_) => return Self { mode: Mode::Thread(tx), folders: Vec::new() },
+                Ok(_) => return Self { mode: Mode::Thread(tx), synced: Default::default() },
                 Err(error) => log::warn!("couldn't start the watch-folder thread, so folders are listed by the queue runner: {error}"),
             }
         }
-        Self { mode: Mode::Manual { core: Core::new(Duration::ZERO, started_at), events }, folders: Vec::new() }
+        Self { mode: Mode::Manual { core: Core::new(Duration::ZERO, started_at), events }, synced: Default::default() }
     }
 
-    /// Follows the settings' watch folders (cheap when nothing changed).
-    pub fn sync(&mut self, folders: &[WatchFolder]) {
-        if self.folders == folders {
+    /// Follows the settings' watch folders (cheap when nothing changed). `own`: where the app
+    /// itself puts pictures, which is never watched.
+    pub fn sync(&mut self, folders: &[WatchFolder], own: &[PathBuf]) {
+        if self.synced.0 == folders && self.synced.1 == own {
             return;
         }
-        self.folders = folders.to_vec();
+        self.synced = (folders.to_vec(), own.to_vec());
         match &mut self.mode {
             Mode::Thread(tx) => {
-                let _ = tx.send(Msg::Sync(folders.to_vec()));
+                let _ = tx.send(Msg::Sync(folders.to_vec(), own.to_vec()));
             }
             Mode::Manual { core, .. } => {
-                core.sync(folders);
+                core.sync(folders, own);
             }
         }
     }
@@ -708,7 +812,7 @@ impl Drop for Watcher {
 
 fn emit(events: &Sender<Event>, found: Found) {
     let event = match found {
-        Found::Image { folder, path } => Event::WatchFound { folder, path },
+        Found::Image { folder, path, stamp } => Event::WatchFound { folder, path, stamp },
         Found::Problem { message, .. } => Event::Notice(Notice::error("Watch folder", message)),
     };
     let _ = events.send(event);
@@ -735,8 +839,8 @@ impl Thread {
             let mut found = Vec::new();
             match rx.recv_timeout(TICK) {
                 Ok(Msg::Shutdown) | Err(RecvTimeoutError::Disconnected) => return,
-                Ok(Msg::Sync(folders)) => {
-                    let (started, stopped) = self.core.sync(&folders);
+                Ok(Msg::Sync(folders, own)) => {
+                    let (started, stopped) = self.core.sync(&folders, &own);
                     for id in stopped {
                         self.backends.remove(&id);
                     }
@@ -839,13 +943,15 @@ mod tests {
     #[test]
     fn the_output_folder_and_processed_are_never_watched() {
         let folder = WatchFolder { id: "w".into(), path: "/in".into(), output_folder: "/in/out".into(), subfolders: true, ..WatchFolder::default() };
-        let spec = Spec::of(&folder);
+        let spec = Spec::of(&folder, &["/in/library".into()]);
         assert!(spec.wants(Path::new("/in/a.png")));
         assert!(spec.wants(Path::new("/in/sub/a.png")));
         assert!(!spec.wants(Path::new("/in/out/a.png")), "results would come back");
         assert!(!spec.wants(Path::new("/in/processed/a.png")), "originals would come back");
+        assert!(!spec.wants(Path::new("/in/library/images/a.png")), "every result would be a new picture, paid for again");
+        assert!(!spec.wants(Path::new("/in/sub/.thumbs/a.png")), "a hidden folder is not watched");
         assert!(!spec.wants(Path::new("/elsewhere/a.png")));
-        let flat = Spec::of(&WatchFolder { subfolders: false, ..folder });
+        let flat = Spec::of(&WatchFolder { subfolders: false, ..folder }, &[]);
         assert!(!flat.wants(Path::new("/in/sub/a.png")), "subfolders are off");
     }
 
@@ -868,9 +974,9 @@ mod tests {
     #[test]
     fn a_folder_without_output_always_delivers_to_the_library() {
         let folder = WatchFolder { id: "w".into(), path: "/in".into(), to_library: false, ..WatchFolder::default() };
-        assert!(Delivery::new(&folder, Path::new("/in/a.png")).library, "a result must go somewhere");
+        assert!(Delivery::new(&folder, Path::new("/in/a.png"), None).library, "a result must go somewhere");
         let folder = WatchFolder { output_folder: "/out".into(), ..folder };
-        assert!(!Delivery::new(&folder, Path::new("/in/a.png")).library);
+        assert!(!Delivery::new(&folder, Path::new("/in/a.png"), None).library);
     }
 
     #[test]
@@ -883,7 +989,7 @@ mod tests {
         let folder =
             WatchFolder { id: "w".into(), path: dir.to_string_lossy().into_owned(), subfolders: true, enabled: true, ..WatchFolder::default() };
         let mut core = Core::new(Duration::ZERO, now_millis() + 60_000);
-        core.sync(&[folder]);
+        core.sync(&[folder], &[]);
         let now = Instant::now();
         core.list("w", now);
         assert!(core.folders["w"].seen.contains_key(&old), "there before the app started");
@@ -893,6 +999,125 @@ mod tests {
         state.seen.clear();
         core.list("w", now);
         assert!(core.folders["w"].pending.is_empty(), "back again is not new: it would be paid for again");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A folder of its own with pictures that are older than the app's start, already listed.
+    fn listed(names: &[&str]) -> (PathBuf, Core) {
+        let dir = std::env::temp_dir().join(format!("superimage-watch-unit-{}", superimage_platform::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in names {
+            image::RgbImage::new(4, 4).save(dir.join(name)).unwrap();
+        }
+        let folder = WatchFolder { id: "w".into(), path: dir.to_string_lossy().into_owned(), enabled: true, ..WatchFolder::default() };
+        let mut core = Core::new(Duration::ZERO, now_millis() + 60_000);
+        core.sync(&[folder], &[]);
+        core.list("w", Instant::now());
+        (dir, core)
+    }
+
+    fn event(kind: EventKind, path: &Path) -> DebouncedEvent {
+        DebouncedEvent::new(notify::Event::new(kind).add_path(path.to_path_buf()), Instant::now())
+    }
+
+    /// The pictures reported when nothing changes any more.
+    fn settled(core: &mut Core) -> Vec<String> {
+        let mut found = Vec::new();
+        for _ in 0..3 {
+            for one in core.check(Instant::now()) {
+                if let Found::Image { path, .. } = one {
+                    found.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn a_network_drive_that_drops_out_for_a_moment_is_not_paid_for_again() {
+        use notify::event::{CreateKind, RemoveKind};
+        let (dir, mut core) = listed(&["a.png", "b.png"]);
+        let now = Instant::now();
+        // A poll that got no answer reports every picture as gone, the next one as new.
+        for name in ["a.png", "b.png"] {
+            core.on_events("w", &[event(EventKind::Remove(RemoveKind::Any), &dir.join(name))], now);
+        }
+        for name in ["a.png", "b.png"] {
+            core.on_events("w", &[event(EventKind::Create(CreateKind::Any), &dir.join(name))], now);
+        }
+        core.list("w", now);
+        assert_eq!(settled(&mut core), Vec::<String>::new());
+        // An empty answer for the whole folder, then the pictures are back.
+        let aside = dir.with_extension("aside");
+        std::fs::rename(&dir, &aside).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        core.list("w", now);
+        std::fs::remove_dir(&dir).unwrap();
+        std::fs::rename(&aside, &dir).unwrap();
+        core.list("w", now);
+        assert_eq!(settled(&mut core), Vec::<String>::new());
+        // A really new one still counts, once.
+        image::RgbImage::new(5, 5).save(dir.join("c.png")).unwrap();
+        core.list("w", now);
+        assert_eq!(settled(&mut core), ["c.png"]);
+        core.list("w", now);
+        assert_eq!(settled(&mut core), Vec::<String>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Writes another picture under the same name; a virus scanner may still hold the first one.
+    fn replace(path: &Path, picture: &image::RgbImage) {
+        for _ in 0..200 {
+            if picture.save(path).is_ok() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        picture.save(path).unwrap();
+    }
+
+    #[test]
+    fn a_seen_picture_with_a_new_name_is_not_new_but_a_replaced_one_is() {
+        let (dir, mut core) = listed(&["a.png", "b.png"]);
+        let now = Instant::now();
+        std::fs::rename(dir.join("a.png"), dir.join("holiday.png")).unwrap();
+        core.list("w", now);
+        assert_eq!(settled(&mut core), Vec::<String>::new(), "sorting pictures costs nothing");
+        replace(&dir.join("b.png"), &image::RgbImage::new(9, 9));
+        core.list("w", now);
+        assert_eq!(settled(&mut core), ["b.png"], "another picture under the same name");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn events_before_the_first_listing_wait_for_it() {
+        let (dir, _) = listed(&["old.png"]);
+        let folder = WatchFolder { id: "w".into(), path: dir.to_string_lossy().into_owned(), enabled: true, ..WatchFolder::default() };
+        let mut core = Core::new(Duration::ZERO, now_millis() + 60_000);
+        core.sync(&[folder], &[]);
+        let created = event(EventKind::Create(notify::event::CreateKind::Any), &dir.join("old.png"));
+        assert!(core.on_events("w", &[created], Instant::now()), "list it first");
+        core.list("w", Instant::now());
+        assert_eq!(settled(&mut core), Vec::<String>::new());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_newer_picture_under_the_same_name_is_not_moved_away() {
+        let (dir, _) = listed(&["scan.png"]);
+        let source = dir.join("scan.png");
+        let stamp = stamp_of(&source).unwrap();
+        let folder =
+            WatchFolder { id: "w".into(), path: dir.to_string_lossy().into_owned(), original: WatchOriginal::Processed, ..WatchFolder::default() };
+        let delivery = Delivery::new(&folder, &source, Some((stamp.length, stamp.modified_ms())));
+        assert!(delivery.source_unchanged());
+        replace(&source, &image::RgbImage::new(77, 7));
+        assert!(!delivery.source_unchanged(), "the scanner wrote the next page");
+        let library = superimage_library::Library::open(&dir.join("lib"), &dir.join("lib").join("index.sqlite")).unwrap();
+        finish_original(&delivery, &library).unwrap();
+        assert!(source.is_file(), "the next page still waits for its turn");
+        drop(library);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

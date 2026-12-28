@@ -183,8 +183,28 @@ pub fn asset_name_for(version: &str, os: &str, arch: &str) -> Option<String> {
     match (os, arch) {
         ("windows", "x86_64") => Some(format!("superimage-{version}-windows-x64.msi")),
         ("macos", _) => Some(format!("superimage-{version}-macos-universal.dmg")),
-        ("linux", "x86_64") => Some(format!("superimage-{version}-linux-x86_64.AppImage")),
+        ("linux", "x86_64" | "aarch64") => Some(format!("superimage-{version}-linux-{arch}.AppImage")),
         _ => None,
+    }
+}
+
+/// The version a downloaded release file belongs to, from its name (as [`asset_name_for`] makes
+/// them, also unfinished); `None` for any other file.
+pub fn version_of_file(name: &str) -> Option<&str> {
+    let name = name.strip_prefix('.').and_then(|name| name.strip_suffix(".part")).unwrap_or(name);
+    let rest = name.strip_prefix("superimage-")?;
+    ["-windows-x64.msi", "-macos-universal.dmg", "-linux-x86_64.AppImage", "-linux-aarch64.AppImage"].iter().find_map(|end| rest.strip_suffix(end))
+}
+
+/// What went wrong while asking GitHub ([`ApiError`]'s own words are about Supermachine).
+pub fn explain(error: &ApiError) -> String {
+    match error {
+        ApiError::Network(why) => format!("GitHub could not be reached: {why}"),
+        ApiError::NoAnswer(why) => format!("GitHub did not answer: {why}"),
+        ApiError::Server { status, message } => format!("GitHub had a problem (HTTP {status}): {message}"),
+        ApiError::RateLimited { retry_after_secs } => format!("GitHub asks to wait {} minute(s).", retry_after_secs.div_ceil(60).max(1)),
+        ApiError::Decode(what) => format!("GitHub sent an answer this app does not understand: {what}"),
+        other => other.to_string(),
     }
 }
 
@@ -214,7 +234,8 @@ pub fn expected_sha256(sums: &str, file_name: &str) -> Option<String> {
 
 /// Downloads `asset_name` of `release` into `dest_dir` and keeps it only if its SHA-256 matches
 /// the release's checksum list. Both files must come from the release's own download address on
-/// github.com. On any failure no file is left behind (an older file of the same name stays).
+/// github.com. On any failure no file is left behind (an older file of the same name stays). A
+/// file that is there already and matches is not downloaded again.
 pub fn download_verified(release: &Release, asset_name: &str, dest_dir: &Path, user_agent: &str) -> Result<PathBuf, ApiError> {
     check_file_name(asset_name)?;
     let repo = repo_from_html_url(&release.html_url)
@@ -230,6 +251,11 @@ pub fn download_verified(release: &Release, asset_name: &str, dest_dir: &Path, u
     let expected = expected_sha256(&sums, asset_name).ok_or_else(|| {
         invalid(format!("{CHECKSUMS_FILE} of release {} has no checksum for {asset_name}; the update was not downloaded.", release.tag))
     })?;
+
+    let there = dest_dir.join(asset_name);
+    if sha256_of(&there).is_ok_and(|found| found == expected) {
+        return Ok(there);
+    }
 
     // GitHub states each asset's size: anything longer is not the published file.
     let max = if asset.size > 0 { asset.size.min(MAX_UPDATE_BYTES) } else { MAX_UPDATE_BYTES };
@@ -352,6 +378,19 @@ fn check_file_name(name: &str) -> Result<(), ApiError> {
 fn strip_v(tag: &str) -> &str {
     let tag = tag.trim();
     tag.strip_prefix(['v', 'V']).unwrap_or(tag)
+}
+
+fn sha256_of(path: &Path) -> std::io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        let read = file.read(&mut buffer)?;
+        if read == 0 {
+            return Ok(to_hex(&hasher.finalize()));
+        }
+        hasher.update(buffer.get(..read).unwrap_or_default());
+    }
 }
 
 fn to_hex(bytes: &[u8]) -> String {

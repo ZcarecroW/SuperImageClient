@@ -198,6 +198,7 @@ pub(crate) fn videos_loaded(session: &mut Session, page: Page<RemoteVideo>) -> V
         cloud.videos = page.items;
     }
     cloud.videos_page = page.pagination.page.max(1);
+    cloud.videos_per_page = cloud.videos_per_page.max(page.pagination.per_page);
     cloud.videos_has_next = page.pagination.has_next();
     cloud.videos_total = page.pagination.total_items.max(cloud.videos.len() as u64);
     cloud.error = None;
@@ -409,7 +410,7 @@ impl Downloader {
 
 /// Unix milliseconds of the gallery's creation time (RFC 3339); now if it cannot be read.
 fn created_millis(created_at: &str) -> i64 {
-    chrono::DateTime::parse_from_rfc3339(created_at.trim()).map_or_else(|_| now_millis(), |time| time.timestamp_millis())
+    created_at.trim().parse::<jiff::Timestamp>().map_or_else(|_| now_millis(), jiff::Timestamp::as_millisecond)
 }
 
 /// The file name in a download URL, without its extension.
@@ -661,16 +662,20 @@ pub(crate) fn deleted(session: &mut Session, ids: &[RemoteId], videos: bool, err
     if videos {
         cloud.videos.retain(|video| !ids.contains(&video.id));
         cloud.videos_total = cloud.videos_total.saturating_sub(ids.len() as u64);
+        cloud.videos_page = page_after_deletion(cloud.videos_page, cloud.videos.len(), cloud.videos_per_page, cloud.videos_has_next);
     } else {
         cloud.images.retain(|image| !ids.contains(&image.id));
         cloud.total = cloud.total.saturating_sub(ids.len() as u64);
-        // What follows moved up: go on with the page that holds the next ones now (it repeats
-        // some, see `append`; page 1 starts over), or they would never be listed.
-        if cloud.has_next {
-            cloud.page = cloud.page.min(u32::try_from(cloud.images.len()).unwrap_or(u32::MAX) / IMAGES_PER_PAGE);
-        }
+        cloud.page = page_after_deletion(cloud.page, cloud.images.len(), IMAGES_PER_PAGE, cloud.has_next);
     }
     json!({ "deleted": ids, "errors": errors })
+}
+
+/// The last page listed after a deletion. What follows moved up: the listing goes on with the page
+/// that holds the next ones now (it repeats some, see `append`; page 1 starts over), or they would
+/// never be shown.
+fn page_after_deletion(page: u32, left: usize, per_page: u32, has_next: bool) -> u32 {
+    if has_next && per_page > 0 { page.min(u32::try_from(left).unwrap_or(u32::MAX) / per_page) } else { page }
 }
 
 /// The folders after one was changed. If only the listing fails, the change itself is done, and
@@ -742,17 +747,23 @@ fn move_images(session: &mut Session, params: &Value) -> Result<Value, CommandEr
         }
     }
     let api = session.services.api.clone();
+    let library = session.services.library.clone();
     let id = session.start_task(TaskKind::Cloud, "Moving images in the cloud", move |_| {
         let mut moved = 0;
+        let mut noted = false;
         for id in &remote {
             if let Err(error) = api.move_image(id, folder.as_ref()) {
                 return Err(if moved == 0 { error.to_string() } else { format!("{moved} of {} moved, then it stopped: {error}", remote.len()) });
             }
             moved += 1;
+            // The copy in the library knows its cloud folder too.
+            if let Ok(Some(copy)) = library.by_remote_id(id) {
+                noted |= library.set_folder(copy.id, folder.as_ref()).is_ok();
+            }
         }
         // One folder at a time is cheaper than listing them all again.
         let changed: Vec<Folder> = touched.iter().filter_map(|id| api.folder(id).ok()).collect();
-        Ok(TaskOutput::Moved { moved, folders: changed })
+        Ok(TaskOutput::Moved { moved, library: noted, folders: changed })
     });
     Ok(json!({ "task": id }))
 }

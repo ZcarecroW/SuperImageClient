@@ -172,6 +172,15 @@ impl Item {
         }
     }
 
+    /// Whether the picture could not be loaded: its file is gone or damaged, or the download failed
+    /// (tried again later).
+    pub fn failed(&self, app: &App) -> bool {
+        match self {
+            Item::Local(image) => app.images.failed(crate::images::ImageKey::Thumb(image.id)),
+            Item::Cloud(_) => self.ready() && self.url().is_some_and(|url| app.images.web_failed(url)),
+        }
+    }
+
     /// The file on this computer (library pictures only).
     pub fn path(&self, app: &App) -> Option<PathBuf> {
         match self {
@@ -190,9 +199,23 @@ pub struct Picks {
     pub anchor: Option<Key>,
 }
 
+/// Which picks are on screen, see [`State::shown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown {
+    Pictures(Source),
+    /// The cloud's videos, which keep a selection of their own.
+    Videos,
+}
+
 /// Gallery state kept by the app across pages.
 #[derive(Default)]
 pub struct State {
+    /// The picks drawn in the last frame (a grid, or a details panel beside none): what the
+    /// Delete key and the Edit menu mean.
+    pub shown: Option<Shown>,
+    /// Where a Shift+click range of library pictures starts (the engine's selection has no place
+    /// for it), and the picks it belongs to: another selection starts anew.
+    pub anchor: Option<(Key, Vec<Key>)>,
     /// The cloud grid's picks (library picks live in the engine's selection).
     pub cloud: Picks,
     /// The large view, when open.
@@ -203,6 +226,8 @@ pub struct State {
     pub copying: Option<std::sync::mpsc::Receiver<Result<egui::ColorImage, String>>>,
     /// The order of the grid on screen (the large view steps through it).
     pub order: Vec<Key>,
+    /// The arrow keys moved here: the grid scrolls it into view in the next frame.
+    pub reveal: Option<Key>,
     /// The grid on screen has more pictures than it has loaded (its "Load more"). Cleared by
     /// every new grid, set by the pages that load in batches.
     pub more: bool,
@@ -230,7 +255,9 @@ pub fn picks(app: &App, source: Source) -> Picks {
         Source::Local => {
             let selection = app.session.selection();
             let focus = selection.focus.map(Key::Local);
-            Picks { selected: selection.images.iter().copied().map(Key::Local).collect(), anchor: focus.clone(), focus }
+            let selected: Vec<Key> = selection.images.iter().copied().map(Key::Local).collect();
+            let anchor = app.gallery.anchor.as_ref().filter(|(_, picked)| *picked == selected).map(|(anchor, _)| anchor.clone());
+            Picks { selected, anchor: anchor.or_else(|| focus.clone()), focus }
         }
         Source::Cloud => app.gallery.cloud.clone(),
     }
@@ -243,6 +270,7 @@ pub fn set_picks(app: &mut App, source: Source, picks: Picks) {
         Source::Local => {
             let ids: Vec<i64> = picks.selected.iter().filter_map(local_id).map(|id| id.0).collect();
             let focus = picks.focus.as_ref().and_then(local_id).map(|id| id.0);
+            app.gallery.anchor = picks.anchor.map(|anchor| (anchor, picks.selected));
             app.run(c::LIBRARY_SELECT, json!({"ids": ids, "focus": focus}));
         }
         Source::Cloud => app.gallery.cloud = picks,

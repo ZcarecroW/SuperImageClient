@@ -5,7 +5,7 @@
 //! this computer from showing. A web image that failed is asked for again after a while.
 
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -35,6 +35,9 @@ const BUDGET_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PENDING: usize = 192;
 /// Longest side of a full-size preview texture.
 const FULL_SIDE: u32 = 2048;
+/// The sizes library thumbnails are held at. The smallest that covers the largest tile on screen
+/// is used: hundreds of small tiles do not need hundreds of large textures.
+const THUMB_SIDES: [u32; 6] = [128, 256, 384, 512, 768, 1024];
 /// Longest side of a web image texture (cards, cloud gallery).
 const WEB_SIDE: u32 = 640;
 /// Largest web image downloaded.
@@ -55,7 +58,8 @@ pub enum ImageKey {
 
 enum Slot {
     Loading,
-    Ready(TextureHandle),
+    /// The texture, and the side it was decoded for.
+    Ready(TextureHandle, u32),
     Failed,
 }
 
@@ -67,12 +71,15 @@ enum Outcome {
     Dropped,
 }
 
-type Results = Sender<(ImageKey, Outcome)>;
+/// A request's key and side, and what became of it.
+type Results = Sender<(ImageKey, u32, Outcome)>;
 type SharedQueue = Arc<(Mutex<Queue>, Condvar)>;
 
 struct Request {
     key: ImageKey,
     url: Option<String>,
+    /// For a thumbnail: how large it is shown at most.
+    side: u32,
 }
 
 #[derive(Default)]
@@ -86,12 +93,21 @@ pub struct ImageCache {
     /// RGBA bytes of the ready textures.
     bytes: usize,
     recent: VecDeque<ImageKey>,
+    /// The frame each key was asked for last: what is on screen is not dropped, or it would be
+    /// decoded again and again.
+    used: HashMap<ImageKey, u64>,
+    frame: u64,
+    /// The side thumbnails are decoded for now, and the largest asked for in this frame.
+    thumb_side: u32,
+    asked_side: u32,
+    /// Thumbnails that are shown but too small by now: a larger one is on its way.
+    refining: HashSet<ImageKey>,
     /// Web images that failed: when to try again, and how often that was tried.
     retries: HashMap<ImageKey, (Instant, usize)>,
     queue: SharedQueue,
     /// Web images that are not in the cache on disk.
     downloads: SharedQueue,
-    results: Receiver<(ImageKey, Outcome)>,
+    results: Receiver<(ImageKey, u32, Outcome)>,
 }
 
 impl ImageCache {
@@ -113,14 +129,40 @@ impl ImageCache {
             let queue = if worker.fetches { downloads.clone() } else { queue.clone() };
             let _ = std::thread::Builder::new().name(format!("superimage-images-{index}")).spawn(move || worker.run(&queue));
         }
-        Self { slots: HashMap::new(), bytes: 0, recent: VecDeque::new(), retries: HashMap::new(), queue, downloads, results }
+        Self {
+            slots: HashMap::new(),
+            bytes: 0,
+            recent: VecDeque::new(),
+            used: HashMap::new(),
+            frame: 0,
+            thumb_side: THUMB_SIDES[2],
+            asked_side: 0,
+            refining: HashSet::new(),
+            retries: HashMap::new(),
+            queue,
+            downloads,
+            results,
+        }
+    }
+
+    /// Thumbnails are drawn up to `side` pixels large in this frame.
+    pub fn show_thumbs_at(&mut self, side: f32) {
+        let fitting = THUMB_SIDES.into_iter().find(|step| *step as f32 >= side).unwrap_or(THUMB_SIDES[THUMB_SIDES.len() - 1]);
+        self.asked_side = self.asked_side.max(fitting);
     }
 
     /// The texture, if loaded; otherwise asks for it and returns `None` for now.
     pub fn get(&mut self, key: ImageKey) -> Option<TextureHandle> {
         self.touch(key);
         match self.slots.get(&key) {
-            Some(Slot::Ready(texture)) => Some(texture.clone()),
+            Some(Slot::Ready(texture, side)) => {
+                let texture = texture.clone();
+                // The tiles have grown: this one stays until the larger one is there.
+                if matches!(key, ImageKey::Thumb(_)) && *side < self.thumb_side && self.refining.insert(key) {
+                    self.send(Request { key, url: None, side: self.thumb_side });
+                }
+                Some(texture)
+            }
             Some(Slot::Loading | Slot::Failed) => None,
             None => {
                 self.request(key, None);
@@ -166,7 +208,7 @@ impl ImageCache {
         self.touch(key);
         let due = self.retries.get(&key).is_none_or(|(at, _)| Instant::now() >= *at);
         match self.slots.get(&key) {
-            Some(Slot::Ready(texture)) => Some(texture.clone()),
+            Some(Slot::Ready(texture, _)) => Some(texture.clone()),
             Some(Slot::Loading) => None,
             Some(Slot::Failed) if !due => None,
             Some(Slot::Failed) | None => {
@@ -200,24 +242,34 @@ impl ImageCache {
     }
 
     fn remove(&mut self, key: &ImageKey) {
-        if let Some(Slot::Ready(texture)) = self.slots.remove(key) {
+        if let Some(Slot::Ready(texture, _)) = self.slots.remove(key) {
             self.bytes = self.bytes.saturating_sub(texture_bytes(&texture));
         }
     }
 
     /// Takes finished decodes and turns them into textures. Call once per frame.
     pub fn pump(&mut self, ctx: &egui::Context) {
-        while let Ok((key, outcome)) = self.results.try_recv() {
+        self.frame += 1;
+        if self.asked_side > 0 {
+            self.thumb_side = std::mem::take(&mut self.asked_side);
+        }
+        while let Ok((key, side, outcome)) = self.results.try_recv() {
+            let refined = self.refining.remove(&key);
             let slot = match outcome {
                 Outcome::Dropped => {
-                    self.slots.remove(&key);
+                    self.given_up(key);
+                    continue;
+                }
+                // The smaller one is still good.
+                Outcome::Failed(error) if refined && matches!(self.slots.get(&key), Some(Slot::Ready(..))) => {
+                    log::debug!("image {key:?}: no larger one: {error}");
                     continue;
                 }
                 Outcome::Loaded(image) => {
                     self.retries.remove(&key);
                     let texture = ctx.load_texture(format!("{key:?}"), image, TextureOptions::LINEAR);
                     self.bytes += texture_bytes(&texture);
-                    Slot::Ready(texture)
+                    Slot::Ready(texture, side)
                 }
                 Outcome::Failed(error) => {
                     log::debug!("image {key:?} failed: {error}");
@@ -234,9 +286,14 @@ impl ImageCache {
             self.remove(&key);
             self.slots.insert(key, slot);
         }
-        // The least recently shown go first; what was drawn last frame is at the back.
+        // The least recently shown go first, but never what the last frame drew.
         while self.slots.len() > CAPACITY || self.bytes > BUDGET_BYTES {
-            let Some(oldest) = self.recent.pop_front() else { break };
+            let Some(oldest) = self.recent.front().copied() else { break };
+            if self.used.get(&oldest).is_some_and(|used| used + 1 >= self.frame) {
+                break;
+            }
+            self.recent.pop_front();
+            self.used.remove(&oldest);
             if !matches!(self.slots.get(&oldest), Some(Slot::Loading)) {
                 self.remove(&oldest);
             }
@@ -244,6 +301,7 @@ impl ImageCache {
     }
 
     fn touch(&mut self, key: ImageKey) {
+        self.used.insert(key, self.frame);
         if let Some(position) = self.recent.iter().rposition(|recent| *recent == key) {
             if position + 1 == self.recent.len() {
                 return;
@@ -253,16 +311,32 @@ impl ImageCache {
         self.recent.push_back(key);
         // A key that falls out of the order is dropped too, or nothing could evict it later.
         if self.recent.len() > CAPACITY * 2
+            && self.recent.front().is_some_and(|oldest| self.used.get(oldest).is_none_or(|used| used + 1 < self.frame))
             && let Some(oldest) = self.recent.pop_front()
-            && !matches!(self.slots.get(&oldest), Some(Slot::Loading))
         {
-            self.remove(&oldest);
+            self.used.remove(&oldest);
+            if !matches!(self.slots.get(&oldest), Some(Slot::Loading)) {
+                self.remove(&oldest);
+            }
         }
     }
 
     fn request(&mut self, key: ImageKey, url: Option<String>) {
         self.slots.insert(key, Slot::Loading);
-        for key in push(&self.queue, Request { key, url }) {
+        self.send(Request { key, url, side: self.thumb_side });
+    }
+
+    fn send(&mut self, request: Request) {
+        for key in push(&self.queue, request) {
+            self.refining.remove(&key);
+            self.given_up(key);
+        }
+    }
+
+    /// A request that will not be served: asked again when the picture is shown again. One that is
+    /// shown already (only a larger one was wanted) stays.
+    fn given_up(&mut self, key: ImageKey) {
+        if matches!(self.slots.get(&key), Some(Slot::Loading)) {
             self.slots.remove(&key);
         }
     }
@@ -299,6 +373,24 @@ fn hash(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
+}
+
+/// `rgba` with its shorter side at most `side` pixels: a tile is a square cut from the middle.
+fn at_most(rgba: Rgba, side: u32) -> Rgba {
+    let (width, height) = (rgba.width, rgba.height);
+    let shorter = width.min(height);
+    if shorter <= side || side == 0 {
+        return rgba;
+    }
+    let scaled = |length: u32| (u64::from(length) * u64::from(side) / u64::from(shorter)).max(1) as u32;
+    match image::RgbaImage::from_raw(width, height, rgba.pixels) {
+        Some(image) => {
+            let small = image::imageops::resize(&image, scaled(width), scaled(height), image::imageops::FilterType::Triangle);
+            Rgba { width: small.width(), height: small.height(), pixels: small.into_raw() }
+        }
+        // Cannot happen (the pixels fit the size): nothing to show rather than a panic.
+        None => Rgba { width: 1, height: 1, pixels: vec![0; 4] },
+    }
 }
 
 fn color_image(rgba: Rgba) -> ColorImage {
@@ -350,7 +442,7 @@ impl Worker {
             };
             if !self.fetches && request.url.is_some() && !self.cached(request.key) {
                 for key in push(&self.downloads, request) {
-                    if self.sender.send((key, Outcome::Dropped)).is_err() {
+                    if self.sender.send((key, 0, Outcome::Dropped)).is_err() {
                         return;
                     }
                 }
@@ -358,7 +450,7 @@ impl Worker {
             }
             let result =
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.load(&request))).unwrap_or_else(|_| Err("decoder stopped".into()));
-            if self.sender.send((request.key, result.map_or_else(Outcome::Failed, Outcome::Loaded))).is_err() {
+            if self.sender.send((request.key, request.side, result.map_or_else(Outcome::Failed, Outcome::Loaded))).is_err() {
                 return;
             }
             self.ctx.request_repaint();
@@ -369,7 +461,7 @@ impl Worker {
         match request.key {
             ImageKey::Thumb(id) => {
                 let image = self.library.get(id).map_err(|error| error.to_string())?.ok_or("gone")?;
-                self.library.thumbnail_rgba(&image).map(color_image).map_err(|error| error.to_string())
+                self.library.thumbnail_rgba(&image).map(|rgba| color_image(at_most(rgba, request.side))).map_err(|error| error.to_string())
             }
             ImageKey::Full(id) => {
                 let image = self.library.get(id).map_err(|error| error.to_string())?.ok_or("gone")?;

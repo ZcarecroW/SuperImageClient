@@ -5,6 +5,13 @@ description: Use when a Rust desktop app (egui/eframe 0.37 and 0.38, edition 202
 
 # Rust desktop integrations (keyring 4 · notify-rust 4.19 · arboard 3.7 · rfd 0.18 · resvg 0.50 · open 5.4 · directories 6 · which 8)
 
+**In use since 2026-12-28** (what changed against the text below):
+- **resvg/usvg 0.51**: `usvg::Tree::from_str(&svg, &Options::default(), &Resolvers::default())` takes the resolvers apart.
+- **jiff 1.1.1** instead of chrono (RUSTSEC-2026-0543, unmaintained).
+- **zbus 6.9** (RUSTSEC-2026-0724) with `zbus-secret-service-keyring-store` 2.0; **drag 2.2**.
+- **trash 5.4.2** is its last release (unmaintained, no known hole). The successor `trash2` was two days old on 2026-12-28:
+  look again before the next release.
+
 **Verified on 2026-12-01:** rustc/cargo 1.100.1, edition 2024, Windows 11 Pro 10.0.26300 x64 (`x86_64-pc-windows-msvc`):
 every snippet below compiled, `cargo clippy --all-targets -- -D warnings` clean, unit tests pass, and the Windows
 behaviour marked **[ran]** was executed on that machine. `cargo check` + `cargo clippy -D warnings` also pass for

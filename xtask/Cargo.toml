@@ -13,4 +13,4 @@ workspace = true
 [dependencies]
 serde_json.workspace = true
 # `cargo xtask icons`: renders the app icon master to PNG sizes and an .ico
-resvg = { version = "0.50", default-features = false }
+resvg = { version = "0.51", default-features = false }

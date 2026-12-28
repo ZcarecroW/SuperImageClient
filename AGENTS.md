@@ -2,7 +2,7 @@
 
 Read `docs/SPEC.md` (what the app does) and `docs/architecture.md` (how) first. Project skills
 in `.claude/skills/` hold verified, current knowledge of the Supermachine API and of the crate
-versions used here (ureq 3, rusqlite 0.43, image 0.25, zip 9, keyring 4, resvg 0.50, the MCP
+versions used here (ureq 3, rusqlite 0.44, image 0.25, zip 9, keyring 4, resvg 0.51, jiff 1, the MCP
 2026-07-28 protocol, Claude Code headless, release packaging): read the one you need before
 changing that area — the versions are newer than most training data.
 

@@ -211,14 +211,15 @@ impl<'a> Params<'a> {
         })
     }
 
-    /// Image ids from `name` (a number or a list), else the selection.
+    /// Image ids from `name` (a number or a list), else the selection, else the focused image. An
+    /// empty list is a mistake of the caller, not a wish for the selection: it may be a deletion.
     pub fn images(&self, name: &'static str, session: &Session) -> Result<Vec<ImageId>, CommandError> {
         let ids: Vec<ImageId> = match self.get(name) {
+            None if session.selection.images.is_empty() => session.focused_image().into_iter().collect(),
             None => session.selection.images.clone(),
             Some(Value::Array(items)) => items.iter().map(|item| self.image_id_of(item, name)).collect::<Result<_, _>>()?,
             Some(single) => vec![self.image_id_of(single, name)?],
         };
-        let ids = if ids.is_empty() { session.focused_image().into_iter().collect() } else { ids };
         if ids.is_empty() { Err(self.bad(name, "library image ids, or a selection")) } else { Ok(ids) }
     }
 
@@ -297,11 +298,18 @@ pub(crate) fn apply_task_output(session: &mut Session, id: TaskId, output: TaskO
             return Err("The account changed meanwhile.".into());
         }
         TaskOutput::Folders(folders) => cloud::folders_loaded(session, folders),
-        TaskOutput::Moved { moved, folders } => cloud::moved(session, moved, folders),
+        TaskOutput::Moved { moved, library, folders } => {
+            if library {
+                session.library_changed();
+            }
+            cloud::moved(session, moved, folders)
+        }
         TaskOutput::CloudImages { folder, page } => cloud::images_loaded(session, id, folder, page),
         TaskOutput::CloudVideos(page) => cloud::videos_loaded(session, page),
         TaskOutput::CloudDeleted { ids, videos, errors } => cloud::deleted(session, &ids, videos, errors),
-        TaskOutput::Described { text } => generate::described(session, id, text),
+        TaskOutput::Described { about, profile, text, credits, credits_left } => {
+            generate::described(session, about, profile, text, credits, credits_left)
+        }
         TaskOutput::Done(value) => {
             if value.get("libraryChanged").and_then(Value::as_bool) == Some(true) {
                 session.library_changed();

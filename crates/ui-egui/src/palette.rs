@@ -36,12 +36,20 @@ fn entries() -> Vec<Entry> {
         .map(|item| Entry { id: item.id, label: menus::label_of(item), group: item.group, help: "", shortcut: menus::shortcut_text(item) })
         .collect();
     for spec in superimage_engine::command_catalog() {
-        if spec.query || all.iter().any(|entry| entry.id == spec.id) {
+        if !stands_alone(spec) || all.iter().any(|entry| entry.id == spec.id) {
             continue;
         }
         all.push(Entry { id: spec.id, label: spec.label, group: spec.group, help: spec.help, shortcut: spec.shortcut });
     }
     all
+}
+
+/// Whether a command makes sense from its name alone. One that takes parameters would fail without
+/// them, or take the selection for granted and delete or move it without a question: the pages and
+/// the menu ask first, so such a command is not offered here.
+fn stands_alone(spec: &superimage_engine::CommandSpec) -> bool {
+    const FINE_WITHOUT: [&str; 2] = [superimage_engine::commands::CLOUD_FOLDERS, superimage_engine::sync::SYNC_RUN];
+    !spec.query && (spec.params == "{}" || FINE_WITHOUT.contains(&spec.id))
 }
 
 /// A subsequence match score: higher is better; `None` when the letters do not all appear in order.
@@ -85,9 +93,9 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
         .collect();
     matches.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
     matches.truncate(40);
-    let (up, down, enter, escape) = ctx.input(|input| {
-        (input.key_pressed(Key::ArrowUp), input.key_pressed(Key::ArrowDown), input.key_pressed(Key::Enter), input.key_pressed(Key::Escape))
-    });
+    let (up, down, escape) = ctx.input(|input| (input.key_pressed(Key::ArrowUp), input.key_pressed(Key::ArrowDown), input.key_pressed(Key::Escape)));
+    // Not the Enter that opened the palette (on its button).
+    let enter = !app.palette.just_opened && crate::app::enter_pressed(ctx);
     if escape {
         app.palette.open = false;
         app.palette.query.clear();
@@ -119,6 +127,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
                 if app.palette.just_opened {
                     field.request_focus();
                     app.palette.just_opened = false;
+                    app.palette.selected = 0;
                 }
                 if field.changed() {
                     app.palette.selected = 0;
@@ -180,5 +189,17 @@ mod tests {
         assert!(exact > scattered);
         assert!(score("xyz", "Generate").is_none());
         assert_eq!(score("", "anything"), Some(0));
+    }
+
+    #[test]
+    fn nothing_that_deletes_or_needs_to_be_told_what_is_offered_by_name_alone() {
+        use superimage_engine::commands as c;
+        let offered: Vec<&str> = entries().into_iter().map(|entry| entry.id).collect();
+        for id in [c::LIBRARY_DELETE, c::PROFILE_REMOVE, c::CLOUD_MOVE, c::CLOUD_DELETE, c::DRAFT_SET, c::LIBRARY_RATE] {
+            assert!(!offered.contains(&id), "{id}");
+        }
+        for id in ["ui.library.delete", c::GENERATE_RUN, c::QUEUE_PAUSE, c::MODELS_REFRESH, c::CLOUD_FOLDERS] {
+            assert!(offered.contains(&id), "{id}");
+        }
     }
 }

@@ -23,7 +23,6 @@ use std::collections::{BTreeSet, HashMap};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
-use chrono::{Datelike, Days, Local, Months, NaiveDate, NaiveTime, Timelike};
 use egui::epaint::RectShape;
 use egui::{
     Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout, Margin, PopupAnchor, Rect, Response, RichText, Sense, Stroke,
@@ -33,9 +32,12 @@ use egui_plot::{
     Axis, AxisHints, Bar, BarChart, GridInput, GridMark, HLine, HoverPosition, Line, LineStyle, Plot, PlotBounds, PlotPoint, PlotPoints, Points,
     Span, Text,
 };
+use jiff::civil::{Date, DateTime, Time};
+use jiff::{SignedDuration, ZonedDateTime};
 use serde_json::{Value, json};
-use superimage_core::ToolKind;
 use superimage_core::library::{UsageReport, UsageRow};
+use superimage_core::settings::BudgetSettings;
+use superimage_core::{Cost, ToolKind};
 use superimage_engine::FeatureSpend;
 use superimage_engine::commands as c;
 
@@ -45,6 +47,7 @@ use crate::fx::foundations::{OklabStops, fade, mix_oklab};
 use crate::fx::gradients::{LinearGradient, conic_border, linear_gradient_mesh};
 use crate::fx::typography::paint_tabular;
 use crate::icons::Icon;
+use crate::pages::days_between;
 use crate::pages::settings::Section;
 use crate::theme::{self, Tokens};
 use crate::widgets::{self, Variant};
@@ -174,10 +177,10 @@ const IMAGES_HELP: &str = "Results received in the range, and what one cost on a
 const TODAY_HELP: &str = "What this account spent since midnight. The daily limit in Settings → Costs counts the same.";
 const BALANCE_HELP: &str = "What Supermachine reports for this account, updated after each job.";
 const BUDGET_HELP: &str = "The limits in Settings → Costs stop paid work before it spends more than you allow. The month counts from its start day, today from midnight, the session from when the app started. The tint turns amber at 75 %, orange at 90 % and red at 100 %.";
-const MONTH_HELP: &str = "Credits spent since the month began. The dashed line continues the pace to the month's last day: the pace of the last 30 days during the first week, the month's own pace after that.";
+const MONTH_HELP: &str = "Credits this account spent since the month began, as the monthly limit counts them. The dashed line continues the pace to the month's last day: the pace of the last 30 days during the first week, the month's own pace after that.";
 const SHARE_HELP: &str = "How the range's spending splits between models or kinds of work (images, premium images, videos, tools).";
 const PER_DAY_HELP: &str = "Each bar is one day (one week on a year), split by model. The chips switch models off and on. Hover a bar for its numbers, or show them as a table.";
-const TOP_HELP: &str = "Your models ranked by credits, by images, or by what one image cost on average.";
+const TOP_HELP: &str = "Your models ranked by what they cost, by images, or by what one image cost on average.";
 const CLAUDE_HELP: &str = "What the Claude features cost this session, in US dollars, as the Claude Code CLI reports it. It is paid through your Claude plan, not with Supermachine credits, and the app does not keep it after it closes.";
 
 // --- State ---------------------------------------------------------------------------------------
@@ -213,8 +216,9 @@ impl Unit {
 /// What the top-models chart ranks by.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Rank {
+    /// Credits, or gems when nothing cost credits.
     #[default]
-    Credits,
+    Spent,
     Images,
     PerImage,
 }
@@ -231,7 +235,7 @@ enum ShareBy {
 pub struct StatsPage {
     /// The chosen range, in days (`None`: the default).
     days: Option<u32>,
-    /// What the page draws, by (days, library revision, session spending, today).
+    /// What the page draws, by everything it depends on.
     cache: Option<(CacheKey, Result<Arc<Usage>, String>)>,
     /// Cards whose numbers are shown as a table instead of the chart.
     numbers: BTreeSet<Card>,
@@ -242,7 +246,8 @@ pub struct StatsPage {
     share: ShareBy,
 }
 
-type CacheKey = (u32, u64, u64, u64, i32);
+/// Range, library revision, session spending, today, account and budget.
+type CacheKey = (u32, u64, Cost, Date, String, BudgetSettings);
 
 impl StatsPage {
     /// Shows the last `days` days (one of 7, 30, 90 and 365; others are taken as they are).
@@ -273,7 +278,16 @@ struct Usage {
     index: HashMap<String, usize>,
     /// Every day of the range (every week on long ranges), oldest first.
     buckets: Vec<Bucket>,
+    /// This account's budget month, in credits and in gems.
     month: Month,
+    month_gems: Month,
+}
+
+impl Usage {
+    /// What the range was mostly paid with: gems when nothing cost credits.
+    fn unit(&self) -> Unit {
+        if self.report.total.credits > 0.0 || self.report.total.gems <= 0.0 { Unit::Credits } else { Unit::Gems }
+    }
 }
 
 /// One model in the charts (or "Other models", past the palette).
@@ -285,8 +299,8 @@ struct Series {
 
 /// One bar of the per-day chart: a day, or a week on long ranges.
 struct Bucket {
-    start: NaiveDate,
-    end: NaiveDate,
+    start: Date,
+    end: Date,
     /// Per series.
     credits: Vec<f64>,
     gems: Vec<f64>,
@@ -316,22 +330,22 @@ impl Bucket {
 
     fn title(&self) -> String {
         if self.start == self.end {
-            self.start.format("%a, %b %-d").to_string()
+            self.start.strftime("%a, %b %-d").to_string()
         } else {
-            format!("{} – {}", self.start.format("%b %-d"), self.end.format("%b %-d"))
+            format!("{} – {}", self.start.strftime("%b %-d"), self.end.strftime("%b %-d"))
         }
     }
 }
 
 /// The budget month: from its first day to today, and where it ends.
 struct Month {
-    first: NaiveDate,
-    last: NaiveDate,
-    /// Credits spent per day, from `first` to today.
+    first: Date,
+    last: Date,
+    /// Spent per day, from `first` to today.
     per_day: Vec<f64>,
-    /// The monthly credit limit, once Settings → Costs has one.
+    /// The monthly limit, once Settings → Costs has one.
     limit: Option<f64>,
-    /// Credits a day over the last [`RECENT_DAYS`] days: the pace early in a month.
+    /// Spent a day over the last [`RECENT_DAYS`] days: the pace early in a month.
     recent_per_day: Option<f64>,
 }
 
@@ -344,28 +358,42 @@ impl Month {
         day_x(self.last) - day_x(self.first) + 1.0
     }
 
-    /// Where the pace ends on the last day; `today` is the share of today that is over. The
-    /// month's own pace once [`MONTH_OWN_PACE_AFTER`] days are behind, before that the recent pace
-    /// (a month's first days say little), else the month's own pace after a day.
-    fn projected(&self, today: f64) -> Option<f64> {
-        let elapsed = self.per_day.len().saturating_sub(1) as f64 + today.clamp(0.0, 1.0);
+    /// Days of the month that are over; `today` is the share of today that is.
+    fn elapsed(&self, today: f64) -> f64 {
+        self.per_day.len().saturating_sub(1) as f64 + today.clamp(0.0, 1.0)
+    }
+
+    /// What a day costs at the present pace: the month's own once [`MONTH_OWN_PACE_AFTER`] days
+    /// are behind, before that the recent pace (a month's first days say little), else the month's
+    /// own after a day.
+    fn pace(&self, today: f64) -> Option<f64> {
+        let elapsed = self.elapsed(today);
         let spent = self.spent();
-        let left = (self.days() - elapsed).max(0.0);
-        let own = (elapsed > 0.0 && spent > 0.0).then(|| spent / elapsed);
-        let rate = match (own, self.recent_per_day.filter(|rate| *rate > 0.0)) {
-            (Some(own), _) if elapsed >= MONTH_OWN_PACE_AFTER => own,
-            (_, Some(recent)) => recent,
-            (Some(own), None) if elapsed >= MONTH_PROJECTION_AFTER => own,
-            _ => return None,
-        };
-        Some(spent + rate * left)
+        let own = (elapsed > 0.0 && spent > 0.0).then_some(spent / elapsed);
+        match (own, self.recent_per_day.filter(|rate| *rate > 0.0)) {
+            (Some(own), _) if elapsed >= MONTH_OWN_PACE_AFTER => Some(own),
+            (_, Some(recent)) => Some(recent),
+            (Some(own), None) if elapsed >= MONTH_PROJECTION_AFTER => Some(own),
+            _ => None,
+        }
+    }
+
+    /// Where the pace ends on the last day.
+    fn projected(&self, today: f64) -> Option<f64> {
+        Some(self.spent() + self.pace(today)? * (self.days() - self.elapsed(today)).max(0.0))
+    }
+
+    /// The day the pace reaches `limit`, if that is within the month.
+    fn reached_on(&self, limit: f64, today: f64) -> Option<Date> {
+        let after = self.elapsed(today) + (limit - self.spent()).max(0.0) / self.pace(today)?;
+        (after < self.days()).then(|| add_days(self.first, after as i64)).flatten()
     }
 
     /// Cumulative spending, one point per day so far.
     fn cumulative(&self) -> Vec<PlotPoint> {
         let mut sum = 0.0;
         let mut points = Vec::with_capacity(self.per_day.len());
-        for (day, spent) in self.first.iter_days().zip(&self.per_day) {
+        for (day, spent) in days_from(self.first).zip(&self.per_day) {
             sum += spent;
             points.push(PlotPoint::new(day_x(day), sum));
         }
@@ -374,9 +402,9 @@ impl Month {
 }
 
 fn usage(app: &mut App, days: u32) -> Result<Arc<Usage>, String> {
-    let today = Local::now().date_naive();
-    let session = app.session.spent().session;
-    let key = (days, app.session.library_revision(), session.credits.to_bits(), session.gems.to_bits(), today.num_days_from_ce());
+    let today = superimage_engine::today();
+    let session = &app.session;
+    let key = (days, session.library_revision(), session.spent().session, today, session.active_profile_id(), session.settings().budget.clone());
     if app.stats.cache.as_ref().is_none_or(|(seen, _)| *seen != key) {
         let built = build(app, days, today).map(Arc::new);
         app.stats.cache = Some((key, built));
@@ -384,35 +412,34 @@ fn usage(app: &mut App, days: u32) -> Result<Arc<Usage>, String> {
     app.stats.cache.as_ref().map_or_else(|| Err("not loaded".to_owned()), |(_, usage)| usage.clone())
 }
 
-/// `stats.usage` for the last `days` days.
-fn ask(app: &mut App, days: u32) -> Result<UsageReport, String> {
-    let answer = app.session.execute(c::STATS_USAGE, &json!({ "days": days })).map_err(|error| error.to_string())?;
+/// `stats.usage` for the last `days` days, of every account or (`own`) of the active one.
+fn ask(app: &mut App, days: u32, own: bool) -> Result<UsageReport, String> {
+    let params = if own { json!({ "days": days, "profile": "active" }) } else { json!({ "days": days }) };
+    let answer = app.session.execute(c::STATS_USAGE, &params).map_err(|error| error.to_string())?;
     serde_json::from_value(answer.get("report").cloned().unwrap_or(Value::Null)).map_err(|error| error.to_string())
 }
 
-fn build(app: &mut App, days: u32, today: NaiveDate) -> Result<Usage, String> {
-    let report = ask(app, days)?;
+fn build(app: &mut App, days: u32, today: Date) -> Result<Usage, String> {
+    let report = ask(app, days, false)?;
     // The range and the same number of days before it, minus the range: the days before.
-    let previous = ask(app, days.saturating_mul(2)).ok().map(|both| minus(&both.total, &report.total));
+    let previous = ask(app, days.saturating_mul(2), false).ok().map(|both| minus(&both.total, &report.total));
     let budget = app.session.settings().budget.clone();
     let (first, last) = superimage_engine::budget_month(today, budget.month_start_day);
-    let span = u32::try_from((today - first).num_days() + 1).unwrap_or(1).max(1);
-    let month_report = if span <= days { None } else { Some(ask(app, span)?) };
-    let by_day: HashMap<&str, f64> = month_report.as_ref().unwrap_or(&report).by_day.iter().map(|row| (row.key.as_str(), row.credits)).collect();
-    let per_day = first.iter_days().take_while(|day| *day <= today).map(|day| by_day.get(day_key(day).as_str()).copied().unwrap_or(0.0)).collect();
-    let recent = if days >= RECENT_DAYS { None } else { Some(ask(app, RECENT_DAYS)?) };
-    let recent_per_day = Some(recent_credits(recent.as_ref().unwrap_or(&report), today) / f64::from(RECENT_DAYS));
-    let month = Month { first, last, per_day, limit: budget.monthly_credits, recent_per_day };
+    // The limits count one account, so the month beside them does too.
+    let span = u32::try_from(days_between(first, today) + 1).unwrap_or(1).max(RECENT_DAYS);
+    let own = ask(app, span, true)?;
+    let recent_from = add_days(today, 1 - i64::from(RECENT_DAYS)).unwrap_or(today).to_string();
+    let month = |spent: fn(&UsageRow) -> f64, limit: Option<f64>| {
+        let by_day: HashMap<&str, f64> = own.by_day.iter().map(|row| (row.key.as_str(), spent(row))).collect();
+        let per_day =
+            days_from(first).take_while(|day| *day <= today).map(|day| by_day.get(day.to_string().as_str()).copied().unwrap_or(0.0)).collect();
+        let recent: f64 = own.by_day.iter().filter(|row| row.key >= recent_from).map(spent).sum();
+        Month { first, last, per_day, limit, recent_per_day: Some(recent / f64::from(RECENT_DAYS)) }
+    };
+    let (month, month_gems) = (month(|row| row.credits, budget.monthly_credits), month(|row| row.gems, budget.monthly_gems));
     let (series, index) = series(&report);
     let buckets = buckets(&report, &index, series.len(), days, today);
-    Ok(Usage { days, report, previous, series, index, buckets, month })
-}
-
-/// Credits of the last [`RECENT_DAYS`] days (today included) in a report that covers them.
-fn recent_credits(report: &UsageReport, today: NaiveDate) -> f64 {
-    let Some(first) = today.checked_sub_days(Days::new(u64::from(RECENT_DAYS) - 1)) else { return 0.0 };
-    let first = day_key(first);
-    report.by_day.iter().filter(|row| row.key >= first).map(|row| row.credits).sum()
+    Ok(Usage { days, report, previous, series, index, buckets, month, month_gems })
 }
 
 fn minus(both: &UsageRow, range: &UsageRow) -> UsageRow {
@@ -423,10 +450,6 @@ fn minus(both: &UsageRow, range: &UsageRow) -> UsageRow {
         images: both.images.saturating_sub(range.images),
         jobs: both.jobs.saturating_sub(range.jobs),
     }
-}
-
-fn day_key(day: NaiveDate) -> String {
-    day.format("%Y-%m-%d").to_string()
 }
 
 /// The models in colour order; when there are more than colours, the last colour is "Other models".
@@ -449,20 +472,20 @@ fn series(report: &UsageReport) -> (Vec<Series>, HashMap<String, usize>) {
 }
 
 /// Every day (or week, cut back from today) of the range, with the spending split by series.
-fn buckets(report: &UsageReport, index: &HashMap<String, usize>, count: usize, days: u32, today: NaiveDate) -> Vec<Bucket> {
+fn buckets(report: &UsageReport, index: &HashMap<String, usize>, count: usize, days: u32, today: Date) -> Vec<Bucket> {
     let step = if days > WEEKLY_ABOVE { 7 } else { 1 };
-    let Some(first) = today.checked_sub_days(Days::new(u64::from(days.max(1)) - 1)) else { return Vec::new() };
+    let Some(first) = add_days(today, 1 - i64::from(days.max(1))) else { return Vec::new() };
     let mut buckets = Vec::new();
     let mut end = today;
     while end >= first {
-        let start = end.checked_sub_days(Days::new(step - 1)).map_or(first, |start| start.max(first));
+        let start = add_days(end, 1 - step).map_or(first, |start| start.max(first));
         buckets.push(Bucket { start, end, credits: vec![0.0; count], gems: vec![0.0; count], images: 0, jobs: 0 });
-        let Some(previous) = start.pred_opt() else { break };
+        let Ok(previous) = start.yesterday() else { break };
         end = previous;
     }
     buckets.reverse();
     for row in &report.by_day_model {
-        let Ok(day) = NaiveDate::parse_from_str(&row.day, "%Y-%m-%d") else { continue };
+        let Ok(day) = row.day.parse::<Date>() else { continue };
         let Some(bucket) = buckets.iter_mut().find(|bucket| (bucket.start..=bucket.end).contains(&day)) else { continue };
         if let Some(series) = index.get(&row.model).copied() {
             if let Some(slot) = bucket.credits.get_mut(series) {
@@ -555,7 +578,8 @@ fn percent(share: f64) -> String {
 }
 
 fn signed_percent(change: f64) -> String {
-    format!("{}{:.0} %", if change >= 0.0 { "+" } else { "-" }, (change * 100.0).abs())
+    let percent = (change * 100.0).round();
+    format!("{}{:.0} %", if percent >= 0.0 { "+" } else { "-" }, percent.abs())
 }
 
 fn usd(value: f64) -> String {
@@ -609,22 +633,40 @@ fn series_color(index: usize) -> Color32 {
 }
 
 /// The share of today that is over.
-fn day_fraction(now: NaiveTime) -> f64 {
-    f64::from(now.num_seconds_from_midnight()) / 86_400.0
+fn day_fraction(now: Time) -> f64 {
+    seconds(now) / 86_400.0
+}
+
+/// Seconds since midnight.
+fn seconds(now: Time) -> f64 {
+    now.duration_since(Time::midnight()).as_secs_f64()
 }
 
 // --- Dates as x values ---------------------------------------------------------------------------
 
-/// A date as a plot x value: whole days since 0001-01-01; a day is centred on its value.
-fn day_x(date: NaiveDate) -> f64 {
-    f64::from(date.num_days_from_ce())
+/// The date of x value 0.
+const EPOCH: Date = jiff::civil::date(1970, 1, 1);
+
+/// A date as a plot x value: whole days since [`EPOCH`]; a day is centred on its value.
+fn day_x(date: Date) -> f64 {
+    days_between(EPOCH, date) as f64
 }
 
-fn x_day(x: f64) -> Option<NaiveDate> {
+fn x_day(x: f64) -> Option<Date> {
     if !x.is_finite() || x.abs() > 1e8 {
         return None;
     }
-    NaiveDate::from_num_days_from_ce_opt(x.round() as i32)
+    add_days(EPOCH, x.round() as i64)
+}
+
+/// `days` later (earlier when negative); `None` past the calendar's end.
+fn add_days(date: Date, days: i64) -> Option<Date> {
+    date.checked_add(SignedDuration::from_hours(days * 24)).ok()
+}
+
+/// `first` and every day after it.
+fn days_from(first: Date) -> impl Iterator<Item = Date> {
+    std::iter::successors(Some(first), |day| day.tomorrow().ok())
 }
 
 /// Approximate length of a month, the `step_size` of monthly marks.
@@ -639,23 +681,22 @@ fn date_marks(input: &GridInput, min_px: f64) -> Vec<GridMark> {
         return Vec::new();
     };
     let mut marks = Vec::new();
-    let mut push = |date: NaiveDate, step_size: f64| marks.push(GridMark { value: day_x(date), step_size });
-    match [1, 2, 7, 14].into_iter().find(|step| f64::from(*step) >= days_per_label) {
+    let mut push = |date: Date, step_size: f64| marks.push(GridMark { value: day_x(date), step_size });
+    match [1i32, 2, 7, 14].into_iter().find(|step| f64::from(*step) >= days_per_label) {
         Some(step @ (1 | 2)) => {
-            for date in first.iter_days().take_while(|date| *date <= last) {
-                if date.num_days_from_ce().rem_euclid(step) == 0 {
+            for date in days_from(first).take_while(|date| *date <= last) {
+                if days_between(EPOCH, date).rem_euclid(i64::from(step)) == 0 {
                     push(date, f64::from(step));
                 }
             }
         }
         Some(step) => {
-            let back = Days::new(u64::from(first.weekday().num_days_from_monday()));
-            let mut date = first.checked_sub_days(back).unwrap_or(first);
+            let mut date = add_days(first, -i64::from(first.weekday().to_monday_zero_offset())).unwrap_or(first);
             while date <= last {
                 if date >= first {
                     push(date, f64::from(step));
                 }
-                let Some(next) = date.checked_add_days(Days::new(u64::from(step.unsigned_abs()))) else { break };
+                let Some(next) = add_days(date, i64::from(step)) else { break };
                 date = next;
             }
         }
@@ -667,12 +708,12 @@ fn date_marks(input: &GridInput, min_px: f64) -> Vec<GridMark> {
             } else {
                 3
             };
-            let Some(mut date) = first.with_day(1) else { return Vec::new() };
+            let mut date = first.first_of_month();
             while date <= last {
-                if date >= first && date.month0() % every == 0 {
+                if date >= first && (date.month() - 1) % every == 0 {
                     push(date, MONTH_DAYS * f64::from(every));
                 }
-                let Some(next) = date.checked_add_months(Months::new(1)) else { break };
+                let Ok(next) = date.last_of_month().tomorrow() else { break };
                 date = next;
             }
         }
@@ -683,7 +724,11 @@ fn date_marks(input: &GridInput, min_px: f64) -> Vec<GridMark> {
 /// Tick text for [`date_marks`]: `Nov 3` for days and weeks, `Nov` / `Jan 2027` for months.
 fn date_tick(mark: GridMark, _range: &RangeInclusive<f64>) -> String {
     let Some(date) = x_day(mark.value) else { return String::new() };
-    if mark.step_size >= 28.0 { date.format(if date.month() == 1 { "%b %Y" } else { "%b" }).to_string() } else { date.format("%b %-d").to_string() }
+    if mark.step_size >= 28.0 {
+        date.strftime(if date.month() == 1 { "%b %Y" } else { "%b" }).to_string()
+    } else {
+        date.strftime("%b %-d").to_string()
+    }
 }
 
 // --- Page ----------------------------------------------------------------------------------------
@@ -730,7 +775,7 @@ fn body(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     for (number, row) in rows.iter().enumerate() {
         let weights: Vec<f32> = row.iter().map(|(_, weight)| *weight).collect();
         card_row(ui, t, ("usage-row", wide, number), Look::Plain, &weights, CARD_MIN, |ui, i| match row[i].0 {
-            Card::Budget => budget_card(app, ui, t),
+            Card::Budget => budget_card(app, ui, t, usage),
             Card::Month => month_card(app, ui, t, usage),
             Card::Share => share_card(app, ui, t, usage),
             Card::PerDay => per_day_card(app, ui, t, usage),
@@ -1079,7 +1124,11 @@ fn stat_cards(app: &App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
         credits_detail.push_str(&format!(" · {} gems", figure(total.gems)));
     }
     let images_detail = if total.images > 0 {
-        format!("{} · {} each", plural(total.jobs, "job", "jobs"), credits(total.credits / total.images as f64))
+        let each = match usage.unit() {
+            Unit::Credits => credits(total.credits / total.images as f64),
+            Unit::Gems => format!("{} gems", about(total.gems / total.images as f64)),
+        };
+        format!("{} · {each} each", plural(total.jobs, "job", "jobs"))
     } else {
         plural(total.jobs, "job", "jobs")
     };
@@ -1233,7 +1282,7 @@ enum Resets {
     Midnight,
     AppStart,
     /// The next budget month starts on this day.
-    Month(NaiveDate),
+    Month(Date),
 }
 
 impl Limit {
@@ -1241,30 +1290,64 @@ impl Limit {
         if self.limit > 0.0 { self.used / self.limit } else { OVER }
     }
 
-    /// Where a daily limit's spending ends at midnight at today's pace.
-    fn projected(&self, now: NaiveTime) -> Option<f64> {
+    /// Where the spending ends at the present pace: at midnight or on the month's last day.
+    fn projected(&self, now: Time, usage: &Usage) -> Option<f64> {
         let elapsed = day_fraction(now);
-        (self.resets == Resets::Midnight && elapsed >= DAY_PROJECTION_AFTER && self.used > 0.0).then(|| self.used / elapsed)
+        match self.resets {
+            Resets::Midnight => (elapsed >= DAY_PROJECTION_AFTER && self.used > 0.0).then_some(self.used / elapsed),
+            Resets::Month(_) => self.month(usage).projected(elapsed),
+            Resets::AppStart => None,
+        }
+    }
+
+    /// The budget month in this limit's unit.
+    fn month<'a>(&self, usage: &'a Usage) -> &'a Month {
+        if self.unit == Unit::Gems.name() { &usage.month_gems } else { &usage.month }
     }
 
     /// When today's pace reaches the limit, if that is before midnight.
-    fn reached_at(&self, now: NaiveTime) -> Option<NaiveTime> {
-        let elapsed = f64::from(now.num_seconds_from_midnight());
+    fn reached_at(&self, now: Time) -> Option<Time> {
         if self.resets != Resets::Midnight || self.used <= 0.0 || self.used >= self.limit || day_fraction(now) < DAY_PROJECTION_AFTER {
             return None;
         }
-        let at = self.limit / (self.used / elapsed);
-        (at < 86_400.0).then(|| NaiveTime::from_num_seconds_from_midnight_opt(at as u32, 0)).flatten()
+        let at = self.limit / (self.used / seconds(now));
+        (at < 86_400.0).then(|| Time::midnight().checked_add(SignedDuration::from_secs(at as i64)).ok()).flatten()
     }
 
-    fn resets(&self, today: NaiveDate) -> String {
+    /// What the pace means for this limit, in a sentence.
+    fn pace(&self, now: DateTime, usage: &Usage) -> String {
+        if self.used >= self.limit {
+            return "Limit reached: the queue holds new paid jobs".to_owned();
+        }
+        let time = now.time();
+        let reached = match self.resets {
+            Resets::Midnight => self.reached_at(time).map(|at| at.strftime("%H:%M").to_string()),
+            Resets::Month(_) => self.month(usage).reached_on(self.limit, day_fraction(time)).map(|day| day.strftime("%b %-d").to_string()),
+            Resets::AppStart => None,
+        };
+        if let Some(reached) = reached {
+            return format!("At this pace the limit is reached around {reached}");
+        }
+        match (self.projected(time, usage), self.resets) {
+            (Some(projected), Resets::Month(_)) => {
+                format!("At this pace about {} by {}", about(projected), self.month(usage).last.strftime("%b %-d"))
+            }
+            (Some(projected), _) => format!("At this pace about {} by midnight", about(projected)),
+            (None, Resets::AppStart) => "No projection: a session has no fixed end".to_owned(),
+            (None, _) if self.used <= 0.0 => "Nothing spent yet".to_owned(),
+            (None, Resets::Midnight) => "Too early in the day for a projection".to_owned(),
+            (None, Resets::Month(_)) => "Too early in the month for a projection".to_owned(),
+        }
+    }
+
+    fn resets(&self, today: Date) -> String {
         match self.resets {
             Resets::Midnight => {
-                let tomorrow = today.succ_opt().unwrap_or(today);
-                format!("Resets at midnight · {}", tomorrow.format("%a, %b %-d"))
+                let tomorrow = today.tomorrow().unwrap_or(today);
+                format!("Resets at midnight · {}", tomorrow.strftime("%a, %b %-d"))
             }
             Resets::AppStart => "Resets when the app starts again".to_owned(),
-            Resets::Month(next) => format!("A new budget month starts {}", next.format("%a, %b %-d")),
+            Resets::Month(next) => format!("A new budget month starts {}", next.strftime("%a, %b %-d")),
         }
     }
 }
@@ -1273,8 +1356,8 @@ impl Limit {
 fn limits(app: &App) -> Vec<Limit> {
     let budget = &app.session.settings().budget;
     let spent = app.session.spent();
-    let (_, last) = superimage_engine::budget_month(Local::now().date_naive(), budget.month_start_day);
-    let month = Resets::Month(last.succ_opt().unwrap_or(last));
+    let (_, last) = superimage_engine::budget_month(superimage_engine::today(), budget.month_start_day);
+    let month = Resets::Month(last.tomorrow().unwrap_or(last));
     [
         ("Credits this month", "credits", spent.month.credits, budget.monthly_credits, month),
         ("Gems this month", "gems", spent.month.gems, budget.monthly_gems, month),
@@ -1288,11 +1371,11 @@ fn limits(app: &App) -> Vec<Limit> {
     .collect()
 }
 
-fn budget_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
+fn budget_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     let limits = limits(app);
     let numbers = card_title(ui, t, &mut app.stats.numbers, Card::Budget, "Budget", BUDGET_HELP, !limits.is_empty());
-    let now = Local::now();
-    let today = now.date_naive();
+    let now = ZonedDateTime::now().datetime();
+    let today = now.date();
     let Some(main) = limits.first() else {
         budget_empty(app, ui, t);
         return;
@@ -1301,24 +1384,17 @@ fn budget_card(app: &mut App, ui: &mut Ui, t: &Tokens) {
         let rows: Vec<Vec<String>> = limits
             .iter()
             .map(|limit| {
-                let projection = limit.projected(now.time()).map_or_else(|| "—".to_owned(), about);
+                let projection = limit.projected(now.time(), usage).map_or_else(|| "—".to_owned(), about);
                 vec![limit.name.to_owned(), figure(limit.used), figure(limit.limit), percent(limit.share()), projection]
             })
             .collect();
-        table(ui, t, "usage-budget-numbers", &["Limit", "Used", "Allowed", "Share", "By midnight"], &rows);
+        table(ui, t, "usage-budget-numbers", &["Limit", "Used", "Allowed", "Share", "Projected"], &rows);
     } else {
         ui.add_space(t.space.stack);
         let share = main.share();
         let color = level_color(t, share);
-        let projection = main.projected(now.time());
-        let reached = main.reached_at(now.time());
-        let pace = match (projection, reached) {
-            _ if main.used >= main.limit => "Limit reached: the queue holds new paid jobs".to_owned(),
-            (_, Some(at)) => format!("At this pace the limit is reached around {}", at.format("%H:%M")),
-            (Some(projected), None) => format!("At this pace about {} by midnight", about(projected)),
-            (None, None) if main.resets == Resets::Midnight => "Too early in the day for a projection".to_owned(),
-            (None, None) => "No projection: a session has no fixed end".to_owned(),
-        };
+        let projection = main.projected(now.time(), usage);
+        let pace = main.pace(now, usage);
         let pace_color = projection.map_or(t.text.faint, |projected| level_color(t, projected / main.limit.max(f64::MIN_POSITIVE)));
         let text = |ui: &mut Ui| {
             ui.spacing_mut().item_spacing.y = t.space.tight;
@@ -1410,10 +1486,10 @@ fn month_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     // chart with fractional ticks.
     let anything = spent > 0.0 || month.limit.is_some_and(|limit| limit > 0.0);
     let numbers = card_title(ui, t, &mut app.stats.numbers, Card::Month, "This month", MONTH_HELP, anything);
-    let projected = month.projected(day_fraction(Local::now().time()));
-    let since = month.first.format("%b %-d");
+    let projected = month.projected(day_fraction(ZonedDateTime::now().time()));
+    let since = month.first.strftime("%b %-d");
     let line = match projected {
-        Some(projected) => format!("credits since {since} · about {} by {}", about(projected), month.last.format("%b %-d")),
+        Some(projected) => format!("credits since {since} · about {} by {}", about(projected), month.last.strftime("%b %-d")),
         None => format!("credits since {since}"),
     };
     big_value(ui, t, &figure(spent), 1.0, None, &format!("This month: {} credits since {since}", figure(spent)));
@@ -1425,15 +1501,12 @@ fn month_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     }
     if numbers {
         let mut sum = 0.0;
-        // Summed oldest first, listed newest first. (A reversed zip over `iter_days` panics: its
-        // length is that of every date chrono knows.)
-        let mut rows: Vec<Vec<String>> = month
-            .first
-            .iter_days()
+        // Summed oldest first, listed newest first.
+        let mut rows: Vec<Vec<String>> = days_from(month.first)
             .zip(&month.per_day)
             .map(|(day, credits)| {
                 sum += credits;
-                vec![day.format("%a, %b %-d").to_string(), figure(*credits), figure(sum)]
+                vec![day.strftime("%a, %b %-d").to_string(), figure(*credits), figure(sum)]
             })
             .collect();
         rows.reverse();
@@ -1460,8 +1533,8 @@ fn month_chart(ui: &mut Ui, t: &Tokens, month: &Month, projected: Option<f64>) {
     let label = move |pos: &HoverPosition<'_>| -> Option<String> {
         let (HoverPosition::NearDataPoint { position, .. } | HoverPosition::Elsewhere { position }) = *pos;
         let day = x_day(position.x)?;
-        let index = usize::try_from((day - first).num_days()).ok()?;
-        let date = day.format("%a, %b %-d");
+        let index = usize::try_from(days_between(first, day)).ok()?;
+        let date = day.strftime("%a, %b %-d");
         match (hover_points.get(index), per_day.get(index)) {
             (Some(point), Some(that_day)) => Some(format!("{date}\n{} credits that day, {} so far", figure(*that_day), figure(point.y))),
             _ => {
@@ -1519,9 +1592,9 @@ fn month_chart(ui: &mut Ui, t: &Tokens, month: &Month, projected: Option<f64>) {
             plot_ui.hline(HLine::new("", 0.0).color(ct.axis).width(HAIRLINE));
         })
         .response;
-    let mut summary = format!("Line chart: {} credits spent since {}", figure(spent), month.first.format("%b %-d"));
+    let mut summary = format!("Line chart: {} credits spent since {}", figure(spent), month.first.strftime("%b %-d"));
     if let Some(projected) = projected {
-        summary.push_str(&format!(", about {} by {} at this pace", about(projected), month.last.format("%b %-d")));
+        summary.push_str(&format!(", about {} by {} at this pace", about(projected), month.last.strftime("%b %-d")));
     }
     if let Some(limit) = limit {
         summary.push_str(&format!(", of a {} credit limit ({})", figure(limit), percent(spent / limit)));
@@ -1552,8 +1625,7 @@ fn share_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     ui.add_space(t.space.stack);
     let by = app.stats.share;
     let report = &usage.report;
-    // Credits when anything cost credits, gems otherwise (premium models only).
-    let unit = if report.total.credits > 0.0 || report.total.gems <= 0.0 { Unit::Credits } else { Unit::Gems };
+    let unit = usage.unit();
     let value = |row: &UsageRow| if unit == Unit::Credits { row.credits } else { row.gems };
     let slices: Vec<Slice> = match by {
         ShareBy::Models => {
@@ -1622,8 +1694,8 @@ fn tooltip(ui: &Ui, response: &Response, add: impl FnOnce(&mut Ui)) {
 fn per_day_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     let weekly = usage.days > WEEKLY_ABOVE;
     let title = if weekly { "Spending per week" } else { "Spending per day" };
-    let any_gems = usage.report.total.gems > 0.0;
-    let unit = if any_gems { app.stats.unit } else { Unit::Credits };
+    let both = usage.report.total.gems > 0.0 && usage.report.total.credits > 0.0;
+    let unit = if both { app.stats.unit } else { usage.unit() };
     let numbers = card_title(ui, t, &mut app.stats.numbers, Card::PerDay, title, PER_DAY_HELP, usage.report.total.jobs > 0);
     let total: f64 = usage.buckets.iter().map(|bucket| bucket.total(unit)).sum();
     let busiest = usage.buckets.iter().filter(|bucket| bucket.total(unit) > 0.0).max_by(|a, b| a.total(unit).total_cmp(&b.total(unit)));
@@ -1640,7 +1712,7 @@ fn per_day_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     }
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = t.space.inline;
-        if any_gems {
+        if both {
             for (choice_unit, label) in [(Unit::Credits, "Credits"), (Unit::Gems, "Gems")] {
                 let name = format!("Spending per day in {}", choice_unit.name());
                 if choice(ui, label, &name, unit == choice_unit) {
@@ -1787,11 +1859,12 @@ fn per_day_chart(ui: &mut Ui, t: &Tokens, usage: &Usage, unit: Unit, hidden: &BT
 
 fn top_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     let report = &usage.report;
+    let unit = usage.unit();
     let numbers = card_title(ui, t, &mut app.stats.numbers, Card::Top, "Top models", TOP_HELP, !report.by_model.is_empty());
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = t.space.inline;
         for (rank, label, name) in [
-            (Rank::Credits, "Credits", "Rank models by credits"),
+            (Rank::Spent, if unit == Unit::Credits { "Credits" } else { "Gems" }, "Rank models by what they cost"),
             (Rank::Images, "Images", "Rank models by images"),
             (Rank::PerImage, "Per image", "Rank models by cost per image"),
         ] {
@@ -1802,9 +1875,10 @@ fn top_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
     });
     ui.add_space(t.space.stack);
     let rank = app.stats.rank;
-    let per_image = |row: &UsageRow| if row.images > 0 { row.credits / row.images as f64 } else { 0.0 };
+    let spent = |row: &UsageRow| if unit == Unit::Credits { row.credits } else { row.gems };
+    let per_image = |row: &UsageRow| if row.images > 0 { spent(row) / row.images as f64 } else { 0.0 };
     let measure = |row: &UsageRow| match rank {
-        Rank::Credits => row.credits,
+        Rank::Spent => spent(row),
         Rank::Images => row.images as f64,
         Rank::PerImage => per_image(row),
     };
@@ -1814,10 +1888,11 @@ fn top_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
         Some(best) => {
             let label = model_label(&best.key);
             let line = format!(
-                "{} credits · {} · {} credits per image",
-                figure(best.credits),
+                "{} {unit} · {} · {} {unit} per image",
+                figure(spent(best)),
                 plural(best.images, "image", "images"),
-                figure(per_image(best))
+                figure(per_image(best)),
+                unit = unit.name(),
             );
             let room = ui.available_width();
             let font = FontId::new(t.font.display, theme::display());
@@ -1873,11 +1948,11 @@ fn top_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
         })
         .collect();
     let what = match rank {
-        Rank::Credits => "credits per model",
-        Rank::Images => "images per model",
-        Rank::PerImage => "credits per image, per model",
+        Rank::Spent => format!("{} per model", unit.name()),
+        Rank::Images => "images per model".to_owned(),
+        Rank::PerImage => format!("{} per image, per model", unit.name()),
     };
-    let hovered = hbars(ui, t, "usage-top", &rows, what);
+    let hovered = hbars(ui, t, "usage-top", &rows, &what);
     if let Some((response, index)) = hovered
         && let Some(row) = ranked.get(index)
     {
@@ -1886,7 +1961,7 @@ fn top_card(app: &mut App, ui: &mut Ui, t: &Tokens, usage: &Usage) {
             for line in [
                 format!("{} credits{}", figure(row.credits), if row.gems > 0.0 { format!(" · {} gems", figure(row.gems)) } else { String::new() }),
                 format!("{} · {}", plural(row.images, "image", "images"), plural(row.jobs, "job", "jobs")),
-                format!("{} credits per image", figure(per_image(row))),
+                format!("{} {} per image", figure(per_image(row)), unit.name()),
             ] {
                 ui.label(RichText::new(line).family(FontFamily::Monospace).size(t.font.mono).color(t.text.muted));
             }
@@ -2134,10 +2209,25 @@ fn bar_chart(name: &str, segments: &[Segment], horizontal: bool, edge: Color32) 
 
 #[cfg(test)]
 mod tests {
+    use jiff::civil::{date, time};
+
     use super::*;
 
-    fn date(y: i32, m: u32, d: u32) -> NaiveDate {
-        NaiveDate::from_ymd_opt(y, m, d).unwrap()
+    fn november(per_day: Vec<f64>, recent_per_day: Option<f64>) -> Month {
+        Month { first: date(2026, 11, 1), last: date(2026, 11, 30), per_day, limit: None, recent_per_day }
+    }
+
+    fn months(month: Month, month_gems: Month) -> Usage {
+        Usage {
+            days: 30,
+            report: UsageReport::default(),
+            previous: None,
+            series: Vec::new(),
+            index: HashMap::new(),
+            buckets: Vec::new(),
+            month,
+            month_gems,
+        }
     }
 
     #[test]
@@ -2184,22 +2274,61 @@ mod tests {
     #[test]
     fn a_projection_waits_for_part_of_the_period_and_follows_the_pace() {
         let limit = Limit { name: "Credits today", unit: "credits", used: 300.0, limit: 500.0, resets: Resets::Midnight };
-        let early = NaiveTime::from_hms_opt(1, 0, 0).unwrap();
-        let noon = NaiveTime::from_hms_opt(12, 0, 0).unwrap();
-        assert_eq!(limit.projected(early), None, "too early in the day");
-        assert_eq!(limit.projected(noon), Some(600.0), "half the day, half the spending");
-        let reached = limit.reached_at(noon).unwrap();
-        assert_eq!(reached, NaiveTime::from_hms_opt(20, 0, 0).unwrap(), "500 at 25 an hour");
+        let none = months(november(vec![0.0], None), november(vec![0.0], None));
+        let (early, noon) = (time(1, 0, 0, 0), time(12, 0, 0, 0));
+        assert_eq!(limit.projected(early, &none), None, "too early in the day");
+        assert_eq!(limit.projected(noon, &none), Some(600.0), "half the day, half the spending");
+        assert_eq!(limit.reached_at(noon), Some(time(20, 0, 0, 0)), "500 at 25 an hour");
         let session = Limit { resets: Resets::AppStart, ..limit };
-        assert_eq!(session.projected(noon), None, "a session has no end to project to");
+        assert_eq!(session.projected(noon, &none), None, "a session has no end to project to");
 
-        let month = Month { first: date(2026, 11, 1), last: date(2026, 11, 30), per_day: vec![10.0; 10], limit: None, recent_per_day: Some(50.0) };
+        let month = november(vec![10.0; 10], Some(50.0));
         let own = month.projected(0.0).unwrap_or_default();
         assert!((own - 100.0 / 9.0 * 30.0).abs() < 1e-9, "after a week, the month's own pace: nine full days and the start of the tenth");
         let early = Month { per_day: vec![10.0, 10.0], recent_per_day: Some(20.0), ..month };
         assert_eq!(early.projected(0.5), Some(20.0 + 20.0 * 28.5), "in the first week, the recent pace for the days left");
         let first_day = Month { per_day: vec![10.0], recent_per_day: None, ..early };
         assert_eq!(first_day.projected(0.5), None, "without a recent pace, not before a full day");
+    }
+
+    #[test]
+    fn a_monthly_limit_is_projected_to_the_end_of_its_month_in_its_own_unit() {
+        // Ten days in, at noon: 9.5 days are over. 95 credits make 10 a day, 19 gems make 2 a day.
+        let of = |sum: f64| {
+            let mut days = vec![0.0; 10];
+            days[0] = sum;
+            november(days, None)
+        };
+        let usage = months(of(95.0), of(19.0));
+        let now = date(2026, 11, 10).at(12, 0, 0, 0);
+        let limit = |unit, used, limit| Limit { name: "", unit, used, limit, resets: Resets::Month(date(2026, 12, 1)) };
+        assert_eq!(limit("credits", 95.0, 500.0).pace(now, &usage), "At this pace about 300 by Nov 30");
+        assert_eq!(limit("gems", 19.0, 500.0).pace(now, &usage), "At this pace about 60 by Nov 30");
+        assert_eq!(limit("credits", 95.0, 200.0).pace(now, &usage), "At this pace the limit is reached around Nov 21", "105 left at 10 a day");
+        assert_eq!(limit("credits", 200.0, 200.0).pace(now, &usage), "Limit reached: the queue holds new paid jobs");
+        let new = months(november(vec![4.0], None), november(vec![0.0], None));
+        let morning = date(2026, 11, 1).at(9, 0, 0, 0);
+        assert_eq!(limit("credits", 4.0, 200.0).pace(morning, &new), "Too early in the month for a projection");
+        assert_eq!(limit("gems", 0.0, 200.0).pace(morning, &new), "Nothing spent yet");
+    }
+
+    #[test]
+    fn date_marks_name_mondays_and_month_starts() {
+        let marks = |days: i64, px_per_day: f64| -> Vec<Date> {
+            let first = date(2026, 11, 5);
+            let bounds = (day_x(first), day_x(first) + days as f64);
+            let input = GridInput { bounds, base_step_size: 8.0 / px_per_day };
+            date_marks(&input, 64.0).iter().filter_map(|mark| x_day(mark.value)).collect()
+        };
+        assert_eq!(marks(3, 64.0), (5..=8).map(|day| date(2026, 11, day)).collect::<Vec<_>>(), "every day");
+        assert_eq!(marks(20, 10.0), [date(2026, 11, 9), date(2026, 11, 16), date(2026, 11, 23)], "Mondays");
+        assert_eq!(marks(100, 3.0), [date(2026, 12, 1), date(2027, 1, 1), date(2027, 2, 1)], "month starts");
+    }
+
+    #[test]
+    fn a_change_that_rounds_to_nothing_has_no_minus() {
+        assert_eq!(signed_percent(-0.004), "+0 %");
+        assert_eq!(signed_percent(-0.126), "-13 %");
     }
 
     #[test]

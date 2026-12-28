@@ -455,11 +455,14 @@ pub struct UpdateSettings {
     pub last_check: i64,
     /// A version the user chose to skip.
     pub skipped_version: String,
+    /// The newest version found. While it is newer than the running one it is not installed yet, so
+    /// every start looks again (and finds the download, if it got that far).
+    pub found_version: String,
 }
 
 impl Default for UpdateSettings {
     fn default() -> Self {
-        Self { check_on_start: true, auto_install: true, last_check: 0, skipped_version: String::new() }
+        Self { check_on_start: true, auto_install: true, last_check: 0, skipped_version: String::new(), found_version: String::new() }
     }
 }
 
@@ -579,6 +582,36 @@ impl Settings {
     }
 }
 
+impl Settings {
+    /// These settings with what `mine` changed since `base`: the window and a command can both
+    /// change the file, and neither may undo what the other did.
+    pub fn with_changes(&self, base: &Settings, mine: &Settings) -> Settings {
+        let (Ok(base), Ok(changed)) = (serde_json::to_value(base), serde_json::to_value(mine)) else { return mine.clone() };
+        self.patched(&difference(&base, &changed)).unwrap_or_else(|_| mine.clone())
+    }
+}
+
+/// The merge patch that turns `from` into `to` (see [`merge`]).
+pub fn difference(from: &Value, to: &Value) -> Value {
+    let (Value::Object(from), Value::Object(to)) = (from, to) else { return to.clone() };
+    let mut patch = Map::new();
+    for (key, value) in to {
+        match from.get(key) {
+            Some(before) if before == value => {}
+            Some(before) => {
+                patch.insert(key.clone(), difference(before, value));
+            }
+            None => {
+                patch.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    for key in from.keys().filter(|key| !to.contains_key(*key)) {
+        patch.insert(key.clone(), Value::Null);
+    }
+    Value::Object(patch)
+}
+
 /// RFC 7386 JSON merge patch: objects merge, `null` removes, anything else replaces.
 pub fn merge(target: &mut Value, patch: &Value) {
     match patch {
@@ -667,5 +700,26 @@ mod tests {
         let repaired = Settings::from_json(br#"{"profiles":[{"id":""},{"id":"p2","name":"Two"}],"activeProfile":"gone"}"#).unwrap();
         assert_eq!(repaired.profiles.len(), 1);
         assert_eq!(repaired.active_profile, "p2");
+    }
+
+    #[test]
+    fn changes_of_two_programs_both_stay() {
+        let base = Settings { profiles: vec![Profile { id: "a".into(), ..Profile::default() }], active_profile: "a".into(), ..Settings::default() };
+        // The window sets a limit and switches a notification off; a command adds an account.
+        let mut window = base.clone();
+        window.budget.daily_credits = Some(50.0);
+        window.notifications.enabled = false;
+        let mut command = base.clone();
+        command.profiles.push(Profile { id: "b".into(), ..Profile::default() });
+        command.budget.monthly_credits = Some(900.0);
+        let both = command.with_changes(&base, &window);
+        assert_eq!((both.budget.daily_credits, both.budget.monthly_credits), (Some(50.0), Some(900.0)));
+        assert!(!both.notifications.enabled);
+        assert_eq!(both.profiles.len(), 2);
+        // Taking a limit away is a change too.
+        let mut lifted = window.clone();
+        lifted.budget.daily_credits = None;
+        assert_eq!(window.with_changes(&window, &lifted).budget.daily_credits, None);
+        assert_eq!(command.with_changes(&base, &base), command, "no change of my own changes nothing");
     }
 }

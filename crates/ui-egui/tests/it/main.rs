@@ -7,11 +7,13 @@ mod create_hint;
 mod fixture;
 mod hiccup;
 mod library_page;
+mod mishaps;
 mod models_page;
 mod queue_page;
 mod settings_page;
 mod stats_page;
 mod tools_page;
+mod widgets;
 
 use egui_kittest::kittest::Queryable as _;
 use serde_json::json;
@@ -194,6 +196,11 @@ fn harness(session: Session) -> Harness<'static, App> {
 }
 
 fn harness_with(session: Session, ui: UiState) -> Harness<'static, App> {
+    harness_at(session, ui, 0.25)
+}
+
+/// `step`: the seconds between two frames.
+fn harness_at(session: Session, ui: UiState, step: f32) -> Harness<'static, App> {
     let mut harness =
         // Tasks the app starts on its own (account, catalog, styles) finish at any moment and
         // each asks for a frame: allow a few more frames than kittest's default to settle.
@@ -201,6 +208,7 @@ fn harness_with(session: Session, ui: UiState) -> Harness<'static, App> {
             .with_context_setup(superimage_ui_egui::theme::install_fonts)
             .with_size(egui::vec2(1440.0, 900.0))
             .with_max_steps(12)
+            .with_step_dt(step)
             .build_ui_state(
             |ui, app: &mut App| {
                 app.step(&ui.ctx().clone());

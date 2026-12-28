@@ -6,7 +6,7 @@
 
 use std::process::ExitCode;
 
-use superimage_engine::{RealOptions, Role, Session, real_services};
+use superimage_engine::{RealOptions, Role, Session, real_services, use_library_folder};
 use superimage_ui_egui::{APP_ID, APP_NAME, App, Platform, window};
 
 const DEFAULT_SIZE: [f32; 2] = [1440.0, 900.0];
@@ -56,8 +56,9 @@ fn main() -> ExitCode {
                     return ExitCode::SUCCESS;
                 }
             }
-            eprintln!("error: {APP_NAME} is already running (it did not answer)");
-            return ExitCode::FAILURE;
+            return cannot_start(&format!(
+                "{APP_NAME} is already running, but its window does not answer. End it (in the Task Manager), then start it again."
+            ));
         }
     };
     let previous = std::panic::take_hook();
@@ -67,11 +68,11 @@ fn main() -> ExitCode {
     }));
 
     let cli_exe = superimage_platform::current_exe_sibling("superimage-cli");
-    let services = match real_services(RealOptions { cli_exe, background: true, role: Role::App }) {
-        Ok(services) => services,
-        Err(error) => {
-            eprintln!("error: {error}");
-            return ExitCode::FAILURE;
+    let services = loop {
+        match real_services(RealOptions { cli_exe: cli_exe.clone(), background: true, role: Role::App }) {
+            Ok(services) => break services,
+            Err(error) if try_again(&error) => {}
+            Err(_) => return ExitCode::FAILURE,
         }
     };
     let data_dir = services.data_dir.clone();
@@ -103,17 +104,56 @@ fn main() -> ExitCode {
             } else {
                 (None, None)
             };
-            let app = App::new(cc, session, platform(), requests);
+            let mut app = App::new(cc, session, platform(), requests);
+            // It stops, and removes its files, when the window closes.
+            if let Some(server) = server {
+                app.keep(server);
+            }
             log::debug!("startup: window and app ready after {} ms", launched.elapsed().as_millis());
-            Ok(Box::new(Hosted { app, _server: server }))
+            Ok(Box::new(app))
         }),
     );
     match result {
         Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("error: {error}");
-            ExitCode::FAILURE
-        }
+        Err(error) => cannot_start(&format!("The window could not be opened: {error}")),
+    }
+}
+
+/// Says why the app does not start. A release build has no console: without a message box it would
+/// just not appear, and nobody would know why.
+fn cannot_start(problem: &str) -> ExitCode {
+    eprintln!("error: {problem}");
+    rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title(APP_NAME).set_description(problem).show();
+    ExitCode::FAILURE
+}
+
+/// The library could not be opened: asks whether to try again (its drive was plugged in), to use
+/// another folder, or to give up.
+fn try_again(problem: &str) -> bool {
+    eprintln!("error: {problem}");
+    let question = format!(
+        "{problem}\n\nIf the folder is on a drive or a network share, connect it first.\n\nYes: try again\nNo: choose another library folder\nCancel: quit"
+    );
+    let answer = rfd::MessageDialog::new()
+        .set_level(rfd::MessageLevel::Error)
+        .set_title(APP_NAME)
+        .set_description(question)
+        .set_buttons(rfd::MessageButtons::YesNoCancel)
+        .show();
+    match answer {
+        rfd::MessageDialogResult::Yes => true,
+        rfd::MessageDialogResult::No => match rfd::FileDialog::new().set_title("Library folder").pick_folder() {
+            Some(folder) => match use_library_folder(&folder) {
+                Ok(()) => true,
+                Err(error) => {
+                    let _ = cannot_start(&error);
+                    false
+                }
+            },
+            // Not chosen after all: the question again.
+            None => true,
+        },
+        _ => false,
     }
 }
 
@@ -142,30 +182,6 @@ fn only_instance(data: &std::path::Path) -> Result<Option<std::fs::File>, Runnin
             log::warn!("cannot lock {}: {error}", data.display());
             Ok(None)
         }
-    }
-}
-
-/// The app plus the control server, which stops (and removes its files) when the window closes.
-struct Hosted {
-    app: App,
-    _server: Option<superimage_automation::ControlServer>,
-}
-
-impl eframe::App for Hosted {
-    fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.app.logic(ctx, frame);
-    }
-
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        self.app.ui(ui, frame);
-    }
-
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        self.app.save(storage);
-    }
-
-    fn clear_color(&self, visuals: &egui::Visuals) -> [f32; 4] {
-        self.app.clear_color(visuals)
     }
 }
 

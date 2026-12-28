@@ -6,7 +6,7 @@ description: Complete reference for the supermachine.art REST API (dev.supermach
 # Supermachine API (verified live 2026-12-01)
 
 Sources: the official docs at https://devs.supermachine.art (a JS-rendered SPA: read it in a
-browser; all 27 pages were read on 2026-12-01), the knowledge base https://docs.supermachine.art
+browser; all 27 pages were read on 2026-12-01 and again on 2026-12-28: unchanged), the knowledge base https://docs.supermachine.art
 (about the web app; partly outdated for the API), the public web-app bundle (sampler list), and
 live calls with a test key. Anything marked **observed** was seen on the wire and is not in the
 docs. `references/catalog.md` has the model families, the premium/video schemas and the per-model

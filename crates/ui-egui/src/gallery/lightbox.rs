@@ -63,8 +63,10 @@ pub struct Open {
     fit: bool,
     /// A running zoom: from, to, start time.
     zoom: Option<(Rect, Rect, f64)>,
-    /// Pictures looked up so far (the library and the cloud listing are not read every frame).
+    /// Pictures looked up so far (the library and the cloud listing are not read every frame), and
+    /// what the library and the listing were then.
     items: HashMap<Key, Item>,
+    seen: (u64, usize),
     /// Opened on the grid on screen: the order grows with it as the grid loads more.
     follows_grid: bool,
     /// The right arrow was pressed on the last loaded picture while more were coming.
@@ -82,6 +84,7 @@ impl Open {
             fit: true,
             zoom: None,
             items: HashMap::new(),
+            seen: (0, 0),
             follows_grid: false,
             next_when_loaded: false,
         }
@@ -103,6 +106,25 @@ impl Open {
         let item = super::resolve(app, std::slice::from_ref(key)).into_iter().next()?;
         self.items.insert(key.clone(), item.clone());
         Some(item)
+    }
+
+    /// Takes `keys` out of the view (they were deleted); the next picture takes the place of the one
+    /// shown. Returns whether anything is left.
+    fn drop_keys(&mut self, keys: &[Key]) -> bool {
+        let before = self.order.iter().take(self.index).filter(|key| keys.contains(key)).count();
+        let current_gone = self.current().is_some_and(|key| keys.contains(key));
+        self.order.retain(|key| !keys.contains(key));
+        self.items.retain(|key, _| !keys.contains(key));
+        if self.compare.as_ref().is_some_and(|(other, _)| keys.contains(other)) || (current_gone && self.compare.is_some()) {
+            return false;
+        }
+        let index = self.index.saturating_sub(before).min(self.order.len().saturating_sub(1));
+        if current_gone {
+            self.go(index);
+        } else {
+            self.index = index;
+        }
+        !self.order.is_empty()
     }
 
     fn go(&mut self, index: usize) {
@@ -134,6 +156,15 @@ pub fn open(app: &mut App, order: Vec<Key>, start: Key) {
     let mut open = Open::new(order, index);
     open.follows_grid = follows_grid;
     app.gallery.lightbox = Some(open);
+}
+
+/// Pictures were deleted: the large view goes on with the next one, or closes after the last.
+pub fn forget(app: &mut App, keys: &[Key]) {
+    if let Some(mut open) = app.gallery.lightbox.take()
+        && open.drop_keys(keys)
+    {
+        app.gallery.lightbox = Some(open);
+    }
 }
 
 /// Keeps a large view opened on the grid in step with it: takes what the grid loaded since, and
@@ -170,10 +201,12 @@ pub fn show(app: &mut App, ctx: &Context) {
     let (escape, left, right) =
         ctx.input(|input| (input.key_pressed(EguiKey::Escape), input.key_pressed(EguiKey::ArrowLeft), input.key_pressed(EguiKey::ArrowRight)));
     let typing = ctx.egui_wants_keyboard_input();
-    if escape && app.dialog.is_none() {
+    // A dialog, the command palette or a menu over the view has the keys.
+    let covered = app.dialog.is_some() || app.palette.open || app.menu_open;
+    if escape && !covered {
         return; // closed
     }
-    if !typing && app.dialog.is_none() && open.compare.is_none() && (left || right) {
+    if !typing && !covered && open.compare.is_none() && (left || right) {
         let last = open.order.len().saturating_sub(1);
         if right && open.index == last && open.follows_grid && app.gallery.more {
             // More are coming: step on once they are loaded instead of wrapping to the first.
@@ -187,11 +220,26 @@ pub fn show(app: &mut App, ctx: &Context) {
         }
     }
     follow_grid(app, &mut open);
-    let Some(key) = open.current().cloned() else { return };
-    let Some(item) = open.item(app, &key) else {
-        app.toast(NoticeKind::Info, "Gone", "That picture is no longer there.");
-        return;
+    // Something changed (a rating, a title, a deletion): look the pictures up again.
+    let now = (app.session.library_revision(), app.session.cloud().images.len());
+    if open.seen != now {
+        open.seen = now;
+        open.items.clear();
+    }
+    let (key, item) = loop {
+        let Some(key) = open.current().cloned() else {
+            app.toast(NoticeKind::Info, "Gone", "That picture is no longer there.");
+            return;
+        };
+        if let Some(item) = open.item(app, &key) {
+            break (key, item);
+        }
+        if !open.drop_keys(std::slice::from_ref(&key)) {
+            app.toast(NoticeKind::Info, "Gone", "That picture is no longer there.");
+            return;
+        }
     };
+    app.gallery.shown = Some(super::Shown::Pictures(item.source()));
     // The selection follows the large view, so F, Delete and the menus act on what is shown.
     let picks = super::picks(app, item.source());
     if picks.focus.as_ref() != Some(&key) || picks.selected.len() != 1 {
@@ -309,6 +357,7 @@ fn viewer_view(app: &mut App, ui: &mut Ui, open: &mut Open, viewer: Rect, item: 
             let uv = Rect::from_min_max(Pos2::ZERO, pos2(1.0, 1.0));
             painter.add(rounded_image(shown, radius, texture.id(), uv, Color32::WHITE));
         }
+        None if item.failed(app) => crate::icons::paint(ui, viewer, crate::icons::Icon::Warning, 40.0, stage.ink_muted),
         None => paint_skeleton(&painter, shown, radius, SkeletonStyle::Pulse, skeleton_phase(ui, stage), stage),
     }
     let name = item.spoken();
@@ -341,15 +390,20 @@ fn compare_view(app: &mut App, ui: &mut Ui, open: &mut Open, viewer: Rect, a: &I
             }
         }
         CompareMode::Slider => {
-            let rect = fitted(a, inner);
-            if let Some(texture) = &tb {
-                ui.painter().add(rounded_image(rect, CornerRadius::same(4), texture.id(), uv, Color32::WHITE));
-            }
+            // Each keeps its own shape, both centred: a wide and a tall one lie across each other.
+            let (over, under) = (fitted(a, inner), fitted(b, inner));
+            let rect = over.union(under);
             let split = rect.left() + rect.width() * open.divider;
-            if let Some(texture) = &ta {
-                let left = Rect::from_min_max(rect.min, pos2(split, rect.bottom()));
-                let uv_left = Rect::from_min_max(Pos2::ZERO, pos2(open.divider, 1.0));
-                ui.painter().with_clip_rect(left).image(texture.id(), left, uv_left, Color32::WHITE);
+            let left = Rect::from_min_max(rect.min, pos2(split, rect.bottom()));
+            let right = Rect::from_min_max(pos2(split, rect.top()), rect.max);
+            for (texture, place, side) in [(&tb, under, right), (&ta, over, left)] {
+                let painter = ui.painter().with_clip_rect(side.intersect(ui.clip_rect()));
+                match texture {
+                    Some(texture) => {
+                        painter.add(rounded_image(place, CornerRadius::same(4), texture.id(), uv, Color32::WHITE));
+                    }
+                    None => paint_skeleton(&painter, place, CornerRadius::same(4), SkeletonStyle::Pulse, skeleton_phase(ui, stage), stage),
+                }
             }
             let handle = Rect::from_center_size(pos2(split, rect.center().y), vec2(24.0, rect.height()));
             let response = ui.interact(handle, Id::unique("gallery-compare-divider"), Sense::drag());

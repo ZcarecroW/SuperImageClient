@@ -144,5 +144,8 @@ pub struct CloudState {
     /// The last video page listed; 0 = not listed yet.
     pub videos_page: u32,
     pub videos_has_next: bool,
+    /// Videos a page holds, as Supermachine says.
+    #[serde(skip)]
+    pub(crate) videos_per_page: u32,
     pub videos_total: u64,
 }

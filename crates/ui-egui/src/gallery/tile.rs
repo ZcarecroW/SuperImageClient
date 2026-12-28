@@ -56,6 +56,7 @@ impl Grid {
     pub fn new(app: &mut App, source: Source, order: Vec<Key>, columns: usize) -> Self {
         app.gallery.order.clone_from(&order);
         app.gallery.more = false;
+        app.gallery.shown = Some(super::Shown::Pictures(source));
         Self { picks: picks(app, source), source, order, columns: columns.max(1) }
     }
 
@@ -70,7 +71,14 @@ pub fn tile(app: &mut App, ui: &mut Ui, item: &Item, side: f32, grid: &Grid) -> 
     let fx = &t.fx;
     let key = item.key();
     let sense = if superimage_platform::DRAG_SUPPORTED && item.source() == Source::Local { Sense::click_and_drag() } else { Sense::click() };
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), sense);
+    // Known by its picture, not by its place: a new picture moves the others along, and an open
+    // menu, a drag or the keyboard focus must not end up on a neighbour.
+    let (_, rect) = ui.allocate_space(Vec2::splat(side));
+    let response = ui.interact(rect, Id::unique(("picture-tile", &key)), sense);
+    if app.gallery.reveal.as_ref() == Some(&key) {
+        app.gallery.reveal = None;
+        ui.scroll_to_rect(rect, None);
+    }
     let selected = grid.selected(&key);
     let mut shown = rect;
     if ui.is_rect_visible(rect) {
@@ -82,10 +90,13 @@ pub fn tile(app: &mut App, ui: &mut Ui, item: &Item, side: f32, grid: &Grid) -> 
             if hover_on { m.hover_in } else { m.hover_out },
             ease_standard,
         );
+        app.images.show_thumbs_at(side * ui.ctx().pixels_per_point());
         let texture = item.thumb(app);
         let image = texture.as_ref().map(|texture| (texture.id(), texture.resolution_vec2()));
         let loaded = ui.ctx().animate_bool_with_time(response.id.with("loaded"), image.is_some(), m.crossfade);
-        let phase = if loaded < 1.0 && item.ready() { skeleton_phase(ui, fx) } else { 0.0 };
+        // One that failed does not shimmer: nothing is on its way.
+        let failed = image.is_none() && item.failed(app);
+        let phase = if loaded < 1.0 && item.ready() && !failed { skeleton_phase(ui, fx) } else { 0.0 };
         let caption = (hover > 0.01 && side >= QUICK_MIN_SIDE)
             .then(|| layout(ui.painter(), &item.name(), TypeScale::COMPACT.caption, fade(fx.ink_on_color, hover), side - 20.0));
         let several = grid.picks.selected.len() > 1;
@@ -96,6 +107,9 @@ pub fn tile(app: &mut App, ui: &mut Ui, item: &Item, side: f32, grid: &Grid) -> 
         shown = paint_ringed(ui, rect, response.id, image, caption, look);
         ui.ctx().data_mut(|data| data.insert_temp(response.id.with("picture"), shown));
         marks(ui, &t, item, shown);
+        if failed {
+            icons::paint(ui, shown, Icon::Warning, 24.0, t.text.faint);
+        }
     }
     let name = item.spoken();
     response.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &name));
@@ -130,6 +144,15 @@ pub fn tile(app: &mut App, ui: &mut Ui, item: &Item, side: f32, grid: &Grid) -> 
         actions::menu(app, ui, &items, &grid.order);
     });
     response
+}
+
+/// Scrolls a grid of rows to the picture the arrow keys moved to, if it is off the screen (its
+/// tile is not drawn then). Call at the start of `show_rows`, with the first row it draws.
+pub fn reveal_row(app: &mut App, ui: &Ui, grid: &Grid, first_row: usize, row_height: f32) {
+    let Some(index) = app.gallery.reveal.as_ref().and_then(|key| grid.order.iter().position(|other| other == key)) else { return };
+    app.gallery.reveal = None;
+    let top = ui.max_rect().top() + ((index / grid.columns) as f32 - first_row as f32) * row_height;
+    ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, row_height)), None);
 }
 
 /// Paints a picture tile like [`paint_tile`], but with the selection (or keyboard focus) ring
@@ -232,7 +255,9 @@ pub const THUMB_MAX: f32 = 360.0;
 /// when this grid is on screen. Nothing happens while a text field has the keyboard or a
 /// window (the large view, a dialog) is over the page.
 pub fn keyboard(app: &mut App, ui: &Ui, grid: &Grid) {
-    if app.gallery.lightbox.is_some() || app.dialog.is_some() {
+    app.gallery.reveal = None;
+    // An open menu, the command palette and everything over the page have the keys to themselves.
+    if app.gallery.lightbox.is_some() || app.dialog.is_some() || app.palette.open || app.menu_open {
         return;
     }
     // Ctrl + mouse wheel over a grid makes its pictures larger or smaller (every grid shares the
@@ -263,6 +288,8 @@ pub fn keyboard(app: &mut App, ui: &Ui, grid: &Grid) {
             digit,
         )
     });
+    // Text marked in the details (the prompt) is what Ctrl+C means then.
+    let copy = copy && !ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
     let columns = grid.columns as isize;
     let step = match (left, right, up, down) {
         (true, ..) => Some(-1),
@@ -274,6 +301,8 @@ pub fn keyboard(app: &mut App, ui: &Ui, grid: &Grid) {
     if let Some(step) = step
         && let Some(next) = moved(&grid.picks, &grid.order, step)
     {
+        app.gallery.reveal.clone_from(&next.focus);
+        ui.ctx().request_repaint();
         set_picks(app, grid.source, next);
         app.ui.show_inspector = true;
     }

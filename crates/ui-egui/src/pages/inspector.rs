@@ -19,6 +19,10 @@ pub struct Drafts {
     image: Option<ImageId>,
     title: String,
     notes: String,
+    /// Title and notes as the library had them last.
+    stored: (String, String),
+    /// What four variations cost, with the catalog it was computed from.
+    variations: Option<(i64, Option<String>)>,
     tag: String,
     instruction: String,
     intent: String,
@@ -35,7 +39,25 @@ pub fn body(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage, item: 
     DRAFTS.with(|drafts| {
         let mut drafts = drafts.borrow_mut();
         if drafts.image != Some(id) {
-            *drafts = Drafts { image: Some(id), title: image.title.clone(), notes: image.notes.clone(), ..Drafts::default() };
+            *drafts = Drafts {
+                image: Some(id),
+                title: image.title.clone(),
+                notes: image.notes.clone(),
+                stored: (image.title.clone(), image.notes.clone()),
+                ..Drafts::default()
+            };
+        }
+        // Changed by something else (Claude's tags, a script): the next letter typed must not put
+        // the old text back. What is typed here is stored at once, so it is never the older one.
+        if drafts.stored.0 != image.title {
+            if drafts.title.trim() != image.title {
+                drafts.title.clone_from(&image.title);
+            }
+            drafts.stored.0.clone_from(&image.title);
+        }
+        if drafts.stored.1 != image.notes {
+            drafts.notes.clone_from(&image.notes);
+            drafts.stored.1.clone_from(&image.notes);
         }
     });
     crate::gallery::details::preview(app, ui, t, item, order);
@@ -89,12 +111,15 @@ fn more_actions(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
     let id = image.id.0;
     ui.add_space(t.space.item);
     let has_settings = image.params.get("draft").is_some();
-    if has_settings
-        && widgets::icon_text_button(ui, Icon::Dice, "Variations", Variant::Secondary)
-            .on_hover_text("Makes it again with 4 new seeds (costs credits)")
+    if has_settings {
+        let price = variations_price(app, image);
+        let label = price.as_ref().map_or_else(|| "4 variations".to_owned(), |price| format!("4 variations · {price}"));
+        if widgets::named(widgets::icon_text_button(ui, Icon::Dice, &label, Variant::Secondary), "Variations")
+            .on_hover_text("Makes it again with 4 new seeds")
             .clicked()
-    {
-        app.run(c::GENERATE_VARIATIONS, json!({"id": id, "count": 4}));
+        {
+            app.run(c::GENERATE_VARIATIONS, json!({"id": id, "count": 4}));
+        }
     }
     if image.kind != MediaKind::Video {
         DRAFTS.with(|drafts| {
@@ -109,12 +134,29 @@ fn more_actions(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {
                     })
                     .inner;
                 if (send.clicked() || go) && enabled {
-                    app.run(c::TOOL_RUN, json!({"tool": "instruct", "image": id, "settings": {"instruction": drafts.instruction.trim()}}));
-                    drafts.instruction.clear();
+                    // What was typed stays when nothing was started (too dear, not confirmed yet).
+                    if app
+                        .run(c::TOOL_RUN, json!({"tool": "instruct", "image": id, "settings": {"instruction": drafts.instruction.trim()}}))
+                        .is_some()
+                    {
+                        drafts.instruction.clear();
+                    }
                 }
             });
         });
     }
+}
+
+fn variations_price(app: &mut App, image: &LibraryImage) -> Option<String> {
+    let catalog = app.session.catalog().fetched_at;
+    if let Some((seen, price)) = DRAFTS.with(|drafts| drafts.borrow().variations.clone())
+        && seen == catalog
+    {
+        return price;
+    }
+    let price = crate::gallery::actions::price(app, crate::gallery::actions::Action::Variations, &[crate::gallery::Item::local(image)]);
+    DRAFTS.with(|drafts| drafts.borrow_mut().variations = Some((catalog, price.clone())));
+    price
 }
 
 fn prompt_section(app: &mut App, ui: &mut Ui, t: &Tokens, image: &LibraryImage) {

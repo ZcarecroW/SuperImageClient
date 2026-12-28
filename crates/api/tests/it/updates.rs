@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use sha2::{Digest, Sha256};
 use superimage_api::ApiError;
-use superimage_api::updates::{asset_name_for, expected_sha256, is_newer, save_verified};
+use superimage_api::updates::{asset_name_for, expected_sha256, is_newer, save_verified, version_of_file};
 
 fn hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|byte| format!("{byte:02x}")).collect()
@@ -45,9 +45,17 @@ fn each_platform_gets_its_own_artifact_and_unknown_ones_none() {
     assert_eq!(asset_name_for("1.4.0", "macos", "x86_64").as_deref(), Some("superimage-1.4.0-macos-universal.dmg"));
     assert_eq!(asset_name_for("1.4.0", "linux", "x86_64").as_deref(), Some("superimage-1.4.0-linux-x86_64.AppImage"));
     assert_eq!(asset_name_for("1.4.0", "windows", "aarch64"), None);
-    assert_eq!(asset_name_for("1.4.0", "linux", "aarch64"), None);
+    assert_eq!(asset_name_for("1.4.0", "linux", "aarch64").as_deref(), Some("superimage-1.4.0-linux-aarch64.AppImage"));
     assert_eq!(asset_name_for("1.4.0", "freebsd", "x86_64"), None);
     assert_eq!(asset_name_for("../1.4.0", "windows", "x86_64"), None, "a version must not smuggle a path");
+    // A downloaded file says which version it is, and nothing else in the folder does.
+    for (os, arch) in [("windows", "x86_64"), ("macos", "aarch64"), ("linux", "x86_64"), ("linux", "aarch64")] {
+        let name = asset_name_for("1.4.0-alpha.2", os, arch).unwrap();
+        assert_eq!(version_of_file(&name), Some("1.4.0-alpha.2"));
+        assert_eq!(version_of_file(&format!(".{name}.part")), Some("1.4.0-alpha.2"), "an unfinished download");
+    }
+    assert_eq!(version_of_file("superimage-notes.txt"), None);
+    assert_eq!(version_of_file("holiday-windows-x64.msi"), None);
 }
 
 #[test]

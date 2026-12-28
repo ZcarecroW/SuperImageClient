@@ -15,6 +15,9 @@ pub mod tools;
 use std::path::PathBuf;
 
 use egui::{Color32, CornerRadius, Rect, Response, Sense, Stroke, Ui, vec2};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ZonedDateTime};
 use serde_json::json;
 use superimage_core::{ImageId, LibraryImage};
 use superimage_engine::NoticeKind;
@@ -123,9 +126,8 @@ pub fn dropped_files(app: &mut App, paths: Vec<PathBuf>) {
             app.tools.set_input(first.to_string_lossy().into_owned());
             app.toast(NoticeKind::Info, "Image ready", "It is the input of the tool.");
         }
-        Page::Create if app.session.draft_model().is_some_and(|model| model.capabilities.img2img) => {
-            app.run(c::DRAFT_SET_IMAGE, json!({"slot": "img2img", "image": first.to_string_lossy()}));
-            app.toast(NoticeKind::Info, "Image to image", "The dropped image is the starting point. Adjust the strength on the left.");
+        Page::Create if crate::gallery::actions::takes_reference(app) => {
+            crate::gallery::actions::use_as_reference(app, json!(first.to_string_lossy()));
         }
         _ => import_paths(app, paths),
     }
@@ -169,17 +171,26 @@ pub fn export_selection(app: &mut App) {
     }
 }
 
+/// Unix milliseconds in this computer's time zone.
+pub fn local_time(millis: i64) -> Option<ZonedDateTime> {
+    Some(Timestamp::from_millisecond(millis).ok()?.to_zoned_datetime(TimeZone::system()))
+}
+
+/// Whole days from one date to another.
+pub fn days_between(from: Date, to: Date) -> i64 {
+    to.duration_since(from).as_hours() / 24
+}
+
 /// "3 min ago", "yesterday 14:02", "2026-11-30".
 pub fn when(millis: i64) -> String {
-    use chrono::TimeZone as _;
-    let Some(time) = chrono::Local.timestamp_millis_opt(millis).single() else { return String::new() };
-    let now = chrono::Local::now();
-    let minutes = (now - time).num_minutes();
+    let Some(time) = local_time(millis) else { return String::new() };
+    let now = ZonedDateTime::now();
+    let minutes = now.duration_since(&time).as_mins();
     match minutes {
         ..1 => "just now".to_owned(),
         1..60 => format!("{minutes} min ago"),
-        60..1440 if time.date_naive() == now.date_naive() => time.format("%H:%M").to_string(),
-        _ if (now.date_naive() - time.date_naive()).num_days() == 1 => format!("yesterday {}", time.format("%H:%M")),
-        _ => time.format("%Y-%m-%d").to_string(),
+        _ if time.date() == now.date() => time.strftime("%H:%M").to_string(),
+        _ if days_between(time.date(), now.date()) == 1 => format!("yesterday {}", time.strftime("%H:%M")),
+        _ => time.date().to_string(),
     }
 }

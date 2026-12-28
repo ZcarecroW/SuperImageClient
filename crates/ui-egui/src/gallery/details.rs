@@ -54,6 +54,8 @@ pub fn float(app: &mut App, ctx: &egui::Context, area: egui::Rect, source: Sourc
     let width = float_width(&t, area);
     let rect = egui::Rect::from_min_max(egui::pos2(area.right() - width, area.top()), area.max);
     egui::Area::new(egui::Id::unique(id)).order(egui::Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
+        // The area is as large as the panel, or the mouse wheel would go to what is under it.
+        ui.expand_to_include_rect(rect);
         let radius = CornerRadius::ZERO;
         crate::fx::depth::paint_shadows(ui.painter(), rect, radius, &t.fx.elevation.popover);
         ui.painter().rect_filled(rect, radius, t.surface.panel);
@@ -72,6 +74,7 @@ pub fn float_width(t: &Tokens, area: egui::Rect) -> f32 {
 /// The panel for `source`'s picks. Call inside a right side panel.
 pub fn panel(app: &mut App, ui: &mut Ui, source: Source) {
     let t = Tokens::get(ui.ctx());
+    app.gallery.shown.get_or_insert(super::Shown::Pictures(source));
     let picks = picks(app, source);
     header(app, ui, &t, if picks.selected.len() > 1 { "Selection" } else { "Details" });
     let order = app.gallery.order.clone();
@@ -79,8 +82,10 @@ pub fn panel(app: &mut App, ui: &mut Ui, source: Source) {
         Frame::NONE.inner_margin(Margin::same(t.space.pad_panel as i8)).show(ui, |ui| {
             if picks.selected.len() > 1 {
                 let items = super::resolve(app, &picks.selected);
-                several(app, ui, &t, &items, &order);
-                return;
+                if !items.is_empty() {
+                    several(app, ui, &t, &items, &order);
+                    return;
+                }
             }
             let Some(item) = picks.focus.as_ref().and_then(|focus| super::resolve(app, std::slice::from_ref(focus)).into_iter().next()) else {
                 widgets::empty_state(
@@ -127,6 +132,9 @@ pub fn preview(app: &mut App, ui: &mut Ui, t: &Tokens, item: &Item, order: &[Key
     let radius = CornerRadius::same(t.radius.surface);
     ui.painter().rect_filled(rect, radius, t.surface.sunken);
     match item.full(app) {
+        None if item.failed(app) => {
+            icons::paint(ui, rect, Icon::Warning, 32.0, t.text.faint);
+        }
         Some(texture) => {
             let size = texture.resolution_vec2();
             let target = crate::pages::fit(rect, size.x, size.y);
@@ -311,9 +319,10 @@ fn several(app: &mut App, ui: &mut Ui, t: &Tokens, items: &[Item], order: &[Key]
     ui.horizontal(|ui| {
         let more = widgets::icon_text_button(ui, Icon::ChevronDown, "More actions", Variant::Ghost);
         egui::Popup::menu(&more).show(|ui| actions::menu(app, ui, items, order));
-        if widgets::button(ui, "Clear selection", Variant::Ghost).clicked() {
-            let source = items[0].source();
-            super::set_picks(app, source, super::Picks::default());
+        if widgets::button(ui, "Clear selection", Variant::Ghost).clicked()
+            && let Some(first) = items.first()
+        {
+            super::set_picks(app, first.source(), super::Picks::default());
         }
     });
 }

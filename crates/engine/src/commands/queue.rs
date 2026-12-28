@@ -277,7 +277,7 @@ fn run_again(session: &mut Session, params: &Value) -> Result<Value, CommandErro
     let p = Params::new(QUEUE_RUN_AGAIN, params);
     let confirmed = p.bool_or("confirm", false)?;
     let job = job_param(session, &p)?;
-    super::generate::guard(session, QUEUE_RUN_AGAIN, job.estimate.cost, confirmed)?;
+    super::generate::guard(session, QUEUE_RUN_AGAIN, &job.estimate, confirmed)?;
     let mut copy = session.renewed(&job);
     // A copy stands alone: it is not part of the batch or grid sheet the original belonged to.
     copy.group = None;
@@ -342,7 +342,8 @@ fn from_job(session: &mut Session, params: &Value) -> Result<Value, CommandError
     };
     // The seed a picture was really made with beats the one asked for (a random one).
     if let Some(seed) = first.and_then(|id| session.library().get(id).ok().flatten()).and_then(|image| image.seed) {
-        draft.seed = Some(seed);
+        let model = draft.model_id.as_ref().and_then(|id| session.catalog.model(id));
+        crate::planning::set_form_seed(&mut draft, model, Some(seed));
     }
     let preset = Preset { scope, draft, ..Preset::default() };
     session.edit("Load job", |workspace| {

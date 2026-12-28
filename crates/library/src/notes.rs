@@ -1,14 +1,14 @@
 //! Model notes, spending records and the small key-value cache.
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{OptionalExtension, Row, params};
 use superimage_core::library::{DayModelRow, ModelNote, SpendEvent, UsageReport, UsageRow};
 use superimage_core::{Cost, RemoteId, now_millis};
 
 use crate::{Library, LibraryError};
 
-const DAY_MS: i64 = 86_400_000;
-/// UTC offsets beyond ±18 hours do not exist; anything larger is a mistake.
-const MAX_OFFSET_MINUTES: i32 = 18 * 60;
 /// The group name of spending without a model (tools, for example).
 const NO_MODEL: &str = "(no model)";
 
@@ -84,51 +84,62 @@ impl Library {
         Ok(())
     }
 
-    /// Records a spend (`at` 0 means now).
-    pub fn record_spend(&self, event: &SpendEvent) -> Result<(), LibraryError> {
+    /// Records a spend (`at` 0 means now); returns its number, for [`Library::refund_spend`].
+    pub fn record_spend(&self, event: &SpendEvent) -> Result<i64, LibraryError> {
         let at = if event.at == 0 { now_millis() } else { event.at };
-        self.lock().execute(
+        let conn = self.lock();
+        conn.execute(
             "INSERT INTO spend_events (at, profile_id, kind, model_title, credits, gems, images) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![at, event.profile_id, event.kind, event.model_title, event.credits, event.gems, event.images],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Takes a refund off a recorded spend: `back`, and the pictures that did not come.
+    pub fn refund_spend(&self, spend: i64, back: Cost, images: u32) -> Result<(), LibraryError> {
+        self.lock().execute(
+            "UPDATE spend_events SET credits = max(credits - ?2, 0), gems = max(gems - ?3, 0), images = max(images - ?4, 0) WHERE id = ?1",
+            params![spend, back.credits, back.gems, images],
         )?;
         Ok(())
     }
 
-    /// Spending since `since` (Unix ms), grouped; days are local days given the UTC offset.
+    /// Spending since `since` (Unix ms), grouped, optionally for one profile. Days are the days of
+    /// `zone` with its clock changes: an evening in July stays on its day when asked in December.
     /// `by_day` is in date order, `by_model` and `by_kind` biggest first (credits, then gems:
-    /// the two currencies cannot be compared); `today` is the local day of now, whatever `since`
+    /// the two currencies cannot be compared); `today` is the day of now, whatever `since`
     /// is. Spending without a model is grouped as "(no model)".
-    pub fn usage(&self, since: i64, utc_offset_minutes: i32) -> Result<UsageReport, LibraryError> {
-        let offset_ms = i64::from(utc_offset_minutes.clamp(-MAX_OFFSET_MINUTES, MAX_OFFSET_MINUTES)) * 60_000;
-        let now = now_millis();
-        let start_of_today = (now + offset_ms).div_euclid(DAY_MS) * DAY_MS - offset_ms;
-        // `date(seconds, 'unixepoch')` of the time shifted by the offset is the local date. The
-        // offset is a number computed here, so writing it into the SQL is safe.
-        let local_day = format!("date((at + {offset_ms}) / 1000, 'unixepoch')");
+    pub fn usage(&self, since: i64, zone: &TimeZone, profile: Option<&str>) -> Result<UsageReport, LibraryError> {
+        let now = Timestamp::now().to_zoned_datetime(zone.clone());
+        let start_of_today = now.start_of_day().map_or(0, |start| start.timestamp().as_millisecond());
         let model = format!("CASE WHEN trim(model_title) = '' THEN '{NO_MODEL}' ELSE model_title END");
         let sums = "total(credits), total(gems), sum(images), count(*)";
+        let from = "FROM spend_events WHERE at >= ?1 AND (?2 IS NULL OR profile_id = ?2)";
 
         let conn = self.lock();
+        let zone = zone.clone();
+        conn.create_scalar_function("local_day", 1, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DIRECTONLY, move |context| {
+            let at: i64 = context.get(0)?;
+            Ok(Timestamp::from_millisecond(at).map_or_else(|_| String::new(), |at| at.to_zoned_datetime(zone.clone()).date().to_string()))
+        })?;
         let grouped = |key: &str, order: &str| -> Result<Vec<UsageRow>, LibraryError> {
-            let sql = format!("SELECT {key} AS key, {sums} FROM spend_events WHERE at >= ?1 GROUP BY 1 ORDER BY {order}");
+            let sql = format!("SELECT {key} AS key, {sums} {from} GROUP BY 1 ORDER BY {order}");
             let mut statement = conn.prepare(&sql)?;
-            Ok(statement.query_map([since], usage_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
+            Ok(statement.query_map(params![since, profile], usage_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?)
         };
-        let by_day = grouped(&local_day, "1 ASC")?;
+        let by_day = grouped("local_day(at)", "1 ASC")?;
         let by_model = grouped(&model, "2 DESC, 3 DESC, 1 ASC")?;
         let by_kind = grouped("kind", "2 DESC, 3 DESC, 1 ASC")?;
-        let single = |key: &str, from: i64| -> Result<UsageRow, LibraryError> {
-            let sql = format!("SELECT ?2, {sums} FROM spend_events WHERE at >= ?1");
-            Ok(conn.query_row(&sql, params![from, key], usage_from_row)?)
+        let single = |key: &str, since: i64| -> Result<UsageRow, LibraryError> {
+            let sql = format!("SELECT ?3, {sums} {from}");
+            Ok(conn.query_row(&sql, params![since, profile, key], usage_from_row)?)
         };
         let total = single("total", since)?;
-        let today_key = chrono::DateTime::from_timestamp_millis(now + offset_ms).map(|day| day.format("%Y-%m-%d").to_string()).unwrap_or_default();
-        let today = single(&today_key, start_of_today)?;
+        let today = single(&now.date().to_string(), start_of_today)?;
         let by_day_model = {
-            let sql =
-                format!("SELECT {local_day}, {model}, {sums} FROM spend_events WHERE at >= ?1 GROUP BY 1, 2 ORDER BY 1 ASC, 3 DESC, 4 DESC, 2 ASC");
+            let sql = format!("SELECT local_day(at), {model}, {sums} {from} GROUP BY 1, 2 ORDER BY 1 ASC, 3 DESC, 4 DESC, 2 ASC");
             let mut statement = conn.prepare(&sql)?;
-            statement.query_map([since], day_model_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?
+            statement.query_map(params![since, profile], day_model_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(UsageReport { by_day, by_model, by_kind, total, today, by_day_model })
     }

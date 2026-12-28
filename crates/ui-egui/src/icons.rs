@@ -100,7 +100,7 @@ pub fn snapped_pixels(pixels_per_point: f32, points: f32) -> (u32, u32) {
 
 fn rasterise(icon: Icon, pixels: u32, grid: u32) -> Option<egui::ColorImage> {
     let svg = icon.svg(grid).replace("currentColor", "#ffffff");
-    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default()).ok()?;
+    let tree = usvg::Tree::from_str(&svg, &usvg::Options::default(), &usvg::Resolvers::default()).ok()?;
     let mut pixmap = tiny_skia::Pixmap::new(pixels, pixels)?;
     let size = tree.size();
     let scale = (pixels as f32 / size.width()).min(pixels as f32 / size.height());

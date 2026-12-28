@@ -268,13 +268,17 @@ impl HttpApi {
         };
         let mut response = result.map_err(|error| {
             debug!("{} {path} failed after {} ms: {error}", method.name(), started.elapsed().as_millis());
-            transport_error(error)
+            if method.is_read() { transport_error(error) } else { write_error(error) }
         })?;
         let status = response.status();
         debug!("{} {path} -> {} in {} ms", method.name(), status.as_u16(), started.elapsed().as_millis());
         self.record_rate(method, response.headers());
         if status.is_success() {
-            return response.body_mut().with_config().limit(MAX_JSON_BYTES).read_to_vec().map_err(transport_error);
+            return response.body_mut().with_config().limit(MAX_JSON_BYTES).read_to_vec().map_err(|error| match transport_error(error) {
+                // A write was accepted, whatever became of the answer.
+                ApiError::Network(why) if !method.is_read() => ApiError::NoAnswer(why),
+                other => other,
+            });
         }
         let retry_after = header_u64(response.headers(), "retry-after");
         let text = response.body_mut().with_config().limit(MAX_ERROR_BYTES).lossy_utf8(true).read_to_string().unwrap_or_default();
@@ -670,8 +674,27 @@ fn invalid(message: String) -> ApiError {
     ApiError::Invalid { message, available_resolutions: Vec::new() }
 }
 
+/// `null` reads like a missing field, for which every struct has a default: one `null` must not
+/// cost a whole page of pictures, or the batch id of a job that is already paid.
 fn decode<T: DeserializeOwned>(bytes: &[u8], path: &str) -> Result<T, ApiError> {
-    serde_json::from_slice(bytes).map_err(|error| ApiError::Decode(format!("{path}: {error}")))
+    let wrong = |error: serde_json::Error| ApiError::Decode(format!("{path}: {error}"));
+    let mut value: Value = serde_json::from_slice(bytes).map_err(wrong)?;
+    drop_nulls(&mut value);
+    serde_json::from_value(value).map_err(wrong)
+}
+
+fn drop_nulls(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|_, value| !value.is_null());
+            map.values_mut().for_each(drop_nulls);
+        }
+        Value::Array(list) => {
+            list.retain(|value| !value.is_null());
+            list.iter_mut().for_each(drop_nulls);
+        }
+        _ => {}
+    }
 }
 
 /// One object that the API may send bare or wrapped (`{"folder": {…}}`). The structs read every
@@ -804,6 +827,31 @@ pub(crate) fn transport_error(error: ureq::Error) -> ApiError {
             invalid(format!("The request could not be sent: {error}."))
         }
         other => ApiError::Network(other.to_string()),
+    }
+}
+
+/// [`transport_error`] for a request that changes something or costs money. Only what surely went
+/// wrong before it was sent may count as `Network` and go out again; a failure this list does not
+/// know may have come after Supermachine accepted it.
+fn write_error(error: ureq::Error) -> ApiError {
+    use std::io::ErrorKind;
+    let nothing_sent = match &error {
+        ureq::Error::Timeout(when) => {
+            use ureq::Timeout::{Connect, PerWrite, Resolve, SendBody, SendRequest};
+            matches!(when, Connect | Resolve | SendRequest | SendBody | PerWrite)
+        }
+        ureq::Error::Io(io) => {
+            matches!(io.kind(), ErrorKind::ConnectionRefused | ErrorKind::PermissionDenied | ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable)
+                || is_dns_failure(io)
+                // rustls checks the certificate before anything is sent.
+                || io.to_string().contains("invalid peer certificate")
+        }
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed | ureq::Error::ConnectProxyFailed(_) | ureq::Error::TlsRequired => true,
+        _ => false,
+    };
+    match transport_error(error) {
+        ApiError::Network(why) if !nothing_sent => ApiError::NoAnswer(why),
+        known => known,
     }
 }
 
@@ -941,7 +989,7 @@ mod tests {
             ureq::Error::Io(Error::from(ErrorKind::PermissionDenied)),
         ];
         for error in before {
-            let mapped = transport_error(error);
+            let mapped = write_error(error);
             assert!(matches!(mapped, ApiError::Network(_)) && mapped.is_retryable(), "{mapped:?}");
         }
         let after = [
@@ -950,9 +998,13 @@ mod tests {
             ureq::Error::Timeout(ureq::Timeout::Global),
             ureq::Error::Io(Error::from(ErrorKind::ConnectionReset)),
             ureq::Error::Io(Error::from(ErrorKind::TimedOut)),
+            // Nobody can say when these happened: a damaged record, a failure without a name.
+            ureq::Error::Io(Error::new(ErrorKind::InvalidData, "cannot decrypt peer's message")),
+            ureq::Error::Io(Error::other("something else")),
+            ureq::Error::Tls("broken"),
         ];
         for error in after {
-            let mapped = transport_error(error);
+            let mapped = write_error(error);
             assert!(matches!(mapped, ApiError::NoAnswer(_)) && !mapped.is_retryable(), "{mapped:?}");
         }
     }

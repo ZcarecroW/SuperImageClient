@@ -43,7 +43,7 @@ raw-window-handle = "0.6.2"
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 # Apache-2.0 OR MIT. Drags files out of the window (Windows: OLE DoDragDrop through windows 0.52,
 # MIT OR Apache-2.0; macOS: NSDraggingSession). Linux would need a GTK window: not used there.
-drag = "2.1.1"
+drag = "2.2"
 
 [target.'cfg(windows)'.dependencies]
 # MIT OR Apache-2.0. Windows Credential Manager (generic credentials).
@@ -64,13 +64,13 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # MIT OR Apache-2.0. Secret Service (GNOME Keyring, KWallet, KeePassXC) over pure-Rust zbus, Rust crypto.
-zbus-secret-service-keyring-store = { version = "1.0", features = ["crypto-rust"] }
+zbus-secret-service-keyring-store = { version = "2.0", features = ["crypto-rust"] }
 # MIT OR Apache-2.0. Kernel keyring fallback for desktops without Secret Service (lost on reboot).
 linux-keyutils-keyring-store = "1.0"
 # MIT. The XDG OpenURI portal's app chooser ("Open with"), over zbus 6 without tokio.
 ashpd = { version = "0.14.3", default-features = false, features = ["open_uri", "async-io"] }
 # MIT. org.freedesktop.FileManager1.ShowItems (select files in the file manager); the same zbus 6 as ashpd.
-zbus = { version = "6", default-features = false, features = ["default-rt"] }
+zbus = { version = "6.9", default-features = false, features = ["default-rt"] }
 # MIT OR Apache-2.0. file:// URIs for FileManager1.
 url = "2"
 # MIT OR Apache-2.0. Runs the zbus/ashpd futures on the launch thread.

@@ -1,6 +1,8 @@
 //! Dragging library pictures out of the window into Explorer, Finder or another program
 //! (Windows and macOS; on Linux winit has no drag source, so Copy and Show in folder stand in).
 //!
+//! Inside the window a picture dropped on Create's prompt box becomes the reference picture.
+//!
 //! A drag on a tile arms the files; when the pointer leaves the window the OS drag starts from
 //! `App::ui`, which has the window handle. The OS drag loop swallows the button release, so the
 //! release is put back into egui's input when the drag ends, and our own files dropped back onto
@@ -10,15 +12,20 @@ use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use egui::{Event, PointerButton, RawInput, Response};
+use egui::{Event, PointerButton, RawInput, Rect, Response, Vec2};
+use serde_json::json;
 
 use super::{Item, Key, Picks};
-use crate::app::App;
+use crate::app::{App, Page};
 
 /// How long after a drag our own files dropped back onto the window are still ignored.
 const OWN_DROP_GRACE: Duration = Duration::from_secs(2);
 /// Longest side of the picture under the pointer.
 const PREVIEW_SIDE: u32 = superimage_platform::DRAG_PREVIEW_EDGE;
+
+/// The picture shown at the pointer while it is dragged inside the window.
+const GHOST_SIDE: f32 = 64.0;
+const GHOST_OFFSET: f32 = 12.0;
 
 /// The drag in progress.
 pub struct DragOut {
@@ -40,6 +47,13 @@ impl Default for DragOut {
     }
 }
 
+impl DragOut {
+    /// A picture is being dragged inside the window.
+    pub fn carries(&self) -> bool {
+        self.armed.is_some()
+    }
+}
+
 /// Lets a tile's drag carry its files out of the window. Library pictures only; the whole
 /// selection goes when the dragged picture is part of it.
 pub fn source(app: &mut App, response: &Response, item: &Item, picks: &Picks) {
@@ -55,7 +69,15 @@ pub fn source(app: &mut App, response: &Response, item: &Item, picks: &Picks) {
         }
     }
     if response.drag_stopped() {
-        app.gallery.drag.armed = None;
+        let dropped = app.gallery.drag.armed.take().and(response.interact_pointer_pos());
+        if dropped.is_some_and(|pos| app.ui.page == Page::Create && app.create.takes_drop_at(pos))
+            && let Some(id) = super::local_id(&item.key())
+        {
+            super::actions::use_as_reference(app, json!(id.0));
+        }
+    }
+    if app.gallery.drag.armed.is_some() && response.dragged() {
+        ghost(app, response, item);
     }
     if app.gallery.drag.armed.is_some() && response.dragged() {
         let outside = response.ctx.input(|input| input.pointer.latest_pos().is_none_or(|pos| !input.viewport_rect().contains(pos)));
@@ -63,6 +85,17 @@ pub fn source(app: &mut App, response: &Response, item: &Item, picks: &Picks) {
             app.gallery.drag.request = true;
         }
     }
+}
+
+/// The picture under the pointer while it is dragged inside the window.
+fn ghost(app: &mut App, response: &Response, item: &Item) {
+    let Some(pos) = response.interact_pointer_pos() else { return };
+    let Some(texture) = item.thumb(app) else { return };
+    response.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    let rect = Rect::from_min_size(pos + Vec2::splat(GHOST_OFFSET), Vec2::splat(GHOST_SIDE));
+    let painter = response.ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("dragged-picture")));
+    let uv = crate::fx::tiles::cover_uv(texture.resolution_vec2(), rect.size());
+    painter.add(crate::fx::tiles::rounded_image(rect, egui::CornerRadius::same(6), texture.id(), uv, egui::Color32::WHITE));
 }
 
 /// A small PNG of the picture for the OS to show under the pointer.

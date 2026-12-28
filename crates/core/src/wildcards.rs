@@ -94,7 +94,8 @@ fn parse(text: &str, lists: &[WildcardList]) -> Result<Vec<Part>, WildcardError>
                 match rest.find("__") {
                     Some(end) if end > 0 && rest[..end].chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_' || c == ' ') => {
                         let name = rest[..end].trim().to_owned();
-                        for _ in 0..end + 2 {
+                        // `end` counts bytes; "köpfe" has more of them than letters.
+                        for _ in 0..rest[..end].chars().count() + 2 {
                             chars.next();
                         }
                         let list = lists
@@ -236,6 +237,9 @@ mod tests {
         assert_eq!(expand_all("__missing__", &[]), Err(WildcardError::UnknownList("missing".into())));
         let huge = "{a|b|c|d|e|f|g|h|i|j}".repeat(4);
         assert!(matches!(expand_all(&huge, &[]), Err(WildcardError::TooMany(10_000))));
+        // A list name with umlauts takes nothing of the text after it.
+        let heads = [WildcardList { name: "köpfe".into(), values: vec!["fox".into()] }];
+        assert_eq!(expand_all("a __köpfe__ in snow", &heads).unwrap(), vec!["a fox in snow".to_owned()]);
         // Escapes and lone underscores stay literal.
         assert_eq!(expand_all(r"snake\_case \{x\} a__b", &[]).unwrap(), vec!["snake_case {x} a__b".to_owned()]);
     }

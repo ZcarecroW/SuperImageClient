@@ -53,6 +53,36 @@ fn an_added_png_round_trips_with_its_real_size_and_readable_parameters() {
 }
 
 #[test]
+fn a_picture_that_leaves_the_app_does_not_name_the_folders_of_this_computer() {
+    let library = Fixture::fresh();
+    let from = |path: &str| json!({"from": "file", "value": path});
+    let params = json!({
+        "draft": {"img2img": {"image": from(r"C:\Users\ada\Pictures\start.png"), "strength": 0.5}, "seed": 7},
+        "gemValues": {"frameImages": [from("/home/ada/end.png"), {"from": "library", "value": 3}]},
+    });
+    let record = LibraryImage { params: params.clone(), ..LibraryImage::default() };
+    let stored = library.add(&png(8, 8, 200), record, &AddOptions { embed_metadata: true, extension_hint: None }).unwrap();
+    assert_eq!(stored.params, params, "the library itself remembers the place: Remix needs it");
+
+    let file = library.read_file(stored.id).unwrap();
+    let embedded = read_texts(&file).unwrap().into_iter().find(|(keyword, _)| keyword == "superimage").unwrap().1;
+    let mut zip = std::io::Cursor::new(Vec::new());
+    library.export_zip(&[stored.id], &mut zip).unwrap();
+    let mut archive = zip::ZipArchive::new(zip).unwrap();
+    let mut exported = String::new();
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).unwrap();
+        if entry.name().unwrap().ends_with(".json") {
+            std::io::Read::read_to_string(&mut entry, &mut exported).unwrap();
+        }
+    }
+    for text in [&embedded, &exported] {
+        assert!(text.contains("start.png") && text.contains("end.png"), "the file's name stays: {text}");
+        assert!(!text.contains("ada"), "its folders do not: {text}");
+    }
+}
+
+#[test]
 fn thumbnails_fit_the_configured_size_never_enlarge_and_come_back_when_deleted() {
     let library = Fixture::fresh();
     library.set_thumbnail_size(64);

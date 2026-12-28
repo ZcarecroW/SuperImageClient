@@ -148,6 +148,9 @@ pub struct JobTiming {
     /// What Supermachine took when it accepted the job: its own figure where the answer names
     /// one (tools), else the price-list estimate. `None` while nothing was charged.
     pub charged: Option<Cost>,
+    /// The spending record of that in the library, to book a refund back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spend: Option<i64>,
 }
 
 impl JobTiming {
@@ -257,7 +260,7 @@ mod tests {
             params: Value::Null,
             attempts: 0,
             profile_id: "p".into(),
-            timing: JobTiming { started_at: Some(5), finished_at: None, charged: Some(Cost::credits(2.0)) },
+            timing: JobTiming { started_at: Some(5), finished_at: None, charged: Some(Cost::credits(2.0)), spend: None },
         };
         let text = serde_json::to_string(&job).unwrap();
         assert_eq!(serde_json::from_str::<Job>(&text).unwrap(), job);

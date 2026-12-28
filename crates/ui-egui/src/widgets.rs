@@ -522,6 +522,30 @@ pub fn text_field(ui: &mut Ui, text: &mut String, label: &str, width: f32) -> Re
     response
 }
 
+/// A single-line field for a number, empty for none; `hint` shows while it is empty, `label` is
+/// its name. While it has the focus it shows what was typed ("7." on the way to "7.5"), and the
+/// new number comes back as soon as the text is one.
+pub fn number_field(ui: &mut Ui, id_salt: &str, value: Option<f64>, hint: &str, label: &str, width: f32) -> Option<Option<f64>> {
+    let id = ui.scope_id().with(("number-field", id_salt));
+    let typed: Option<String> = ui.data(|data| data.get_temp(id));
+    let mut text = typed.unwrap_or_else(|| value.map(|value| value.to_string()).unwrap_or_default());
+    let response = text_field(ui, &mut text, hint, width);
+    name_text_input(&response, egui::Role::TextInput, &text, label);
+    let changed = response.changed().then(|| text.trim().replace(',', ".")).and_then(|text| {
+        let number = text.parse::<f64>().ok().filter(|number| number.is_finite());
+        (number.is_some() || text.is_empty()).then_some(number)
+    });
+    let typing = response.has_focus();
+    ui.data_mut(|data| {
+        if typing {
+            data.insert_temp(id, text);
+        } else {
+            data.remove::<String>(id);
+        }
+    });
+    changed
+}
+
 /// Gives a text field an accessible name (its placeholder alone is not a name).
 fn name_text_input(response: &Response, role: egui::Role, text: &str, label: &str) {
     let enabled = response.enabled();
@@ -556,31 +580,44 @@ pub fn text_area(ui: &mut Ui, text: &mut String, label: &str, rows: usize, id: e
     response
 }
 
-/// A horizontal slider: a thin groove, filled up to a round knob. Arrow keys move it by `step`.
+/// A slider's value as the number people read on it: `0.7`, not the `0.699999988…` that a 32-bit
+/// float holds.
+pub fn exact(value: f32) -> f64 {
+    (f64::from(value) * 1e4).round() / 1e4
+}
+
+/// A horizontal slider: a thin groove, filled up to a round knob. Arrow keys move it by `step`,
+/// counted from the low end. Only a move snaps to the steps: a value between them stays as it is
+/// until someone changes it.
 /// Senses drags only, so `drag_started`/`drag_stopped` bracket every pointer change.
 pub fn slider(ui: &mut Ui, value: &mut f32, range: RangeInclusive<f32>, step: f32, width: f32, label: &str) -> Response {
     let tokens = Tokens::get(ui.ctx());
     let enabled = ui.is_enabled();
     let (rect, mut response) = ui.allocate_exact_size(vec2(width, tokens.size.control_md), Sense::drag());
     let (low, high) = (*range.start(), *range.end());
+    let step = if step > 0.0 { step } else { 1.0 };
     let before = *value;
+    let mut moved = false;
     let travel = rect.shrink2(vec2(SLIDER_KNOB, 0.0)).x_range();
     if let Some(pointer) = response.interact_pointer_pos()
         && travel.span() > 0.0
     {
         *value = low + ((pointer.x - travel.min) / travel.span()).clamp(0.0, 1.0) * (high - low);
+        moved = true;
     }
     if response.has_focus() {
         ui.memory_mut(|memory| memory.set_focus_lock_filter(response.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
         let presses = ui.input(|input| input.num_presses(egui::Key::ArrowRight) as f32 - input.num_presses(egui::Key::ArrowLeft) as f32);
         *value += presses * step;
+        moved |= presses != 0.0;
     }
-    let step = if step > 0.0 { step } else { 1.0 };
-    *value = ((*value / step).round() * step).clamp(low, high);
-    if (*value - before).abs() > f32::EPSILON {
-        response.mark_changed();
+    if moved && high > low {
+        *value = (low + ((*value - low) / step).round() * step).clamp(low, high);
+        if (*value - before).abs() > f32::EPSILON {
+            response.mark_changed();
+        }
     }
-    let fraction = if high > low { (*value - low) / (high - low) } else { 0.0 };
+    let fraction = if high > low { ((*value - low) / (high - low)).clamp(0.0, 1.0) } else { 0.0 };
     let knob = pos2(travel.min + fraction * travel.span(), rect.center().y);
     let groove = Rect::from_min_max(pos2(travel.min, knob.y - SLIDER_GROOVE / 2.0), pos2(travel.max, knob.y + SLIDER_GROOVE / 2.0));
     let painter = ui.painter();

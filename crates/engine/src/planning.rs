@@ -6,7 +6,7 @@ use serde_json::{Map, Value, json};
 use superimage_core::draft::DraftError;
 use superimage_core::grid::{AxisKind, GridError};
 use superimage_core::library::GridRef;
-use superimage_core::remote::{Model, ModelKind};
+use superimage_core::remote::{Model, ModelKind, SchemaField, number};
 use superimage_core::request::{ControlNet, GemRequest, Img2Img, ToolKind, ToolRequest};
 use superimage_core::wildcards::{self, SplitMix64, WildcardError, WildcardList, WildcardMode};
 use superimage_core::{ComposeMode, Draft, Estimate, ImageId, ImageRef, Job, JobId, JobRequest, JobState, RemoteId, cost, now_millis};
@@ -74,6 +74,44 @@ impl PlanContext<'_> {
     }
 }
 
+/// The seed the form asks for. A premium model has a field of its own for it: a seed left from
+/// another model's form is not shown there, and so not used.
+pub fn form_seed(draft: &Draft, model: &Model) -> Option<u64> {
+    match model.kind() {
+        ModelKind::Classic => draft.seed,
+        ModelKind::GemImage | ModelKind::Video => draft.gem_values.get("seed").and_then(number).filter(|seed| *seed >= 0.0).map(|seed| seed as u64),
+    }
+}
+
+/// Puts `seed` into the form where `model` reads it.
+pub(crate) fn set_form_seed(draft: &mut Draft, model: Option<&Model>, seed: Option<u64>) {
+    draft.seed = seed;
+    let schema = model.filter(|model| model.kind() != ModelKind::Classic).and_then(Model::schema);
+    let field = schema.as_ref().and_then(|schema| schema.field("seed"));
+    match (seed, field) {
+        (Some(seed), Some(field)) => {
+            draft.gem_values.insert("seed".into(), Value::from(seed_for(field, seed)));
+        }
+        _ => {
+            draft.gem_values.remove("seed");
+        }
+    }
+}
+
+/// `seed` as the field takes it: some models know smaller seeds only, and refuse others.
+fn seed_for(field: &SchemaField, seed: u64) -> u64 {
+    let most = field.max.filter(|max| *max >= 1.0).map_or(u64::MAX, |max| max as u64);
+    if seed > most { seed % most } else { seed }
+}
+
+/// `text` with its variations decided (`{a|b}`, `__list__`): one pick, the same for the same seed.
+fn decided(text: &str, context: &PlanContext<'_>) -> Result<String, PlanError> {
+    if !wildcards::has_variations(text) {
+        return Ok(text.to_owned());
+    }
+    Ok(wildcards::expand_random(text, context.wildcards, 1, context.seed)?.into_iter().next().unwrap_or_default())
+}
+
 /// The jobs for the form as it is.
 pub fn plan(draft: &Draft, context: &PlanContext<'_>) -> Result<Plan, PlanError> {
     let model = context.model(draft.model_id.as_ref())?;
@@ -81,12 +119,8 @@ pub fn plan(draft: &Draft, context: &PlanContext<'_>) -> Result<Plan, PlanError>
     let mut plan = Plan::default();
     match draft.mode {
         ComposeMode::Single => {
-            let prompt = if wildcards::has_variations(&draft.prompt) {
-                wildcards::expand_random(&draft.prompt, context.wildcards, 1, context.seed)?.into_iter().next().unwrap_or_default()
-            } else {
-                draft.prompt.clone()
-            };
-            plan.jobs.push(job_for(draft, model, &prompt, draft.seed, None, None, context)?);
+            let prompt = decided(&draft.prompt, context)?;
+            plan.jobs.push(job_for(draft, model, &prompt, form_seed(draft, model), None, None, context)?);
         }
         ComposeMode::Batch => {
             let prompts = match draft.batch.wildcard_mode {
@@ -100,17 +134,19 @@ pub fn plan(draft: &Draft, context: &PlanContext<'_>) -> Result<Plan, PlanError>
             if total > MAX_JOBS {
                 return Err(PlanError::TooMany(total));
             }
+            // A fixed seed moves on by the pictures of each repeat (a request for four uses four),
+            // so the batch can be remade and holds no picture twice.
+            let step = u64::from(draft.images_per_job(Some(model)));
             for prompt in &prompts {
                 for repeat in 0..repeats {
-                    // A fixed seed steps per repeat, so repeats differ but the batch can be remade.
-                    let seed = draft.seed.map(|seed| seed.wrapping_add(repeat as u64));
+                    let seed = form_seed(draft, model).map(|seed| seed.wrapping_add(repeat as u64 * step));
                     plan.jobs.push(job_for(draft, model, prompt, seed, Some(&group), None, context)?);
                 }
             }
         }
         ComposeMode::Grid => {
-            let shared_seed = draft.seed.unwrap_or_else(|| SplitMix64(context.seed).next_seed());
-            let cells = draft.grid.cells(draft, shared_seed)?;
+            let shared_seed = form_seed(draft, model).unwrap_or_else(|| SplitMix64(context.seed).next_seed());
+            let cells = draft.grid.cells(&Draft { seed: Some(shared_seed), ..draft.clone() }, shared_seed)?;
             let axis_name = |axis: &Option<superimage_core::grid::Axis>| axis.as_ref().map(|axis| axis.kind.label().to_owned()).unwrap_or_default();
             let (x_axis, y_axis) = (axis_name(&draft.grid.x), axis_name(&draft.grid.y));
             let mut adapted = 0;
@@ -162,7 +198,9 @@ pub fn plan(draft: &Draft, context: &PlanContext<'_>) -> Result<Plan, PlanError>
                     x_axis: x_axis.clone(),
                     y_axis: y_axis.clone(),
                 };
-                plan.jobs.push(job_for(&cell_draft, cell_model, &cell.prompt, cell_draft.seed, Some(&group), Some(grid), context)?);
+                // Every cell gets the same pick: they differ only by what is compared.
+                let prompt = decided(&cell.prompt, context)?;
+                plan.jobs.push(job_for(&cell_draft, cell_model, &prompt, cell_draft.seed, Some(&group), Some(grid), context)?);
             }
             if adapted > 0 {
                 plan.warnings.push(format!("{adapted} cell(s) use a different size because their model does not offer the chosen one."));
@@ -224,7 +262,10 @@ pub fn showcase(base: &Draft, models: &[RemoteId], prompt: &str, context: &PlanC
         return Err(DraftError::NoPrompt.into());
     }
     let group = format!("showcase{}", now_millis());
-    let seed = base.seed.unwrap_or_else(|| SplitMix64(context.seed).next_seed());
+    let prompt = decided(prompt, context)?;
+    let prompt = prompt.as_str();
+    let asked = context.model(base.model_id.as_ref()).map_or(base.seed, |model| form_seed(base, model));
+    let seed = asked.unwrap_or_else(|| SplitMix64(context.seed).next_seed());
     let mut plan = Plan::default();
     for (index, id) in models.iter().enumerate() {
         let model = context.model(Some(id))?;
@@ -281,7 +322,7 @@ pub fn tool_job(
     }
 }
 
-fn finish(mut plan: Plan) -> Result<Plan, PlanError> {
+pub(crate) fn finish(mut plan: Plan) -> Result<Plan, PlanError> {
     if plan.jobs.len() > MAX_JOBS {
         return Err(PlanError::TooMany(plan.jobs.len()));
     }
@@ -339,8 +380,11 @@ fn job_for(
                 }
                 values.insert("positivePrompt".into(), Value::from(text));
             }
-            if let (Some(seed), Some(_)) = (seed, schema.field("seed")) {
-                values.insert("seed".into(), Value::from(seed));
+            if schema.field("negativePrompt").is_some() && !draft.negative_prompt.trim().is_empty() {
+                values.insert("negativePrompt".into(), Value::from(draft.negative_prompt.trim()));
+            }
+            if let (Some(seed), Some(field)) = (seed, schema.field("seed")) {
+                values.insert("seed".into(), Value::from(seed_for(field, seed)));
             }
             for field in &schema.inputs {
                 let missing = values.get(&field.name).is_none_or(|value| value.is_null() || value.as_str().is_some_and(str::is_empty));
@@ -348,7 +392,8 @@ fn job_for(
                     return Err(DraftError::MissingField { field: field.label().to_owned() }.into());
                 }
             }
-            values.retain(|_, value| !value.is_null());
+            // An empty text is no answer: a model may ask for at least a few letters.
+            values.retain(|_, value| !value.is_null() && value.as_str() != Some(""));
             let estimate = cost::gem(model, &values);
             let expected = draft.images_per_job(Some(model));
             let video = model.kind() == ModelKind::Video;
@@ -518,6 +563,87 @@ mod tests {
         let plan = plan(&draft, &context(&catalog)).unwrap();
         assert_eq!(plan.images, 2);
         assert!((plan.estimate.cost.gems - 120.0).abs() < 1e-9);
+    }
+
+    fn seeds(plan: &Plan) -> Vec<Option<u64>> {
+        let seed = |job: &Job| match &job.request {
+            JobRequest::Classic { request, .. } => request.seed,
+            JobRequest::Gem { request, .. } => request.form_values.get("seed").and_then(Value::as_u64),
+            JobRequest::Tool { .. } => None,
+        };
+        plan.jobs.iter().map(seed).collect()
+    }
+
+    #[test]
+    fn the_repeats_of_a_batch_with_a_fixed_seed_make_no_picture_twice() {
+        let mut catalog = catalog();
+        let draft = Draft {
+            model_id: Some("a".into()),
+            mode: ComposeMode::Batch,
+            prompt: "a fox".into(),
+            width: 512,
+            height: 512,
+            count: 4,
+            seed: Some(100),
+            batch: superimage_core::draft::BatchSettings { repeats: 3, ..Default::default() },
+            ..Default::default()
+        };
+        // A request for four pictures uses four seeds.
+        assert_eq!(seeds(&plan(&draft, &context(&catalog)).unwrap()), [Some(100), Some(104), Some(108)]);
+        // The same twelve when the model renders only two at a time.
+        catalog.limits.max_images.insert("a".into(), 2);
+        let split: Vec<u64> = seeds(&plan(&draft, &context(&catalog)).unwrap()).into_iter().flatten().collect();
+        assert_eq!(split, [100, 102, 104, 106, 108, 110]);
+    }
+
+    #[test]
+    fn a_premium_model_uses_the_seed_its_form_shows() {
+        let mut catalog = catalog();
+        catalog.models.extend(
+            serde_json::from_value::<Vec<Model>>(json!([{"id": "s", "title": "Seeded", "type": "image", "usesGems": true, "gemPrice": 5,
+                "inputSchema": {"inputs": [{"name": "positivePrompt", "type": "textarea"}, {"name": "seed", "type": "number", "max": 1000}]}}]))
+            .unwrap(),
+        );
+        // 77 is left from another model's form and not shown for this one.
+        let mut draft = Draft { model_id: Some("s".into()), prompt: "a fox".into(), seed: Some(77), ..Default::default() };
+        assert_eq!(seeds(&plan(&draft, &context(&catalog)).unwrap()), [None], "a random seed, as the empty field says");
+        draft.gem_values.insert("seed".into(), json!(40));
+        assert_eq!(seeds(&plan(&draft, &context(&catalog)).unwrap()), [Some(40)]);
+        // What a library picture's seed or the dice set shows in that field, within its range.
+        set_form_seed(&mut draft, catalog.model(&"s".into()), Some(123_456));
+        let shown = draft.gem_values["seed"].as_u64().unwrap();
+        assert!(shown <= 1000);
+        assert_eq!(seeds(&plan(&draft, &context(&catalog)).unwrap()), [Some(shown)]);
+        set_form_seed(&mut draft, catalog.model(&"s".into()), None);
+        assert_eq!(seeds(&plan(&draft, &context(&catalog)).unwrap()), [None]);
+    }
+
+    #[test]
+    fn every_cell_of_a_grid_and_every_model_of_a_showcase_gets_the_same_wording() {
+        let catalog = catalog();
+        let draft = Draft {
+            model_id: Some("a".into()),
+            mode: ComposeMode::Grid,
+            prompt: "a {red|blue|green|white|black} fox".into(),
+            width: 512,
+            height: 512,
+            grid: GridPlan { x: Some(Axis { kind: AxisKind::Steps, values: vec!["20".into(), "25".into(), "30".into(), "35".into()] }), y: None },
+            ..Default::default()
+        };
+        let prompts = |plan: Plan| -> Vec<String> {
+            let prompt = |job: &Job| match &job.request {
+                JobRequest::Classic { request, .. } => request.prompt.clone(),
+                JobRequest::Gem { request, .. } => request.form_values["positivePrompt"].as_str().unwrap_or_default().to_owned(),
+                JobRequest::Tool { .. } => String::new(),
+            };
+            plan.jobs.iter().map(prompt).collect()
+        };
+        for prompts in [
+            prompts(plan(&draft, &context(&catalog)).unwrap()),
+            prompts(showcase(&draft, &["a".into(), "b".into(), "g".into()], &draft.prompt, &context(&catalog)).unwrap()),
+        ] {
+            assert!(prompts.len() > 2 && prompts.iter().all(|prompt| prompt == &prompts[0] && !prompt.contains('{')), "{prompts:?}");
+        }
     }
 
     #[test]

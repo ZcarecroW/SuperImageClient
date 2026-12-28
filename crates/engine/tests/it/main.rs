@@ -3,6 +3,8 @@
 
 mod first_seen;
 mod hiccup;
+mod money;
+mod programs;
 mod sync;
 
 use std::path::PathBuf;
@@ -197,7 +199,7 @@ fn the_monthly_limit_stops_paid_starts_warns_and_lets_one_through_only_when_the_
 
 #[test]
 fn a_budget_month_runs_from_its_start_day_and_short_months_start_on_their_last_day() {
-    let date = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+    let date = jiff::civil::date;
     let month = superimage_engine::budget_month;
     assert_eq!(month(date(2026, 12, 2), 1), (date(2026, 12, 1), date(2026, 12, 31)));
     assert_eq!(month(date(2026, 12, 2), 15), (date(2026, 11, 15), date(2026, 12, 14)), "before the start day: last month's period");
@@ -1243,4 +1245,47 @@ fn a_form_change_with_an_unknown_model_changes_nothing() {
     session.execute(c::DRAFT_SET, &json!({"prompt": "before"})).unwrap();
     assert!(session.execute(c::DRAFT_SET, &json!({"prompt": "after", "model": "no such model"})).is_err());
     assert_eq!(session.draft().prompt, "before");
+}
+
+#[test]
+fn the_form_is_offered_claudes_newest_answer_once() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    draft(session, json!({"prompt": "Fuchs"}));
+    fixture.claude.push_structured(json!({"prompt": "a detailed fox", "negativePrompt": "", "changes": "more detail"}));
+    session.execute(c::CLAUDE_ENHANCE, &json!({"instruction": "More detail"})).unwrap();
+    settle(session);
+    assert!(session.claude().rewrite.is_some());
+    // A translation afterwards is the answer now, not the rewrite of the earlier prompt.
+    fixture.claude.push_structured(json!({"english": "fox", "prompt": "fox", "translation": "fox", "text": "fox"}));
+    session.execute(c::CLAUDE_TRANSLATE, &json!({})).unwrap();
+    settle(session);
+    assert_eq!((session.claude().rewrite.is_none(), session.claude().translation.as_deref()), (true, Some("fox")));
+    session.execute(c::CLAUDE_APPLY, &json!({"what": "translation"})).unwrap();
+    assert_eq!(session.draft().prompt, "fox");
+    assert!(session.claude().translation.is_none(), "taken: not offered again when the prompt changes");
+}
+
+#[test]
+fn several_requests_are_priced_and_queued_together_or_not_at_all() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    let request = |prompt: &str| json!({"model": "Mock General", "prompt": prompt, "width": 512, "height": 512, "count": 2});
+    let list = json!([request("a fox"), request("a hen"), request("a cat")]);
+    let priced = session.execute(c::GENERATE_REQUESTS, &json!({"requests": list, "estimate": true})).unwrap();
+    assert_eq!(
+        (priced["jobCount"].as_u64(), priced["images"].as_u64(), priced["estimate"]["cost"]["credits"].as_f64()),
+        (Some(3), Some(6), Some(6.0))
+    );
+    assert!(session.jobs().is_empty());
+    // Two would fit the limit, three do not: none goes.
+    session.execute(c::SETTINGS_UPDATE, &json!({"patch": {"budget": {"dailyCredits": 5}}})).unwrap();
+    assert!(session.execute(c::GENERATE_REQUESTS, &json!({"requests": list, "confirm": true})).is_err());
+    assert!(session.jobs().is_empty());
+    let broken = json!([request("a fox"), {"model": "no such model", "prompt": "x"}]);
+    assert!(session.execute(c::GENERATE_REQUESTS, &json!({"requests": broken, "confirm": true})).is_err());
+    assert!(session.jobs().is_empty(), "nor the first of a list with a mistake");
+    session.execute(c::SETTINGS_UPDATE, &json!({"patch": {"budget": {"dailyCredits": 6}}})).unwrap();
+    session.execute(c::GENERATE_REQUESTS, &json!({"requests": list, "confirm": true})).unwrap();
+    assert_eq!(session.jobs().len(), 3);
 }

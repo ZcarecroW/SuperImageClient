@@ -76,6 +76,12 @@ struct State {
     health: Health,
     /// Reads (listings) fail with this while it is set.
     reads_fail: Option<ApiError>,
+    /// The first pictures of the next batches fail: how many, and why.
+    fail_some: Option<(usize, String)>,
+    /// What a video really costs, in gems (else what the price list says).
+    video_price: Option<f64>,
+    /// Pictures that no listing shows, although they are there.
+    unlisted: Vec<RemoteId>,
 }
 
 /// See the module documentation.
@@ -141,7 +147,6 @@ impl MockApi {
         }
     }
 
-    /// How many polls a batch reports "generating" before it completes.
     /// Downloads return `make(url)` instead of the 1×1 PNG.
     pub fn set_pictures(&self, make: PictureMaker) {
         if let Ok(mut pictures) = self.pictures.lock() {
@@ -176,6 +181,7 @@ impl MockApi {
         }
     }
 
+    /// How many polls a batch reports "generating" before it completes.
     pub fn set_polls_needed(&self, polls: u32) {
         self.with(|state| state.polls_needed = polls);
     }
@@ -188,6 +194,22 @@ impl MockApi {
     /// Batches created from now on end as failed with `reason`.
     pub fn fail_batches(&self, reason: Option<&str>) {
         self.with(|state| state.fail_batches = reason.map(str::to_owned));
+    }
+
+    /// The first `count` pictures of batches created from now on fail with `reason`.
+    pub fn fail_first_pictures(&self, count: usize, reason: &str) {
+        self.with(|state| state.fail_some = Some((count, reason.to_owned())));
+    }
+
+    /// Videos cost `gems`, whatever their price list says (some prices depend on the length).
+    pub fn set_video_price(&self, gems: f64) {
+        self.with(|state| state.video_price = Some(gems));
+    }
+
+    /// No listing shows the picture any more, although it is still there: what a sync sees of one
+    /// that moves to another folder while the folders are listed one after another.
+    pub fn hide_from_listings(&self, id: &RemoteId) {
+        self.with(|state| state.unlisted.push(id.clone()));
     }
 
     /// `title` refuses requests for more than `max` images, naming the limit like the real API.
@@ -294,10 +316,11 @@ impl MockApi {
             let batch_id = chained.clone().unwrap_or_else(|| RemoteId(format!("batch-{}", state.next)));
             state.next += 1;
             let mut images = Vec::new();
-            for _ in 0..count.max(1) {
+            for index in 0..count.max(1) as usize {
                 let id = RemoteId(format!("img-{}", state.next));
                 state.next += 1;
                 images.push(RemoteImage {
+                    error: state.fail_some.as_ref().filter(|(failing, _)| index < *failing).map(|(_, reason)| reason.clone()),
                     id: id.clone(),
                     batch_id: batch_id.clone(),
                     url: Some(format!("https://mock.invalid/{id}.png")),
@@ -372,7 +395,7 @@ impl Batch {
         if self.polls_left > 0 {
             return RemoteImage { url: None, ..image.clone() };
         }
-        match &self.fail {
+        match self.fail.as_ref().or(image.error.as_ref()) {
             Some(reason) => RemoteImage { status: RemoteStatus::Failed, url: None, error: Some(reason.clone()), ..image.clone() },
             None => RemoteImage { status: RemoteStatus::Completed, ..image.clone() },
         }
@@ -531,11 +554,13 @@ impl Api for MockApi {
         })
     }
     fn generate_gem(&self, request: &GemRequest) -> Result<Submitted, ApiError> {
-        let model = self.models.iter().find(|model| model.id == request.model_id).ok_or_else(|| ApiError::NotFound("model".into()))?;
+        let videos = self.models(ModelList::Videos)?;
+        let model = self.models.iter().chain(&videos).find(|model| model.id == request.model_id).ok_or_else(|| ApiError::NotFound("model".into()))?;
         let estimate = superimage_core::cost::gem(model, &request.form_values);
         let count = request.form_values.get("numberResults").and_then(serde_json::Value::as_u64).unwrap_or(1) as u32;
         let prompt = request.form_values.get("positivePrompt").and_then(serde_json::Value::as_str).unwrap_or_default().to_owned();
         let video = model.type_name == "video";
+        let gems = self.with(|state| state.video_price).filter(|_| video).unwrap_or(estimate.cost.gems);
         if let Some(previous) = &request.previous_task_id {
             self.with(|state| state.calls.push(("chain".into(), previous.clone())));
         }
@@ -544,7 +569,7 @@ impl Api for MockApi {
             detail: &model.title,
             count,
             credits: 0.0,
-            gems: estimate.cost.gems,
+            gems,
             prompt: &prompt,
             model: &model.slug,
             video,
@@ -603,7 +628,7 @@ impl Api for MockApi {
                         .values()
                         .filter(|batch| !batch.video)
                         .flat_map(|batch| batch.images.iter().map(|image| batch.as_listed(image)))
-                        .filter(|image| image.folder_id == query.folder_id)
+                        .filter(|image| image.folder_id == query.folder_id && !state.unlisted.contains(&image.id))
                         .collect()
                 });
                 images.sort_by_key(|image| std::cmp::Reverse(serial(&image.id)));

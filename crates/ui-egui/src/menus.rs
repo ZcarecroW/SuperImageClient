@@ -113,29 +113,55 @@ pub fn parse_shortcut(text: &str) -> Option<KeyboardShortcut> {
     key.map(|key| KeyboardShortcut::new(modifiers, key))
 }
 
+/// Items that act on the picked library pictures.
+const ON_PICKED: [&str; 6] =
+    [EXPORT_SELECTED, c::LIBRARY_TOGGLE_FAVORITE, c::GENERATE_VARIATIONS, c::CLAUDE_CRITIQUE, c::CLAUDE_TAG, c::DRAFT_FROM_IMAGE];
+
 /// Whether the item would do something now.
 pub fn enabled(app: &App, id: &str) -> bool {
     match id {
-        DELETE_SELECTED if cloud_picks(app).is_some() => true,
-        DELETE_SELECTED | EXPORT_SELECTED => !app.session.selection().images.is_empty() || app.session.focused_image().is_some(),
+        DELETE_SELECTED => picked(app).is_some(),
+        _ if ON_PICKED.contains(&id) && !matches!(picked(app), Some(Picked::Library(_))) => false,
         _ if id.starts_with("ui.") => true,
         _ => app.session.enabled(id),
     }
 }
 
-/// The picked cloud pictures, when the cloud tab of the Library is on screen and has some.
-fn cloud_picks(app: &App) -> Option<Vec<superimage_core::RemoteId>> {
-    if app.ui.page != Page::Library || !app.library.cloud_tab() {
-        return None;
+/// The pictures the Delete key, F and the Edit menu mean.
+enum Picked {
+    Library(Vec<superimage_core::ImageId>),
+    Cloud { ids: Vec<superimage_core::RemoteId>, videos: bool },
+}
+
+/// The picks that are on screen now. A selection made on another page (or in the library while the
+/// cloud's videos are shown) is not meant: nobody would see what happens to it.
+fn picked(app: &App) -> Option<Picked> {
+    match app.gallery.shown? {
+        crate::gallery::Shown::Pictures(crate::gallery::Source::Local) => {
+            let mut ids = app.session.selection().images.clone();
+            if ids.is_empty() {
+                ids.extend(app.session.focused_image());
+            }
+            (!ids.is_empty()).then_some(Picked::Library(ids))
+        }
+        crate::gallery::Shown::Pictures(crate::gallery::Source::Cloud) => {
+            let ids: Vec<superimage_core::RemoteId> = app.gallery.cloud.selected.iter().filter_map(crate::gallery::cloud_id).collect();
+            (!ids.is_empty()).then_some(Picked::Cloud { ids, videos: false })
+        }
+        crate::gallery::Shown::Videos => {
+            let ids = app.library.picked_videos().to_vec();
+            (!ids.is_empty()).then_some(Picked::Cloud { ids, videos: true })
+        }
     }
-    let ids: Vec<superimage_core::RemoteId> = app.gallery.cloud.selected.iter().filter_map(crate::gallery::cloud_id).collect();
-    (!ids.is_empty()).then_some(ids)
 }
 
 /// Why the item would not run, for tooltips.
 pub fn why_disabled(app: &App, id: &str) -> Option<&'static str> {
     match id {
-        DELETE_SELECTED | EXPORT_SELECTED if !enabled(app, id) => Some("Select images in the library first."),
+        DELETE_SELECTED if !enabled(app, id) => Some("Select pictures first, in the Library or on the Create page."),
+        _ if ON_PICKED.contains(&id) && !matches!(picked(app), Some(Picked::Library(_))) => {
+            Some("Select library pictures first, in the Library or on the Create page.")
+        }
         _ if id.starts_with("ui.") => None,
         _ => app.session.disabled_reason(id),
     }
@@ -169,17 +195,11 @@ pub fn invoke(app: &mut App, ctx: &egui::Context, id: &str) {
             app.dialog = Some(Dialog::AddProfile { name: format!("Account {}", app.session.settings().profiles.len() + 1), key: String::new() })
         }
         SAVE_PRESET => app.dialog = Some(Dialog::SavePreset { name: String::new(), scope: Default::default(), description: String::new() }),
-        DELETE_SELECTED if cloud_picks(app).is_some() => {
-            let ids = cloud_picks(app).unwrap_or_default();
-            app.dialog = Some(Dialog::ConfirmCloudDelete { ids, videos: false });
-        }
-        DELETE_SELECTED => {
-            let mut ids = app.session.selection().images.clone();
-            if ids.is_empty() {
-                ids.extend(app.session.focused_image());
-            }
-            app.dialog = Some(Dialog::ConfirmDelete { ids, cloud: false });
-        }
+        DELETE_SELECTED => match picked(app) {
+            Some(Picked::Library(ids)) => app.dialog = Some(Dialog::ConfirmDelete { ids, cloud: false }),
+            Some(Picked::Cloud { ids, videos }) => app.dialog = Some(Dialog::ConfirmCloudDelete { ids, videos }),
+            None => {}
+        },
         EXPORT_SELECTED => crate::pages::export_selection(app),
         DOCS => open(app, &format!("https://github.com/{}", crate::REPOSITORY)),
         SUPERMACHINE => open(app, "https://supermachine.art"),
@@ -192,8 +212,17 @@ pub fn invoke(app: &mut App, ctx: &egui::Context, id: &str) {
             };
         }
         c::CLAUDE_ENHANCE | c::CLAUDE_TRANSLATE | c::CLAUDE_CRITIQUE | c::CLAUDE_TAG => {
-            app.run(id, Value::Null);
-            app.toast(superimage_engine::NoticeKind::Info, "Claude is working", "The answer appears where you asked.");
+            if app.run(id, Value::Null).is_some() {
+                app.toast(superimage_engine::NoticeKind::Info, "Claude is working", "The answer appears where you asked.");
+            }
+        }
+        // The form may not be on screen: say what came back (or went).
+        c::UNDO | c::REDO => {
+            let label = app.run(id, json!({})).and_then(|answer| answer["label"].as_str().map(str::to_owned));
+            if let Some(label) = label.filter(|_| app.ui.page != Page::Create) {
+                let what = if id == c::UNDO { "Undone" } else { "Done again" };
+                app.toast(superimage_engine::NoticeKind::Info, what, format!("{label} (on the Create page)."));
+            }
         }
         _ => {
             app.run(id, json!({}));
@@ -266,15 +295,42 @@ pub fn shortcuts(app: &mut App, ctx: &egui::Context) {
     // Ctrl+Shift+Z before Ctrl+Z: a shortcut also matches with extra Shift held.
     table.sort_by_key(|(shortcut, _)| std::cmp::Reverse(modifier_count(shortcut.modifiers)));
     let typing = ctx.egui_wants_keyboard_input();
+    // In a text field that is not the form's (a note, the chat, a search) these keys are the
+    // field's: Ctrl+Z takes back what was typed there, and Ctrl+Enter starts nothing.
+    let elsewhere = ctx.text_edit_focused() && !app.create.has_keyboard(ctx);
+    // The form is what Ctrl+Enter sends: it has to be on screen, with its price.
+    let form_shown = app.ui.page == Page::Create && app.gallery.lightbox.is_none() && app.picker.is_none();
     for (shortcut, id) in table {
         // A bare key (Delete, F) belongs to the text field being edited.
         if typing && !shortcut.modifiers.command {
             continue;
         }
-        if ctx.input_mut(|input| input.consume_shortcut(&shortcut)) {
+        let undo = matches!(id, c::UNDO | c::REDO);
+        if elsewhere && (undo || id == c::GENERATE_RUN) {
+            continue;
+        }
+        if pressed(ctx, &shortcut, undo) && (id != c::GENERATE_RUN || form_shown) {
             invoke(app, ctx, id);
         }
     }
+}
+
+/// Whether `shortcut` was pressed; takes its key events. A key that is held down repeats: only
+/// undo and redo go on with it, or Ctrl+Enter held a moment too long would pay again and again.
+fn pressed(ctx: &egui::Context, shortcut: &KeyboardShortcut, repeats: bool) -> bool {
+    ctx.input_mut(|input| {
+        let mut found = false;
+        input.events.retain(|event| match event {
+            egui::Event::Key { key, pressed: true, repeat, modifiers, .. }
+                if *key == shortcut.logical_key && modifiers.matches_logically(shortcut.modifiers) =>
+            {
+                found |= repeats || !repeat;
+                false
+            }
+            _ => true,
+        });
+        found
+    })
 }
 
 fn modifier_count(modifiers: Modifiers) -> u8 {

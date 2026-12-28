@@ -21,10 +21,10 @@ log.workspace = true
 rusqlite.workspace = true
 image.workspace = true
 zip.workspace = true
-chrono.workspace = true
+jiff.workspace = true
 # MIT. The system recycle bin (Windows IFileOperation, macOS NSFileManager, freedesktop trash):
 # cloud sync sends local copies of pictures deleted in the cloud there, never deletes them for good.
-trash = "5.4"
+trash = "5.4.2"
 
 [[test]]
 name = "it"

@@ -5,6 +5,7 @@ use std::io::{Seek, Write};
 
 use image::{DynamicImage, RgbImage};
 use serde_json::json;
+use superimage_core::draft::without_folders;
 use superimage_core::{ImageId, LibraryImage, now_millis};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
@@ -86,7 +87,8 @@ impl Library {
             // Streamed: a large video is never held in memory as a whole.
             std::io::copy(&mut source, &mut zip).map_err(|error| files::io_error(&path, &error))?;
 
-            let sidecar = serde_json::to_vec_pretty(image).map_err(zip_error)?;
+            let image = LibraryImage { params: without_folders(image.params.clone()), ..image.clone() };
+            let sidecar = serde_json::to_vec_pretty(&image).map_err(zip_error)?;
             zip.start_file(sidecar_name.as_str(), deflated).map_err(zip_error)?;
             zip.write_all(&sidecar).map_err(zip_error)?;
             index.push(json!({ "id": image.id, "file": file_name, "sidecar": sidecar_name, "image": image }));

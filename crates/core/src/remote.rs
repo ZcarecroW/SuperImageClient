@@ -183,10 +183,44 @@ impl SchemaField {
         if self.display_name.is_empty() { &self.name } else { &self.display_name }
     }
 
+    /// Whether the field takes more than one image.
+    pub fn takes_several(&self) -> bool {
+        self.multiple || self.max_files.is_some_and(|max| max > 1)
+    }
+
+    /// Whether `value`, entered for another model, means something here: one of the options, a
+    /// number in the range, a value of the same kind.
+    pub fn accepts(&self, value: &Value) -> bool {
+        if !self.options.is_empty() {
+            return match value {
+                Value::Array(chosen) => chosen.iter().all(|item| self.option_for(item).is_some()),
+                one => self.option_for(one).is_some(),
+            };
+        }
+        match self.kind {
+            FieldKind::Number | FieldKind::Slider => {
+                number(value).is_some_and(|number| self.min.is_none_or(|min| number >= min) && self.max.is_none_or(|max| number <= max))
+            }
+            FieldKind::Boolean => value.is_boolean(),
+            FieldKind::Text | FieldKind::Textarea => value.is_string(),
+            FieldKind::Dropzone => match value {
+                Value::Array(images) => self.takes_several() && self.max_files.is_none_or(|max| images.len() <= max as usize),
+                one => one.is_object(),
+            },
+            FieldKind::Dropdown | FieldKind::MultiSelect => false,
+            FieldKind::ColorPalette | FieldKind::Unknown => true,
+        }
+    }
+
     /// The option chosen by `value`, if this field has options.
     pub fn option_for(&self, value: &Value) -> Option<&FieldOption> {
         self.options.iter().find(|option| values_match(&option.value, value))
     }
+}
+
+/// A form value as a number: a number, or a text that is one (dropdown options come as either).
+pub fn number(value: &Value) -> Option<f64> {
+    value.as_f64().or_else(|| value.as_str().and_then(|text| text.trim().parse().ok())).filter(|number| number.is_finite())
 }
 
 /// Option values may be numbers in the schema and strings in a form (or the other way round).

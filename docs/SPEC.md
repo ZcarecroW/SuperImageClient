@@ -52,10 +52,13 @@ This file records what the app does and why. `docs/architecture.md` says how it 
 - **Presets**: save the whole form (or parts) as a named preset; apply with one click.
 - **Snippet library**: reusable prompt fragments (lighting, camera, style, negative lists) in
   categories; insert by click or by typing `/` in the prompt.
-- **Cost preview** on the Generate button; confirmation above a threshold; daily and session
-  budgets that stop the queue; a monthly limit from a chosen start day (the billing day, say)
+- **Cost preview** on the Generate button and beside every other paid action; confirmation above a
+  threshold; daily and session budgets that stop the queue (waiting jobs go on hold); a monthly limit from a chosen start day (the billing day, say)
   that warns at 75 % and 90 % and at 100 % lets a paid start through only when the user says
-  "this time anyway" in the window (agents cannot).
+  "this time anyway" in the window (agents cannot). A held key or a double click starts one job,
+  and Enter does not answer the question it opened.
+- A picture dragged from the grid onto the prompt box becomes the reference picture, where the
+  model takes one (a premium model's own picture field too).
 
 ### Queue
 
@@ -161,7 +164,8 @@ call around 2k tokens.
 - Self-update from GitHub Releases (checksum-verified), opt-out. A pre-release build (an alpha)
   follows pre-releases, a stable build stable releases only. Automatic by default: a new version
   downloads in the background and installs when the app closes, or at once with "Restart to
-  update" in the title bar (the app starts again); a restart waits until the queue is empty.
+  update" in the title bar (the app starts again, and says so if the installation failed); a restart
+  waits until the queue is empty.
   Settings → Updates also checks and installs on request.
 
 ## Out of scope (for now)

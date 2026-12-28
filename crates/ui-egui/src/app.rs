@@ -32,6 +32,8 @@ const TOAST_SECONDS: f64 = 5.0;
 const MAX_TOASTS: usize = 4;
 /// Room between the appearance switch's pill and its three buttons.
 const APPEARANCE_PAD: f32 = 2.0;
+/// Two clicks (or presses of Enter) closer together than this are one double click.
+const DOUBLE_CLICK_SECONDS: f64 = 0.4;
 /// How often the balance is refreshed while the window is open.
 const ACCOUNT_REFRESH: Duration = Duration::from_secs(300);
 /// A request that waits this long is worth a word (most answers take well under two seconds).
@@ -264,6 +266,17 @@ pub struct App {
     was_down: bool,
     started: bool,
     frames: FrameStats,
+    /// Dropped with the window, see [`App::keep`].
+    kept: Vec<Box<dyn std::any::Any>>,
+    /// Seconds since the start, as of this frame.
+    clock: f64,
+    /// A menu was open when this frame began. The Esc that closes it does nothing else: by the time
+    /// the page looks at the keys, the menu is closed already.
+    pub menu_open: bool,
+    /// When the open dialog was first on screen.
+    dialog_since: Option<f64>,
+    /// The last paid start: when, and what exactly (see [`App::rest_of_a_double_click`]).
+    paid: Option<(f64, String, Value)>,
 }
 
 impl App {
@@ -312,7 +325,19 @@ impl App {
             last_account_refresh: None,
             was_down: false,
             started: false,
+            kept: Vec::new(),
+            clock: 0.0,
+            menu_open: false,
+            dialog_since: None,
+            paid: None,
         }
+    }
+
+    /// Keeps something that has to live as long as the window (the control server). The app is the
+    /// eframe app itself, not something inside a wrapper: a wrapper that does not pass on every hook
+    /// (`raw_input_hook`, `save` …) switches off what depends on it without a word.
+    pub fn keep(&mut self, what: impl std::any::Any) {
+        self.kept.push(Box::new(what));
     }
 
     // --- Commands ------------------------------------------------------------------------------
@@ -320,8 +345,17 @@ impl App {
     /// Runs an engine command for a panel. A failure becomes a toast; spending above the
     /// threshold opens the confirmation dialog and runs again on yes.
     pub fn run(&mut self, id: &str, params: Value) -> Option<Value> {
+        if self.rest_of_a_double_click(id, &params) {
+            return None;
+        }
+        let paid = superimage_engine::find(id).is_some_and(|spec| spec.spends);
         match self.session.execute(id, &params) {
-            Ok(answer) => Some(answer),
+            Ok(answer) => {
+                if paid {
+                    self.paid = Some((self.clock, id.to_owned(), params));
+                }
+                Some(answer)
+            }
             Err(CommandError::NeedsConfirmation { reason, .. }) => {
                 self.dialog = Some(Dialog::ConfirmSpend { command: id.to_owned(), params, reason });
                 None
@@ -342,13 +376,26 @@ impl App {
         }
     }
 
+    /// Whether this is the second click of a double click on a button that spends: it must not pay
+    /// twice, nor cancel the job the first click started ("Retry" becomes "Cancel" in its place).
+    fn rest_of_a_double_click(&mut self, id: &str, params: &Value) -> bool {
+        let Some((at, started, with)) = &self.paid else { return false };
+        if self.clock - at > DOUBLE_CLICK_SECONDS {
+            return false;
+        }
+        if started == id && with == params {
+            self.toast(NoticeKind::Info, "Started once", "A double click counts as one. Click again for another one.");
+            return true;
+        }
+        id == c::QUEUE_CANCEL
+    }
+
     /// Runs a command and remembers the task it starts, if any.
     pub fn run_task(&mut self, id: &str, params: Value) -> Option<TaskId> {
         self.run(id, params).and_then(|answer| answer.get("task").and_then(Value::as_u64)).map(TaskId)
     }
 
     pub fn toast(&mut self, kind: NoticeKind, title: impl Into<String>, body: impl Into<String>) {
-        self.toasts.retain(|toast| toast.expires_at > 0.0);
         let (title, body) = (title.into(), body.into());
         self.toasts.retain(|toast| !(toast.title == title && toast.body == body));
         self.toasts.push(Toast { kind, title, body, expires_at: -1.0 });
@@ -357,8 +404,12 @@ impl App {
         }
     }
 
-    /// Shows `page` (and a library image in the inspector).
+    /// Shows `page`. What was typed into the form is one finished step: its field is gone with the
+    /// page, and cannot say so itself any more.
     pub fn go(&mut self, page: Page) {
+        if self.ui.page != page {
+            self.session.commit_gesture();
+        }
         self.ui.page = page;
     }
 
@@ -377,6 +428,8 @@ impl App {
             theme::apply(ctx, mode, self.ui.density, self.ui.reduced_motion);
             self.applied = Some((mode, self.ui.density, self.ui.reduced_motion));
         }
+        self.clock = ctx.input(|input| input.time);
+        self.menu_open = egui::Popup::is_any_open(ctx);
         if !self.started {
             self.started = true;
             self.first_frame();
@@ -393,14 +446,24 @@ impl App {
             let _ = self.session.execute(c::WATCH_RESCAN, &Value::Null);
         }
         self.focused = focused;
+        if ctx.memory(|memory| memory.focused().is_none()) {
+            pages::settings::save_typed(self);
+        }
         for notice in self.session.take_notices() {
             self.show_notice(notice);
         }
         crate::updater::tick(self, ctx);
         self.serve_control(ctx);
         self.take_drops_and_pastes(ctx);
-        if self.session.in_gesture() && ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            self.session.cancel_gesture();
+        if self.session.in_gesture() {
+            let (escape, held) = ctx.input(|input| (input.key_pressed(egui::Key::Escape), input.pointer.any_down()));
+            if escape {
+                self.session.cancel_gesture();
+            } else if !held && ctx.memory(|memory| memory.focused().is_none()) {
+                // Its field went off the screen (another page, a closed section): what was typed
+                // stays, or a later Escape would take it back unseen.
+                self.session.commit_gesture();
+            }
         }
         if self.dialog.is_none() && !self.palette.open {
             menus::shortcuts(self, ctx);
@@ -506,6 +569,9 @@ impl App {
     /// After a confirmed "Run again" or "Retry", the Queue's details show the new job, as they do
     /// when no question was asked.
     fn follow_new_job(&mut self, command: &str, answer: Option<&Value>) {
+        if command == c::GENERATE_REQUESTS && answer.is_some() {
+            self.assistant.all_queued();
+        }
         if command != c::QUEUE_RUN_AGAIN && command != c::QUEUE_RETRY {
             return;
         }
@@ -643,6 +709,8 @@ impl App {
                 .frame(Frame::NONE.fill(t.surface.panel))
                 .show(ui, |ui| pages::chat::show(self, ui));
         }
+        // What the Delete key and the Edit menu mean: the grids and panels drawn now say it.
+        self.gallery.shown = None;
         // Before the page: the picker keeps the keys it uses from the page's grid.
         crate::gallery::picker::show(self, &ctx);
         egui::CentralPanel::default().frame(Frame::NONE.fill(t.surface.background)).show(ui, |ui| {
@@ -886,6 +954,7 @@ impl App {
 
     fn dialogs(&mut self, ctx: &egui::Context, t: &Tokens) {
         let Some(mut dialog) = self.dialog.take() else {
+            self.dialog_since = None;
             self.key_check = KeyCheck::default();
             return;
         };
@@ -927,6 +996,9 @@ impl App {
         });
         if outcome == DialogOutcome::Open && modal.should_close() {
             outcome = DialogOutcome::Cancel;
+        }
+        if outcome != DialogOutcome::Open {
+            self.dialog_since = None;
         }
         match outcome {
             DialogOutcome::Open => self.dialog = Some(dialog),
@@ -972,7 +1044,11 @@ impl App {
             ui.label(RichText::new(text).family(theme::semibold()).size(t.font.heading));
             ui.add_space(t.space.item);
         };
-        let enter = ui.input(|input| input.key_pressed(egui::Key::Enter) && !input.modifiers.shift);
+        // Enter confirms only what could be read: not the press that opened the dialog (or its
+        // repeats), and for money not the second of two quick ones either.
+        let since = *self.dialog_since.get_or_insert(self.clock);
+        let settled = if matches!(dialog, Dialog::ConfirmSpend { .. } | Dialog::ConfirmOverLimit { .. }) { DOUBLE_CLICK_SECONDS } else { 0.0 };
+        let enter = self.clock - since > settled && enter_pressed(ui.ctx());
         let mut confirm_label = "OK";
         let mut confirm_enabled = true;
         match dialog {
@@ -1025,7 +1101,10 @@ impl App {
                 confirm_enabled = !name.trim().is_empty();
             }
             Dialog::ConfirmDelete { ids, cloud } => {
-                title(ui, if ids.len() == 1 { "Delete this image?" } else { "Delete these images?" });
+                title(ui, &if ids.len() == 1 { "Delete this image?".to_owned() } else { format!("Delete these {} images?", ids.len()) });
+                if let Some(image) = ids.first().filter(|_| ids.len() == 1).and_then(|id| self.session.library().get(*id).ok().flatten()) {
+                    ui.add(egui::Label::new(RichText::new(image.display_name()).color(t.text.normal)).truncate());
+                }
                 let (what, file, it) =
                     if ids.len() == 1 { ("The image leaves", "Its file goes", "it") } else { ("The images leave", "Their files go", "them") };
                 widgets::muted(ui, format!("{what} the library. {file} to the recycle bin, so you can still restore {it} from there."));
@@ -1068,7 +1147,8 @@ impl App {
             Dialog::Text { title: heading, label, value, .. } => {
                 title(ui, heading);
                 let response = widgets::text_field(ui, value, label, f32::INFINITY);
-                if !response.has_focus() && !response.lost_focus() {
+                // Once, when it opens: Tab goes on to the buttons.
+                if since == self.clock {
                     response.request_focus();
                 }
                 confirm_enabled = !value.trim().is_empty();
@@ -1174,6 +1254,8 @@ impl App {
                     for id in &ids {
                         self.images.forget(ImageId(*id));
                     }
+                    let gone: Vec<crate::gallery::Key> = ids.iter().map(|id| crate::gallery::Key::Local(ImageId(*id))).collect();
+                    crate::gallery::lightbox::forget(self, &gone);
                     self.toast(
                         NoticeKind::Success,
                         "Deleted",
@@ -1244,6 +1326,15 @@ impl App {
             self.toasts.remove(index);
         }
     }
+}
+
+/// Enter on its own, pressed now: a held key repeats, and Ctrl+Enter means "Generate".
+pub(crate) fn enter_pressed(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        input.events.iter().any(
+            |event| matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. } if modifiers.is_none()),
+        )
+    })
 }
 
 fn name_is_blank(name: &str) -> bool {

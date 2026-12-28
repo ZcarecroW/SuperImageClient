@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*", "apps/*", "xtask"]
 
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2024"
 license = "GPL-3.0-or-later"
 rust-version = "1.95"
@@ -28,8 +28,8 @@ env_logger = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
-# dates for display and "today" in statistics
-chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# local dates and times: file names, "today", budget months (chrono is unmaintained: RUSTSEC-2026-0543)
+jiff = "1.1.1"
 # base64 for images in API requests and Claude attachments
 base64 = "0.23"
 # command-line parsing for superimage-cli
@@ -38,20 +38,20 @@ clap = { version = "4.6", features = ["derive", "env"] }
 semver = "1"
 # release checksums for the updater
 sha2 = "0.11"
-# blocking HTTP with rustls + ring (see the rust-http-client skill; webpki-roots is CDLA-Permissive-2.0)
-ureq = { version = "3.5.2", default-features = false, features = ["rustls", "gzip", "json"] }
+# blocking HTTP with rustls + aws-lc-rs (see the rust-http-client skill; webpki-roots is CDLA-Permissive-2.0)
+ureq = { version = "3.6.1", default-features = false, features = ["rustls", "gzip", "json"] }
 # the library index: bundled SQLite with FTS5 (see the rust-storage-images skill)
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "functions"] }
 # decoding results and inputs, thumbnails, JPEG for Claude
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 # ZIP export, pure-Rust deflate
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs", "time"] }
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2-zlib-rs", "time"] }
 
 # ui (one egui version for the whole workspace)
-egui = "0.38"
+egui = "0.38.1"
 # `clipboard`: without it `ctx.copy_text` and Ctrl+C/Ctrl+V in text fields silently do nothing.
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "wayland", "x11", "persistence"] }
-egui_kittest = "0.38"
+eframe = { version = "0.38.1", default-features = false, features = ["default_fonts", "glow", "accesskit", "clipboard", "wayland", "x11", "persistence"] }
+egui_kittest = "0.38.1"
 # the Usage page's charts (MIT OR Apache-2.0; see the egui-plot skill)
 egui_plot = "0.39"
 

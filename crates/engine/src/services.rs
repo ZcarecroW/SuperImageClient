@@ -96,6 +96,19 @@ pub struct RealOptions {
     pub role: Role,
 }
 
+/// Notes `folder` as the library in the settings, for a start that cannot open the one there (a
+/// drive that is not connected any more).
+pub fn use_library_folder(folder: &std::path::Path) -> Result<(), String> {
+    let file = superimage_platform::app_dirs().config.join("settings.json");
+    let mut settings = match std::fs::read(&file) {
+        Ok(bytes) => superimage_core::Settings::from_json(&bytes).map_err(|error| format!("The settings could not be read: {error}"))?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => superimage_core::Settings::default(),
+        Err(error) => return Err(format!("The settings could not be read: {error}")),
+    };
+    settings.library.dir = folder.to_string_lossy().into_owned();
+    superimage_platform::write_atomic(&file, &settings.to_json()).map_err(|error| format!("The settings could not be saved: {error}"))
+}
+
 /// The services of a real run: the folders from the OS (and `SUPERIMAGE_*` overrides), the
 /// library where the settings say, the HTTP client, the Claude CLI and the keychain.
 pub fn real(options: RealOptions) -> Result<Services, String> {

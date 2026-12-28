@@ -11,6 +11,8 @@ use std::sync::mpsc::TryRecvError;
 
 use egui::Ui;
 use serde_json::{Value, json};
+use superimage_core::remote::{FieldKind, ModelKind};
+use superimage_core::request::ToolKind;
 use superimage_engine::commands as c;
 use superimage_engine::{NoticeKind, TaskId};
 
@@ -82,7 +84,7 @@ impl Action {
             Action::OpenWith => "Opens the picture in another program on this computer.",
             Action::ShowInFolder => "Opens the folder that holds the file, with the file selected.",
             Action::UseValues => "Loads its prompt, model, size, seed and settings into Create, to make more like it.",
-            Action::UseAsReference => "Puts the picture into Create as the reference image (img2img).",
+            Action::UseAsReference => "Puts the picture into Create as the reference image, where the chosen model takes one.",
             Action::Variations => "Makes it again with the same settings and 4 new seeds (costs credits).",
             Action::Upscale => "Makes a larger copy with twice the width and height (costs credits).",
             Action::RemoveBackground => "Makes a copy with a transparent background (costs credits).",
@@ -197,11 +199,7 @@ pub fn run(app: &mut App, ui: &Ui, action: Action, items: &[Item], order: &[Key]
             reveal(app, &paths);
         }
         Action::UseValues => use_values(app, &items[0]),
-        Action::UseAsReference => {
-            if app.run(c::DRAFT_SET_IMAGE, json!({"slot": "img2img", "image": image_param(&items[0])})).is_some() {
-                app.toast(NoticeKind::Success, "Reference set", "Create uses this picture as its reference image.");
-            }
-        }
+        Action::UseAsReference => use_as_reference(app, image_param(&items[0])),
         Action::Variations => {
             app.run(c::GENERATE_VARIATIONS, json!({"id": local[0], "count": 4}));
         }
@@ -228,8 +226,60 @@ pub fn run(app: &mut App, ui: &Ui, action: Action, items: &[Item], order: &[Key]
     }
 }
 
+/// Whether the form's model takes a picture (a start image or a picture field of its own).
+pub fn takes_reference(app: &App) -> bool {
+    app.session.draft_model().is_some_and(|model| match model.kind() {
+        ModelKind::Classic => model.capabilities.img2img,
+        _ => model.schema().is_some_and(|schema| schema.inputs.iter().any(|field| field.kind == FieldKind::Dropzone)),
+    })
+}
+
+/// Puts a picture where the form's model takes one: the start image, or a premium model's first
+/// picture field. A model that takes none would leave it out of a paid request without a word.
+pub fn use_as_reference(app: &mut App, image: Value) {
+    let (slot, append, label) = match app.session.draft_model() {
+        Some(model) if model.kind() != ModelKind::Classic => {
+            let schema = model.schema().unwrap_or_default();
+            let Some(field) = schema.ordered().into_iter().find(|field| field.kind == FieldKind::Dropzone).cloned() else {
+                return no_reference(app);
+            };
+            (field.name.clone(), field.takes_several(), field.label().to_owned())
+        }
+        Some(model) if !model.capabilities.img2img => return no_reference(app),
+        _ => ("img2img".to_owned(), false, "Start image".to_owned()),
+    };
+    if app.run(c::DRAFT_SET_IMAGE, json!({"slot": slot, "image": image, "append": append})).is_some() {
+        app.toast(NoticeKind::Success, "Reference set", format!("Create uses this picture ({label})."));
+    }
+}
+
+fn no_reference(app: &mut App) {
+    let title = app.session.draft_model().map(|model| model.title.clone()).unwrap_or_default();
+    app.toast(
+        NoticeKind::Info,
+        "This model takes no picture",
+        format!("{title} works from the prompt only. Choose another model on the Create page, then use the picture as reference."),
+    );
+}
+
+/// What `action` costs on `items`, for the actions that are paid.
+pub fn price(app: &mut App, action: Action, items: &[Item]) -> Option<String> {
+    let kind = match action {
+        Action::Upscale => ToolKind::Upscale,
+        Action::RemoveBackground => ToolKind::RemoveBackground,
+        Action::Variations => {
+            let [Item::Local(image)] = items else { return None };
+            // Not a paid start: with `estimate` nothing is queued.
+            let plan = app.session.execute(c::GENERATE_VARIATIONS, &json!({"id": image.id.0, "count": 4, "estimate": true})).ok()?;
+            return serde_json::from_value::<superimage_core::Estimate>(plan["estimate"].clone()).ok().map(|estimate| estimate.describe());
+        }
+        _ => return None,
+    };
+    Some(superimage_core::cost::tool(kind).describe())
+}
+
 /// "Use its settings": a library picture loads everything it was made with; a cloud picture
-/// brings what the gallery knows (prompt, size, seed).
+/// brings what the gallery knows (model, prompt, size, seed, steps, guidance).
 fn use_values(app: &mut App, item: &Item) {
     let done = match item {
         Item::Local(image) => app.run(c::DRAFT_FROM_IMAGE, json!({"id": image.id.0})).is_some(),
@@ -237,6 +287,15 @@ fn use_values(app: &mut App, item: &Item) {
             let mut values = json!({"prompt": image.prompt, "negativePrompt": image.negative_prompt, "width": image.width, "height": image.height});
             if let Some(seed) = image.seed {
                 values["seed"] = json!(seed);
+            }
+            if app.session.catalog().find(&image.model).is_some() {
+                values["model"] = json!(image.model);
+            }
+            if let Some(steps) = image.steps {
+                values["steps"] = json!(steps.round() as u32);
+            }
+            if let Some(guidance) = image.guidance {
+                values["guidance"] = json!(guidance);
             }
             app.run(c::DRAFT_SET, values).is_some()
         }
@@ -481,7 +540,14 @@ pub fn menu(app: &mut App, ui: &mut Ui, items: &[Item], order: &[Key]) {
                 ui.menu_button("Save to", |ui| save_menu(app, ui, items));
                 continue;
             }
-            let response = ui.add_enabled(allowed.is_ok(), egui::Button::new(action.label()));
+            let mut button = egui::Button::new(action.label());
+            // Money is explicit: a paid action says what it costs before the click.
+            if allowed.is_ok()
+                && let Some(price) = price(app, action, items)
+            {
+                button = button.shortcut_text(price);
+            }
+            let response = ui.add_enabled(allowed.is_ok(), button);
             let response = match allowed {
                 Ok(()) => response.on_hover_text(action.help()),
                 Err(reason) => response.on_disabled_hover_text(reason),

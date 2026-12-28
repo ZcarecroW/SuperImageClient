@@ -25,7 +25,7 @@ use serde_json::json;
 use superimage_core::first_seen::Seen;
 use superimage_core::library::ModelNote;
 use superimage_core::remote::{Capabilities, Character, FieldKind, Lora, Model, ModelKind, SchemaField};
-use superimage_core::{ClaudeTask, Cost, RemoteId, now_millis};
+use superimage_core::{ClaudeTask, RemoteId, now_millis};
 use superimage_engine::commands as c;
 use superimage_engine::{NoticeKind, TaskKind};
 
@@ -233,7 +233,7 @@ pub struct ModelsPage {
     chosen: Vec<RemoteId>,
     showcase_prompt: String,
     /// The showcase's price and what it was computed from (models, prompt, form, catalog).
-    showcase_price: Option<(ShowcaseKey, Option<Cost>)>,
+    showcase_price: Option<(ShowcaseKey, Option<Result<String, String>>)>,
     /// The "which model?" box is open.
     advisor: bool,
     goal: String,
@@ -729,18 +729,20 @@ fn block(t: &Tokens) -> Frame {
 }
 
 /// The price of the showcase as the engine would queue it (the form's size where a model offers
-/// it), cached per choice, prompt and form revision. `None`: nothing to price yet.
-fn showcase_cost(app: &mut App, page: &mut ModelsPage, prompt: &str) -> Option<Cost> {
+/// it), or why it has none, cached per choice, prompt and form revision. `None`: nothing to price
+/// yet.
+fn showcase_cost(app: &mut App, page: &mut ModelsPage, prompt: &str) -> Option<Result<String, String>> {
     let key = (page.chosen.clone(), prompt.to_owned(), app.session.revision(), app.session.catalog().fetched_at);
     if page.showcase_price.as_ref().is_none_or(|(computed, _)| *computed != key) {
-        let price = (!page.chosen.is_empty() && !prompt.is_empty())
-            .then(|| app.session.execute(c::GENERATE_SHOWCASE, &json!({"models": page.chosen, "prompt": prompt, "estimate": true})).ok())
-            .flatten()
-            .and_then(|plan| serde_json::from_value::<superimage_core::Estimate>(plan["estimate"].clone()).ok())
-            .map(|estimate| estimate.cost);
+        let price = (!page.chosen.is_empty() && !prompt.is_empty()).then(|| {
+            let plan = app.session.execute(c::GENERATE_SHOWCASE, &json!({"models": page.chosen, "prompt": prompt, "estimate": true}));
+            let plan = plan.map_err(|error| error.to_string())?;
+            let estimate = serde_json::from_value::<superimage_core::Estimate>(plan["estimate"].clone()).map_err(|error| error.to_string())?;
+            Ok(estimate.describe())
+        });
         page.showcase_price = Some((key, price));
     }
-    page.showcase_price.as_ref().and_then(|(_, price)| *price)
+    page.showcase_price.as_ref().and_then(|(_, price)| price.clone())
 }
 
 fn showcase_bar(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens) {
@@ -759,9 +761,13 @@ fn showcase_bar(app: &mut App, page: &mut ModelsPage, ui: &mut Ui, t: &Tokens) {
             widgets::info(ui, "The prompt every model gets. Empty: the prompt of the Create form.");
             let prompt = if page.showcase_prompt.trim().is_empty() { form_prompt.clone() } else { page.showcase_prompt.trim().to_owned() };
             let count = page.chosen.len();
-            let price = showcase_cost(app, page, &prompt).map_or_else(|| "price after a prompt".to_owned(), |cost| cost.describe());
+            let (price, problem) = match showcase_cost(app, page, &prompt) {
+                Some(Ok(cost)) => (cost, None),
+                Some(Err(problem)) => ("cannot be made".to_owned(), Some(problem)),
+                None => ("price after a prompt".to_owned(), None),
+            };
             widgets::mono(ui, format!("{count} model{} · {price}", if count == 1 { "" } else { "s" }))
-                .on_hover_text("The price of exactly these pictures. The app asks before spending above your limit.");
+                .on_hover_text(problem.as_deref().unwrap_or("The price of exactly these pictures. The app asks before spending above your limit."));
             let why = if count == 0 {
                 Some("Tick at least one model.")
             } else if prompt.is_empty() {
@@ -1474,7 +1480,7 @@ fn field_type(field: &SchemaField) -> &'static str {
         FieldKind::Dropdown => "one choice",
         FieldKind::MultiSelect => "several choices",
         FieldKind::Dropzone => {
-            if field.multiple || field.max_files.is_some_and(|max| max > 1) {
+            if field.takes_several() {
                 "images"
             } else {
                 "image"

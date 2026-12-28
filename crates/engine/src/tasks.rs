@@ -53,8 +53,10 @@ pub(crate) enum TaskOutput {
     ModelReloaded(Box<Model>),
     Folders(Vec<Folder>),
     /// Pictures moved between folders, and those folders asked for again (their counts).
+    /// `library`: the library notes the new folder of its copies.
     Moved {
         moved: usize,
+        library: bool,
         folders: Vec<Folder>,
     },
     CloudImages {
@@ -68,9 +70,13 @@ pub(crate) enum TaskOutput {
         videos: bool,
         errors: Vec<String>,
     },
-    /// Image to prompt.
+    /// Image to prompt: what it says about which image, who paid what, and what is left.
     Described {
+        about: String,
+        profile: String,
         text: String,
+        credits: f64,
+        credits_left: Option<f64>,
     },
     Ideas(Vec<PromptIdea>),
     Rewrite(Rewrite),

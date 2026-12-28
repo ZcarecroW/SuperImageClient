@@ -782,3 +782,4 @@ Run calls on a worker thread (each call blocks for seconds), never on the UI thr
 - Job Object based cleanup; non-Windows process-group kill (the module's non-Windows path kills only the direct child).
 
 Verified on 2026-12-01 with Claude Code 2.1.332 on Windows 11 (claude.ai subscription login), Rust 1.100.1, serde_json 1.0.154.
+Checked again on 2026-12-28 with Claude Code 2.1.358: every option used here is still in `--help`, except `--system-prompt-file` (accepted, not listed).

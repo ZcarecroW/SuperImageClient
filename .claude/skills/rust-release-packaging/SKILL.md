@@ -5,6 +5,10 @@ description: Package and release a Rust desktop app (egui/eframe or any GUI + CL
 
 # Rust desktop release packaging (Dec 2026)
 
+**Checked 2026-12-28:** CI and releases build with Rust 1.101.0; every action pin below is still the newest; WiX stays on 5.0.2
+(6 and 7 need the maintenance-fee agreement). When no macOS runner is free, `gh run rerun <id> --failed` finishes a release;
+`gh release download` can hang for ever, `curl -C - --speed-limit 1000 --speed-time 15` does not.
+
 Templates in `templates/` (written for SuperImage Studio: binaries `superimage` + `superimage-cli`, app id `io.github.zcarecrow.superimage`; rename those strings, regenerate the WiX GUIDs, keep the structure). `scripts/png2ico.py` packs PNGs into a multi-size `.ico` with the Python standard library.
 
 ```text

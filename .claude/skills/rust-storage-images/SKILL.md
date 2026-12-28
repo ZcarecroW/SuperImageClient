@@ -5,6 +5,11 @@ description: Use when writing or reviewing Rust code that keeps a local image li
 
 # Local image library storage in Rust: rusqlite 0.43, image 0.25, PNG text chunks, zip 9
 
+**In use since 2026-12-28: rusqlite 0.44.0** (SQLite 3.55.0; features `bundled`, `functions`) **and zip 9.10.1.** Only one
+source change was needed: `ZipFile::name()` returns a `Result` now (names that are not UTF-8). Spending per local day uses a
+registered SQL function (`local_day` in `crates/library/src/notes.rs`), because one UTC offset for all rows is wrong on the
+other side of a clock change.
+
 Everything below was compiled, run and checked with `cargo clippy --all-targets -- -D warnings`
 (no warnings). The API facts come from the crates' own source in `~/.cargo/registry/src`, and
 the "changed since" notes come from diffing against downloaded rusqlite 0.29.0 / 0.32.1,

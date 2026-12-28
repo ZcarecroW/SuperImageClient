@@ -126,6 +126,7 @@ fn select(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
     let p = Params::new(LIBRARY_SELECT, params);
     let ids: Vec<ImageId> = match p.get("ids") {
         None => Vec::new(),
+        Some(Value::Array(none)) if none.is_empty() => Vec::new(),
         Some(_) => p.images("ids", session)?,
     };
     let focus = match p.get("focus") {
@@ -215,11 +216,21 @@ fn delete(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
     let ids = p.images("ids", session)?;
     let keep_files = p.bool_or("keepFiles", false)?;
     let cloud = p.bool_or("cloud", false)?;
-    let remote: Vec<_> = if cloud {
-        session.library().get_many(&ids).map_err(failed)?.into_iter().filter_map(|image| image.remote_id.map(|remote| (remote, image.kind))).collect()
-    } else {
-        Vec::new()
-    };
+    // Only the account in use can delete in the cloud: for another one's pictures Supermachine
+    // answers that they are not there.
+    let mut others = 0;
+    let mut remote = Vec::new();
+    if cloud {
+        let account = session.active_profile_id();
+        for image in session.library().get_many(&ids).map_err(failed)? {
+            let Some(id) = image.remote_id else { continue };
+            if image.profile_id.is_empty() || image.profile_id == account {
+                remote.push((id, image.kind));
+            } else {
+                others += 1;
+            }
+        }
+    }
     // Files go to the recycle bin, never away for good: the entries go at once, the files on a
     // background thread (the system's recycle bin is slow on Windows).
     let deleted = if keep_files {
@@ -247,6 +258,12 @@ fn delete(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
         session.selection.focus = None;
     }
     session.library_changed();
+    if others > 0 {
+        session.notice(crate::Notice::error(
+            "Not deleted from the cloud",
+            format!("{others} picture(s) belong to another account. Switch to it (Settings → Accounts) and delete them in its cloud gallery."),
+        ));
+    }
     if !remote.is_empty() {
         let api = session.services.api.clone();
         session.start_task(TaskKind::Cloud, "Deleting from the cloud gallery", move |cancel| {
@@ -275,7 +292,7 @@ fn delete(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
             }
         });
     }
-    Ok(json!({ "deleted": deleted }))
+    Ok(json!({ "deleted": deleted, "notDeletedInCloud": others }))
 }
 
 fn import(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
@@ -340,6 +357,11 @@ pub(crate) fn summarize(errors: &[String]) -> String {
 
 /// Puts `folder` first in Settings → Export's recent folders.
 pub(crate) fn remember_folder(session: &mut Session, folder: &std::path::Path) {
+    // Not the app's own (pictures fetched for the clipboard wait in its cache): what is saved
+    // there goes when the cache does.
+    if folder.starts_with(&session.services.data_dir) {
+        return;
+    }
     let mut settings = session.settings.clone();
     if settings.export.remember_folder(&folder.to_string_lossy()) {
         session.set_settings(settings);
