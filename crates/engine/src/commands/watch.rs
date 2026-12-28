@@ -73,7 +73,9 @@ fn update(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
     let p = Params::new(WATCH_UPDATE, params);
     let id = p.str("id")?;
     let mut all = session.settings.clone();
-    let own = session.own_folders();
+    // Only a new place is held against the app's own folders: one that is watched already can be
+    // changed and switched off wherever it is.
+    let own = if p.get("path").is_some() { session.own_folders() } else { Vec::new() };
     let others: Vec<WatchFolder> = all.watch_folders.iter().filter(|folder| folder.id != id).cloned().collect();
     let Some(folder) = all.watch_folders.iter_mut().find(|folder| folder.id == id) else {
         return Err(CommandError::NotFound(format!("There is no watch folder \"{id}\".")));
@@ -227,6 +229,25 @@ fn watched_by(folder: &WatchFolder, dir: &Path) -> bool {
     let excluded = crate::watch::inside(dir, &root.join(WatchFolder::PROCESSED))
         || (!folder.output_folder.trim().is_empty() && crate::watch::inside(dir, Path::new(folder.output_folder.trim())));
     !excluded && if folder.subfolders { crate::watch::inside(dir, root) } else { same(dir, root) }
+}
+
+/// A picture has another name now: the job that waits for it, or will move it away, follows.
+pub(crate) fn watch_renamed(session: &mut Session, from: &Path, to: &Path) {
+    let (from, to) = (from.to_string_lossy(), to.to_string_lossy());
+    let mut queue = session.shared.queue();
+    let mut found = false;
+    for job in queue.jobs.iter_mut().filter(|job| !job.state.is_finished()) {
+        let source = job.params.get_mut(PARAM).and_then(|delivery| delivery.get_mut("source"));
+        let Some(source) = source.filter(|source| source.as_str() == Some(&*from)) else { continue };
+        *source = Value::from(&*to);
+        if let superimage_core::JobRequest::Tool { image: ImageRef::File(path), .. } = &mut job.request
+            && *path == from
+        {
+            *path = to.to_string();
+        }
+        found = true;
+    }
+    queue.dirty |= found;
 }
 
 /// A picture appeared in a watch folder: queue its tool (the budget limits apply; nothing asks).

@@ -26,8 +26,8 @@ pub use generate::*;
 pub use library::*;
 pub use models::*;
 pub use queue::{DRAFT_FROM_JOB, QUEUE_GET, QUEUE_RUN_AGAIN};
-pub(crate) use watch::watch_found;
 pub use watch::{WATCH_ADD, WATCH_LIST, WATCH_REMOVE, WATCH_RESCAN, WATCH_UPDATE};
+pub(crate) use watch::{watch_found, watch_renamed};
 
 use crate::tasks::{TaskId, TaskKind, TaskOutput};
 use crate::{CommandError, Session};

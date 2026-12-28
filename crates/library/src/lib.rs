@@ -40,6 +40,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 pub use disk_cache::{CacheUsage, DiskCache};
+pub use files::OWN_FOLDERS;
 use rusqlite::Connection;
 pub use saving::{SaveError, SaveReport, SaveSource, create_unique, local_date_time, name_fields, save_file};
 use superimage_core::LibraryImage;

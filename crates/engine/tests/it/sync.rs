@@ -427,12 +427,45 @@ fn copies_do_not_go_where_a_watch_folder_would_process_them() {
     session.execute(c::WATCH_ADD, &json!({"path": watched.to_string_lossy(), "tool": "removeBackground"})).unwrap();
     let refused = session.execute(s::SYNC_ADD, &json!({"target": "folder", "path": watched, "auto": false})).unwrap_err();
     assert!(refused.to_string().contains("watch folder"), "{refused}");
-    // The other way round: the library's own folder and a synced folder are not watched.
+    // The other way round: where the library or the sync writes nothing is watched; an inbox beside
+    // the library's own folders is fine.
     let synced = fixture.dir.join("synced");
-    add(session, json!({"target": "folder", "path": synced, "auto": false}));
-    std::fs::create_dir_all(&synced).unwrap();
-    for own in [synced, session.library().root().to_path_buf(), fixture.dir.clone()] {
-        let refused = session.execute(c::WATCH_ADD, &json!({"path": own.to_string_lossy(), "tool": "removeBackground"}));
-        assert_eq!(refused.is_err(), own != fixture.dir, "{}: {refused:?}", own.display());
+    let connection = add(session, json!({"target": "folder", "path": synced, "auto": false}));
+    let library = session.library().root().to_path_buf();
+    for (folder, fine) in
+        [(synced.clone(), false), (library.join("images").join("2026"), false), (library.join("Inbox"), true), (fixture.dir.clone(), true)]
+    {
+        std::fs::create_dir_all(&folder).unwrap();
+        let answer = session.execute(c::WATCH_ADD, &json!({"path": folder.to_string_lossy(), "tool": "removeBackground"}));
+        assert_eq!(answer.is_ok(), fine, "{}: {answer:?}", folder.display());
     }
+    // What is set up like that already (earlier versions allowed it) can still be changed.
+    let folder =
+        superimage_core::settings::WatchFolder { id: "old".into(), path: synced.join("Scans").to_string_lossy().into_owned(), ..Default::default() };
+    session.execute(c::SETTINGS_UPDATE, &json!({"patch": {"watchFolders": [folder]}})).unwrap();
+    session.execute(s::SYNC_UPDATE, &json!({"id": connection, "auto": true})).unwrap();
+    session.execute(c::WATCH_UPDATE, &json!({"id": "old", "template": "{name}"})).unwrap();
+}
+
+#[test]
+fn a_mirror_run_does_not_ask_on_and_on_when_supermachine_stops_answering() {
+    let mut fixture = fixture();
+    let trips = folder(&fixture.api, "Trips");
+    let ids: Vec<RemoteId> =
+        ["a parrot", "a mountain", "a harbour", "a ferry"].iter().map(|prompt| fixture.api.seed_image(Some(&trips), prompt)).collect();
+    let target = out(&fixture, "mirror");
+    let id = add(&mut fixture.session, json!({"target": "folder", "path": target, "deletions": "mirror", "auto": false}));
+    sync(&mut fixture.session, &id);
+    for gone in &ids[..3] {
+        fixture.api.delete_image(gone).unwrap();
+    }
+    fixture.api.fail_lookups(Some(superimage_api::ApiError::NoAnswer("the answer took too long".into())));
+    let before = fixture.api.calls().iter().filter(|(kind, _)| kind == "image").count();
+    let held = sync(&mut fixture.session, &id);
+    let asked = fixture.api.calls().iter().filter(|(kind, _)| kind == "image").count() - before;
+    assert_eq!((asked, report(&held).held, files(&target).len()), (1, 3, 4), "asked once, all three wait, no copy is lost: {held:?}");
+    fixture.api.fail_lookups(None);
+    fixture.session.library().set_recycle_dir(Some(out(&fixture, "recycle-bin")));
+    sync(&mut fixture.session, &id);
+    assert_eq!(files(&target).len(), 1, "the next run asks again");
 }

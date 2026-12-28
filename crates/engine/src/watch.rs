@@ -129,6 +129,20 @@ impl Delivery {
         }
     }
 
+    /// Whether the original was written in the last `within`: the watcher may not have said yet that
+    /// there is a newer picture.
+    pub fn source_is_fresh(&self, within: Duration) -> bool {
+        stamp_of(Path::new(&self.source)).is_some_and(|now| {
+            let latest = now.modified_ms().max(now.born());
+            now_millis() - latest < i64::try_from(within.as_millis()).unwrap_or(i64::MAX)
+        })
+    }
+
+    /// The original as it is now becomes this job's picture.
+    pub fn restamp(&mut self) {
+        self.stamp = stamp_of(Path::new(&self.source)).map(|now| (now.length, now.modified_ms()));
+    }
+
     /// The delivery of a watch folder job, if it is one.
     pub fn of(job: &Job) -> Option<Self> {
         job.params.get(PARAM).and_then(|value| serde_json::from_value(value.clone()).ok())
@@ -200,8 +214,28 @@ pub(crate) fn move_to_processed(root: &Path, source: &Path) -> io::Result<PathBu
 /// What the watcher found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Found {
-    Image { folder: String, path: PathBuf, stamp: (u64, i64) },
-    Problem { folder: String, message: String },
+    Image {
+        folder: String,
+        path: PathBuf,
+        stamp: (u64, i64),
+    },
+    /// A picture that was reported before has another name now: its job may still wait.
+    Renamed {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Problem {
+        folder: String,
+        message: String,
+    },
+}
+
+/// Whether a picture was dealt with before.
+enum Known {
+    No,
+    Yes,
+    /// Under this name, which it does not have any more.
+    As(PathBuf),
 }
 
 /// What tells one state of a file from another. The created time makes a picture new again that was
@@ -254,20 +288,24 @@ pub(crate) struct Spec {
     pub subfolders: bool,
     pub poll: Option<Duration>,
     pub output: Option<PathBuf>,
-    /// Where the app itself puts pictures: the library and the folders of the cloud sync.
+    /// Where the app itself puts pictures: the library's files and the folders of the cloud sync.
     pub own: Vec<PathBuf>,
     pub added_at: i64,
 }
 
 impl Spec {
     fn of(folder: &WatchFolder, own: &[PathBuf]) -> Self {
+        let root = PathBuf::from(folder.path.trim());
+        // A folder the user watches inside a synced one stays watched (earlier versions allowed it):
+        // the sync writes into subfolders named after the cloud's folders, not into this one.
+        let own = own.iter().filter(|dir| !inside(&root, dir) || inside(dir, &root)).cloned().collect();
         Self {
             id: folder.id.clone(),
-            root: PathBuf::from(folder.path.trim()),
+            root,
             subfolders: folder.subfolders,
             poll: folder.poll.then(|| Duration::from_secs(u64::from(folder.poll_interval()))),
             output: (!folder.output_folder.trim().is_empty()).then(|| PathBuf::from(folder.output_folder.trim())),
-            own: own.to_vec(),
+            own,
             added_at: folder.added_at,
         }
     }
@@ -310,14 +348,37 @@ struct Folder {
     /// Folders the last listing could not read (a network drive's hiccup): what was seen there
     /// stays seen, or every picture in them would count as new, and be paid for again.
     unread: Vec<PathBuf>,
+    /// Pictures found under another name since the last report: old and new name.
+    renamed: Vec<(PathBuf, PathBuf)>,
 }
 
 impl Folder {
     /// Whether the picture with this stamp is one that was dealt with: under this name, or under
     /// another one it does not have any more.
-    fn knows(&self, path: &Path, stamp: &Stamp) -> bool {
-        self.seen.get(path) == Some(stamp)
-            || (stamp.created.is_some() && self.seen.iter().any(|(known, seen)| seen == stamp && !same_path(known, path) && !known.exists()))
+    fn knows(&self, path: &Path, stamp: &Stamp) -> Known {
+        if self.seen.get(path) == Some(stamp) {
+            return Known::Yes;
+        }
+        if stamp.created.is_none() {
+            return Known::No;
+        }
+        let before = self.seen.iter().find(|(known, seen)| *seen == stamp && !same_path(known, path) && !known.exists());
+        before.map_or(Known::No, |(known, _)| Known::As(known.clone()))
+    }
+
+    /// Takes a picture that was dealt with as seen; returns whether it is one. A new name is noted:
+    /// the picture's job may still wait under the old one.
+    fn recognises(&mut self, path: &Path, stamp: Stamp) -> bool {
+        match self.knows(path, &stamp) {
+            Known::No => return false,
+            Known::Yes => {}
+            Known::As(before) => {
+                self.seen.remove(&before);
+                self.renamed.push((before, path.to_path_buf()));
+            }
+        }
+        self.seen.insert(path.to_path_buf(), stamp);
+        true
     }
 
     /// Forgets pictures that are gone once there are very many.
@@ -377,6 +438,7 @@ impl Core {
                         problem: None,
                         last_listed: None,
                         unread: Vec::new(),
+                        renamed: Vec::new(),
                     };
                     self.folders.insert(spec.id.clone(), folder);
                     started.push(spec);
@@ -419,7 +481,10 @@ impl Core {
                 continue;
             }
             let old = stamp.born() < folder.cutoff && (first || folder.unread.iter().any(|dir| inside(&path, dir)));
-            if old || folder.knows(&path, &stamp) {
+            if folder.recognises(&path, stamp) {
+                continue;
+            }
+            if old {
                 folder.seen.insert(path, stamp);
                 continue;
             }
@@ -456,10 +521,10 @@ impl Core {
                 // not answer once, and as new when it does again.
                 folder.pending.remove(path);
             }
-            for path in appeared.into_iter().filter(|path| folder.spec.wants(path)) {
+            let appeared: Vec<&PathBuf> = appeared.into_iter().filter(|path| folder.spec.wants(path)).collect();
+            for path in appeared {
                 let Some(stamp) = stamp_of(path) else { continue };
-                if folder.knows(path, &stamp) {
-                    folder.seen.insert(path.clone(), stamp);
+                if folder.recognises(path, stamp) {
                     continue;
                 }
                 folder.pending.entry(path.clone()).or_insert(Pending::new(stamp, now));
@@ -472,6 +537,7 @@ impl Core {
     pub fn check(&mut self, now: Instant) -> Vec<Found> {
         let mut found = Vec::new();
         for (id, folder) in &mut self.folders {
+            found.extend(folder.renamed.drain(..).map(|(from, to)| Found::Renamed { from, to }));
             let mut done: Vec<(PathBuf, Option<Stamp>, Option<String>)> = Vec::new();
             for (path, pending) in &mut folder.pending {
                 let Some(stamp) = stamp_of(path) else {
@@ -813,6 +879,7 @@ impl Drop for Watcher {
 fn emit(events: &Sender<Event>, found: Found) {
     let event = match found {
         Found::Image { folder, path, stamp } => Event::WatchFound { folder, path, stamp },
+        Found::Renamed { from, to } => Event::WatchRenamed { from, to },
         Found::Problem { message, .. } => Event::Notice(Notice::error("Watch folder", message)),
     };
     let _ = events.send(event);

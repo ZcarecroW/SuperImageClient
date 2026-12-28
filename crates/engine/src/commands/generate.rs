@@ -245,7 +245,7 @@ fn request_draft(session: &Session, p: &Params<'_>) -> Result<(Draft, Option<Str
     }
     if let Some(Value::Object(inputs)) = p.get("inputs") {
         for (name, value) in inputs {
-            draft.gem_values.insert(name.clone(), value.clone());
+            draft.gem_values.insert(name.clone(), checked_input(&model, name, value)?);
         }
     }
     // Keep only what the model can do (an agent may pass more than it supports).
@@ -261,7 +261,50 @@ fn request_draft(session: &Session, p: &Params<'_>) -> Result<(Draft, Option<Str
     draft.character = character.filter(|_| caps.character);
     draft.img2img = img2img.filter(|_| caps.img2img);
     draft.controlnet = controlnet.filter(|_| caps.controlnet);
+    if draft.seed.is_some() {
+        let seed = draft.seed;
+        planning::set_form_seed(&mut draft, Some(&model), seed);
+    }
     Ok((draft, p.opt_str("title")?))
+}
+
+/// One value of `inputs` as the form keeps it. A value the model does not take is refused: the form
+/// would put its default there without a word, and the wrong thing would be made and paid for.
+fn checked_input(model: &superimage_core::Model, name: &str, value: &Value) -> Result<Value, CommandError> {
+    let schema = model.schema().unwrap_or_default();
+    let Some(field) = schema.field(name) else {
+        let names: Vec<&str> = schema.inputs.iter().map(|field| field.name.as_str()).collect();
+        let has = if names.is_empty() { "it takes none".to_owned() } else { format!("it has {}", names.join(", ")) };
+        return Err(CommandError::Failed(format!("{} has no input \"{name}\"; {has}.", model.title)));
+    };
+    if value.is_null() {
+        return Ok(Value::Null);
+    }
+    let value = if field.kind == superimage_core::remote::FieldKind::Dropzone { picture_input(value) } else { value.clone() };
+    if field.accepts(&value) {
+        Ok(value)
+    } else {
+        Err(CommandError::Failed(format!("{}: the input \"{name}\" takes {}.", model.title, field.expected())))
+    }
+}
+
+/// A picture for a form field, from a library id, `"#3"` or an https URL. A bare file name is not
+/// taken for one: files are named as `{"from": "file", "value": …}`, which is what is checked when
+/// an agent asks.
+fn picture_input(value: &Value) -> Value {
+    let picture = |value: &Value| {
+        let id = value.as_i64().or_else(|| value.as_str().and_then(|text| text.trim().strip_prefix('#')?.parse().ok()));
+        let image = match (id, value.as_str().map(str::trim)) {
+            (Some(id), _) => ImageRef::Library(superimage_core::ImageId(id)),
+            (None, Some(url)) if url.starts_with("https://") => ImageRef::Url(url.to_owned()),
+            _ => return value.clone(),
+        };
+        serde_json::to_value(image).unwrap_or(Value::Null)
+    };
+    match value {
+        Value::Array(list) => Value::Array(list.iter().map(picture).collect()),
+        one => picture(one),
+    }
 }
 
 fn request_plan(session: &mut Session, params: &Value, command: &'static str) -> Result<Plan, CommandError> {
@@ -271,6 +314,12 @@ fn request_plan(session: &mut Session, params: &Value, command: &'static str) ->
     let profile = session.active_profile_id();
     let context = PlanContext { catalog: &session.catalog, wildcards: &session.workspace().wildcards, profile_id: &profile, seed };
     let mut plan = planning::plan(&draft, &context).map_err(|error| CommandError::Failed(error.to_string()))?;
+    if draft.seed.is_some()
+        && let Some(model) = session.catalog.find(&p.str("model")?)
+        && planning::form_seed(&draft, model).is_none()
+    {
+        plan.warnings.push(format!("{} takes no seed: the result is random.", model.title));
+    }
     if let Some(title) = title {
         for job in &mut plan.jobs {
             if let Some(params) = job.params.as_object_mut() {
@@ -542,9 +591,11 @@ fn pause(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
 }
 
 fn resume(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
+    session.refresh_settings();
     {
+        // Paused until the limits were looked at, or the runner takes one that does not fit.
         let mut queue = session.shared.queue();
-        queue.paused = false;
+        queue.paused = true;
         for job in &mut queue.jobs {
             if matches!(job.state, JobState::Held { .. }) {
                 job.state = JobState::Queued;
@@ -552,8 +603,8 @@ fn resume(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
         }
         queue.dirty = true;
     }
-    session.refresh_settings();
     session.hold_over_limits();
+    session.shared.queue().paused = false;
     session.shared.wake();
     Ok(Value::Null)
 }

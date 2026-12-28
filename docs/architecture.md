@@ -58,8 +58,9 @@ commands that every front end uses.
   seed, cells adapted to each model's sizes), showcase, variations, storyboard shots.
 - **Costs** are computed locally from the catalog (`core::cost`); `generate::guard` checks the
   balance, the budgets and the confirmation threshold before anything is queued. A price that is
-  only known from below ("from 16 gems") is held against the limits at its highest and booked as
-  what left the balance. Queued jobs that a lowered limit no longer covers go on hold. What
+  only known from below ("from 16 gems") asks first when its highest passes the threshold (an
+  agent's `max_cost` and run limits take the highest too); the user's limits count the least it
+  costs before it is sent and what really left the balance afterwards. Queued jobs that a lowered limit no longer covers go on hold. What
   Supermachine refunds (failed pictures) is booked back.
 - **Cloud sync** (`engine/src/sync.rs`): one way, listing folder by folder. Pictures a running job
   waits for are left to it, a copy is recycled only after Supermachine was asked for its picture,

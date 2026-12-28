@@ -24,12 +24,29 @@ struct Fixture {
     session: Session,
     api: Arc<MockApi>,
     claude: Arc<MockClaude>,
-    dir: PathBuf,
+    dir: Dir,
 }
 
-impl Drop for Fixture {
+/// The test's folder, removed at its end: the last field of [`Fixture`], so the session has closed
+/// its files by then (Windows keeps a folder with open files).
+struct Dir(PathBuf);
+
+impl std::ops::Deref for Dir {
+    type Target = PathBuf;
+    fn deref(&self) -> &PathBuf {
+        &self.0
+    }
+}
+
+impl Drop for Dir {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // A thread that is just ending may still have a file open.
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&self.0).is_ok() || !self.0.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -67,7 +84,7 @@ fn fixture() -> Fixture {
     let mut session = Session::open(services(&dir, api.clone(), claude.clone()));
     session.execute(c::PROFILE_ADD, &json!({"name": "Test", "key": "sk-test-123456"})).unwrap();
     settle(&mut session);
-    Fixture { session, api, claude, dir }
+    Fixture { session, api, claude, dir: Dir(dir) }
 }
 
 /// Pumps until no background task is running.
@@ -1234,7 +1251,7 @@ fn an_export_that_fails_leaves_the_older_file_as_it_was() {
     let outcome = session.wait_task(superimage_engine::TaskId(answer["task"].as_u64().unwrap()), Duration::from_secs(5)).unwrap();
     assert!(outcome.is_err(), "there is no such picture: {outcome:?}");
     assert_eq!(std::fs::read(&target).unwrap(), b"an older export");
-    let names: Vec<_> = std::fs::read_dir(&fixture.dir).unwrap().flatten().map(|entry| entry.file_name()).collect();
+    let names: Vec<_> = std::fs::read_dir(&*fixture.dir).unwrap().flatten().map(|entry| entry.file_name()).collect();
     assert!(!names.iter().any(|name| name.to_string_lossy().ends_with(".part")), "{names:?}");
 }
 
@@ -1288,4 +1305,67 @@ fn several_requests_are_priced_and_queued_together_or_not_at_all() {
     session.execute(c::SETTINGS_UPDATE, &json!({"patch": {"budget": {"dailyCredits": 6}}})).unwrap();
     session.execute(c::GENERATE_REQUESTS, &json!({"requests": list, "confirm": true})).unwrap();
     assert_eq!(session.jobs().len(), 3);
+}
+
+/// A watch folder with one picture whose job waits (the queue is paused).
+fn waiting_watch_job(fixture: &mut Fixture) -> (PathBuf, PathBuf) {
+    let watched = fixture.dir.join("watched");
+    std::fs::create_dir_all(watched.join("sorted")).unwrap();
+    let session = &mut fixture.session;
+    session.execute(c::WATCH_ADD, &json!({"path": watched.to_string_lossy(), "tool": "removeBackground", "subfolders": true})).unwrap();
+    session.execute(c::QUEUE_PAUSE, &Value::Null).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let picture = watched.join("scan.png");
+    std::fs::write(&picture, png()).unwrap();
+    step_until(session, "the picture is found", |session| !session.jobs().is_empty());
+    (watched, picture)
+}
+
+#[test]
+fn a_picture_sorted_away_while_its_job_waits_is_still_processed_once() {
+    let mut fixture = fixture();
+    let (watched, picture) = waiting_watch_job(&mut fixture);
+    let sorted = watched.join("sorted").join("holiday.png");
+    std::fs::rename(&picture, &sorted).unwrap();
+    let session = &mut fixture.session;
+    for _ in 0..6 {
+        session.step_runner();
+        session.pump();
+    }
+    assert_eq!(session.jobs().len(), 1, "it is the same picture");
+    session.execute(c::QUEUE_RESUME, &Value::Null).unwrap();
+    run_queue(session);
+    assert!(matches!(session.jobs()[0].state, JobState::Done { .. }), "{:?}", session.jobs()[0].state);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_picture_replaced_while_the_app_was_closed_is_processed_as_it_is_now() {
+    use std::os::windows::fs::FileTimesExt as _;
+    for just_now in [false, true] {
+        let mut fixture = fixture();
+        let (_, picture) = waiting_watch_job(&mut fixture);
+        // Switched off while it is replaced, as when the app is closed: nobody sees the change.
+        let id = fixture.session.settings().watch_folders[0].id.clone();
+        let session = &mut fixture.session;
+        session.execute(c::WATCH_UPDATE, &json!({"id": id, "enabled": false})).unwrap();
+        session.step_runner();
+        let mut newer = png();
+        newer.extend([0u8; 40]);
+        std::fs::write(&picture, newer).unwrap();
+        if !just_now {
+            let hour_ago = std::time::SystemTime::now() - Duration::from_secs(3600);
+            let times = std::fs::FileTimes::new().set_modified(hour_ago).set_created(hour_ago);
+            std::fs::File::options().write(true).open(&picture).unwrap().set_times(times).unwrap();
+        }
+        session.execute(c::QUEUE_RESUME, &Value::Null).unwrap();
+        for _ in 0..8 {
+            session.step_runner();
+            session.pump();
+        }
+        let state = session.jobs()[0].state.clone();
+        // Just written, it waits: the watcher may still report it as a new picture.
+        let expected = if just_now { state == JobState::Queued } else { matches!(state, JobState::Done { .. }) };
+        assert!(expected, "written just now: {just_now}, {state:?}");
+    }
 }

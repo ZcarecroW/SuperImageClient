@@ -205,10 +205,31 @@ impl SchemaField {
             FieldKind::Text | FieldKind::Textarea => value.is_string(),
             FieldKind::Dropzone => match value {
                 Value::Array(images) => self.takes_several() && self.max_files.is_none_or(|max| images.len() <= max as usize),
-                one => one.is_object(),
+                one => one.is_object() || one.as_str().is_some_and(is_picture_data),
             },
             FieldKind::Dropdown | FieldKind::MultiSelect => false,
             FieldKind::ColorPalette | FieldKind::Unknown => true,
+        }
+    }
+
+    /// What [`SchemaField::accepts`] takes, in words for whoever sent something else.
+    pub fn expected(&self) -> String {
+        if !self.options.is_empty() {
+            let values: Vec<String> =
+                self.options.iter().take(20).map(|option| option.value.as_str().map_or_else(|| option.value.to_string(), str::to_owned)).collect();
+            return format!("one of {}{}", values.join(", "), if self.options.len() > 20 { " …" } else { "" });
+        }
+        match self.kind {
+            FieldKind::Number | FieldKind::Slider => match (self.min, self.max) {
+                (Some(min), Some(max)) => format!("a number from {min} to {max}"),
+                (Some(min), None) => format!("a number of at least {min}"),
+                (None, Some(max)) => format!("a number of at most {max}"),
+                (None, None) => "a number".into(),
+            },
+            FieldKind::Boolean => "true or false".into(),
+            FieldKind::Dropzone if self.takes_several() => "a list of pictures (library ids or https URLs)".into(),
+            FieldKind::Dropzone => "a picture (a library id or an https URL)".into(),
+            _ => "a text".into(),
         }
     }
 
@@ -216,6 +237,12 @@ impl SchemaField {
     pub fn option_for(&self, value: &Value) -> Option<&FieldOption> {
         self.options.iter().find(|option| values_match(&option.value, value))
     }
+}
+
+/// Whether a text is a picture itself (base64, with or without a data URL in front).
+fn is_picture_data(text: &str) -> bool {
+    let data = text.strip_prefix("data:image/").and_then(|rest| rest.split_once(";base64,")).map_or(text, |(_, data)| data);
+    data.len() >= 64 && data.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=' | b'\r' | b'\n'))
 }
 
 /// A form value as a number: a number, or a text that is one (dropdown options come as either).

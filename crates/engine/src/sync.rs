@@ -146,10 +146,6 @@ pub struct SyncStatus {
     /// Unix ms when the last run ended (0: never).
     pub last_run: i64,
     pub last_report: Option<SyncReport>,
-    /// Counts how often what the connection delivered was forgotten (another target, removed): a
-    /// run from before that must not write its record any more.
-    #[serde(skip)]
-    forgotten: u64,
 }
 
 /// What is kept of a connection's last run between starts.
@@ -162,10 +158,16 @@ struct LastRun {
 
 type Statuses = Arc<Mutex<BTreeMap<String, SyncStatus>>>;
 
+/// How often what a connection delivered was forgotten (another target, removed), by connection: a
+/// run from before that must not write its record any more. Held while a record is written or
+/// removed, which can take a moment: the statuses, read by the window in every frame, are apart.
+type Forgotten = Arc<Mutex<BTreeMap<String, u64>>>;
+
 /// The session's sync state: statuses, the run in progress, the schedule.
 #[derive(Default)]
 pub struct SyncState {
     statuses: Statuses,
+    forgotten: Forgotten,
     task: Option<TaskId>,
     /// The profile whose statuses were read from the library.
     loaded_for: Option<String>,
@@ -398,6 +400,7 @@ fn start(session: &mut Session, connections: Vec<SyncConnection>) -> TaskId {
         downloader: Downloader::new(session, &[]),
         template: session.settings.export.name_template.clone(),
         statuses: session.sync.statuses.clone(),
+        forgotten: session.sync.forgotten.clone(),
         shared: session.shared.clone(),
         records: session.services.data_dir.join(RECORDS_DIR),
     };
@@ -459,9 +462,8 @@ fn list(session: &mut Session, _: &Value) -> Result<Value, CommandError> {
     }))
 }
 
-/// Reads the connection fields of `params` into `connection`. `watched`: the watch folders, which
-/// its copies must not land in.
-fn read_fields(command: &'static str, params: &Value, connection: &mut SyncConnection, watched: &[WatchFolder]) -> Result<(), CommandError> {
+/// Reads the connection fields of `params` into `connection`.
+fn read_fields(command: &'static str, params: &Value, connection: &mut SyncConnection) -> Result<(), CommandError> {
     let p = Params::new(command, params);
     let bad = |name: &'static str, expected: &'static str| CommandError::BadParam { command, name, expected };
     if let Some(name) = p.opt_str("name")? {
@@ -487,10 +489,14 @@ fn read_fields(command: &'static str, params: &Value, connection: &mut SyncConne
     if let Some(problem) = connection.problem() {
         return Err(CommandError::Failed(problem.to_owned()));
     }
-    // Its copies would be new pictures there, and what the tool makes of them comes back through
-    // the cloud.
+    Ok(())
+}
+
+/// Refuses a target folder that a watch folder lies in: the copies would be new pictures there, and
+/// what the tool makes of them comes back through the cloud.
+fn check_not_watched(connection: &SyncConnection, watched: &[WatchFolder]) -> Result<(), CommandError> {
     let path = Path::new(connection.path.trim());
-    let watched = watched.iter().find(|folder| crate::watch::inside(Path::new(folder.path.trim()), path));
+    let watched = watched.iter().find(|folder| folder.enabled && crate::watch::inside(Path::new(folder.path.trim()), path));
     match watched.filter(|_| connection.target == SyncTarget::Folder) {
         Some(folder) => {
             Err(CommandError::Failed(format!("{} is a watch folder: every copy would be processed. Choose another folder.", folder.path.trim())))
@@ -505,7 +511,8 @@ fn add(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
         return Err(CommandError::Failed("Add a Supermachine account first (Settings → Accounts).".into()));
     }
     let mut connection = SyncConnection { profile_id: profile, created_at: now_millis(), ..SyncConnection::default() };
-    read_fields(SYNC_ADD, params, &mut connection, &session.settings.watch_folders)?;
+    read_fields(SYNC_ADD, params, &mut connection)?;
+    check_not_watched(&connection, &session.settings.watch_folders)?;
     let taken: HashSet<&str> = session.settings.library.sync_connections.iter().map(|known| known.id.as_str()).collect();
     let mut n = now_millis();
     while taken.contains(format!("sync-{n:x}").as_str()) {
@@ -530,10 +537,11 @@ fn find_connection(session: &Session, command: &'static str, params: &Value) -> 
 fn update(session: &mut Session, params: &Value) -> Result<Value, CommandError> {
     let before = find_connection(session, SYNC_UPDATE, params)?;
     let mut connection = before.clone();
-    read_fields(SYNC_UPDATE, params, &mut connection, &session.settings.watch_folders)?;
+    read_fields(SYNC_UPDATE, params, &mut connection)?;
     // Copies in another place are not this target's: it starts afresh, and a run that still fills
     // the old one stops.
     if connection.target != before.target || connection.path != before.path {
+        check_not_watched(&connection, &session.settings.watch_folders)?;
         if let Some(task) = session.sync_task() {
             session.cancel_task(task);
         }
@@ -564,9 +572,13 @@ fn remove(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
 fn forget(session: &Session, id: &str) {
     let library = &session.services.library;
     // Held until the record is gone, so a run that ends now does not write it again after that.
-    let mut statuses = session.sync.statuses();
-    let status = statuses.entry(id.to_owned()).or_default();
-    *status = SyncStatus { running: status.running, forgotten: status.forgotten + 1, ..SyncStatus::default() };
+    let mut forgotten = session.sync.forgotten.lock().unwrap_or_else(PoisonError::into_inner);
+    *forgotten.entry(id.to_owned()).or_default() += 1;
+    {
+        let mut statuses = session.sync.statuses();
+        let status = statuses.entry(id.to_owned()).or_default();
+        *status = SyncStatus { running: status.running, ..SyncStatus::default() };
+    }
     let file = record_file(&session.services.data_dir.join(RECORDS_DIR), id);
     if let Err(error) = std::fs::remove_file(&file)
         && error.kind() != std::io::ErrorKind::NotFound
@@ -702,6 +714,7 @@ struct Worker {
     downloader: Downloader,
     template: String,
     statuses: Statuses,
+    forgotten: Forgotten,
     /// The queue: pictures its jobs still wait for are theirs to fetch.
     shared: Arc<Shared>,
     /// [`RECORDS_DIR`] below the data folder.
@@ -744,12 +757,12 @@ impl Worker {
         }
     }
 
-    /// `as_of`: [`SyncStatus::forgotten`] when the run began.
+    /// `as_of`: [`Forgotten`] when the run began.
     fn save_manifest(&self, connection: &SyncConnection, manifest: &SyncManifest, as_of: u64) {
         let id = connection.id.as_str();
         // Not while the connection is being reset, and not after.
-        let statuses = self.statuses.lock().unwrap_or_else(PoisonError::into_inner);
-        if statuses.get(id).map_or(0, |status| status.forgotten) != as_of {
+        let forgotten = self.forgotten.lock().unwrap_or_else(PoisonError::into_inner);
+        if forgotten.get(id).copied().unwrap_or(0) != as_of {
             return;
         }
         let saved = serde_json::to_string(manifest).map_err(|error| error.to_string()).and_then(|json| match connection.target {
@@ -802,7 +815,7 @@ impl Worker {
             }
             SyncTarget::Library => None,
         };
-        let as_of = self.statuses.lock().unwrap_or_else(PoisonError::into_inner).get(id).map_or(0, |status| status.forgotten);
+        let as_of = self.forgotten.lock().unwrap_or_else(PoisonError::into_inner).get(id).copied().unwrap_or(0);
         let mut manifest = self.load_manifest(connection)?;
         // 1. The synced folders.
         self.phase(id, "Listing the cloud folders".to_owned(), 0, 0);
@@ -947,7 +960,7 @@ impl Worker {
         let api = self.downloader.api.as_ref();
         let mut sure = Vec::new();
         let mut asked = 0;
-        for remote in gone {
+        for (index, remote) in gone.iter().enumerate() {
             if manifest.items.get(remote).is_none_or(|item| !item.owned) {
                 sure.push(remote.clone());
                 continue;
@@ -966,6 +979,12 @@ impl Worker {
                 }
                 // Still there in a synced folder (the next run finds it), or nobody knows.
                 Some(Ok(_)) => {}
+                // Supermachine does not answer: each further question would wait for minutes.
+                Some(Err(error)) if error.is_outage() => {
+                    let rest = gone[index..].iter().filter(|remote| manifest.items.get(*remote).is_some_and(|item| item.owned));
+                    report.held += rest.count() as u64;
+                    break;
+                }
                 Some(Err(_)) => report.held += 1,
             }
         }

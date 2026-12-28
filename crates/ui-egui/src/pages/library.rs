@@ -2116,7 +2116,8 @@ fn connection_card(app: &mut App, ui: &mut Ui, t: &Tokens, connection: &SyncConn
             if let Some(report) = &status.last_report
                 && report.held > 0
             {
-                line.push_str(&format!(" {} deletions were held back: nothing was listed.", report.held));
+                let wait = widgets::count(report.held, "deletion waits", "deletions wait");
+                line.push_str(&format!(" {wait}: Supermachine did not confirm that the pictures are gone. The next sync asks again."));
             }
             if connection.auto
                 && let Some(next) = app.session.sync_next_run()

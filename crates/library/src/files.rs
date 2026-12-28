@@ -13,6 +13,8 @@ use crate::LibraryError;
 
 /// Where image files go, relative to the library root.
 const IMAGES_DIR: &str = "images";
+/// The folders inside a library folder that the app writes to itself.
+pub const OWN_FOLDERS: [&str; 2] = [IMAGES_DIR, ".superimage"];
 /// Where thumbnails go, relative to the library root.
 const THUMBS_DIR: &str = ".superimage/thumbs";
 

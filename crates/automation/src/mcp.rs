@@ -42,7 +42,8 @@ const MAX_PREVIEWS: usize = 4;
 /// (they use the user's Claude plan) and watch folders (they spend on their own) stay with the
 /// user. Everything else the window can do, agents can do too: local deletions go to the
 /// recycle bin, and deletions from the Supermachine gallery are confirmed in the window.
-const BLOCKED_PREFIXES: &[&str] = &["profile.", "claude.", "watch.add", "watch.update"];
+// `queue.pause` too: an agent could not take it back (resuming sends paid jobs).
+const BLOCKED_PREFIXES: &[&str] = &["profile.", "claude.", "watch.add", "watch.update", "queue.pause"];
 
 /// Settings an agent may not change through `settings.update`: the spending limits and the
 /// confirmation threshold are the user's alone, and so are the accounts, Claude, the watch
@@ -580,7 +581,8 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
                 job.pointer("/state/images").and_then(Value::as_array).map(|ids| ids.iter().filter_map(Value::as_i64).collect()).unwrap_or_default();
             image_ids.extend(images.iter().copied());
             summary.push(
-                json!({"job": job.get("id"), "label": job.get("label"), "state": state, "images": images, "error": job.pointer("/state/error")}),
+                json!({"job": job.get("id"), "label": job.get("label"), "state": state, "images": images, "error": job.pointer("/state/error"),
+                       "reason": job.pointer("/state/reason")}),
             );
         }
         let mut paths = Vec::new();
@@ -595,10 +597,18 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
                 Err(error) => paths.push(json!({"id": id, "error": error.message})),
             }
         }
-        let unfinished = summary.iter().filter(|job| !matches!(job["state"].as_str(), Some("done" | "failed" | "cancelled"))).count();
+        let held = summary.iter().filter(|job| job["state"] == "held").count();
+        let unfinished = summary.iter().filter(|job| !matches!(job["state"].as_str(), Some("done" | "failed" | "cancelled" | "held"))).count();
         let mut text = json!({"jobs": summary, "files": paths});
+        let mut notes = Vec::new();
+        if held > 0 {
+            notes.push(format!("{held} job(s) on hold (see their reason): only the user can let them go on, in the app."));
+        }
         if unfinished > 0 {
-            text["note"] = json!(format!("{unfinished} job(s) still running; call wait_for_jobs again later."));
+            notes.push(format!("{unfinished} job(s) still running; call wait_for_jobs again later."));
+        }
+        if !notes.is_empty() {
+            text["note"] = json!(notes.join(" "));
         }
         content.insert(0, json!({"type": "text", "text": text.to_string()}));
         Ok(json!({"content": content}))
@@ -633,10 +643,17 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
         self.confine_files(params)?;
         match id {
             "library.import" => {
-                for path in params.get_mut("paths").and_then(Value::as_array_mut).into_iter().flatten() {
-                    let allowed = confined(path.as_str().unwrap_or_default(), &self.limits.read_roots)?;
-                    *path = Value::from(allowed.to_string_lossy().into_owned());
+                // The engine takes one text with commas as well: checked as the list it means.
+                let asked: Vec<String> = match params.get("paths") {
+                    Some(Value::String(text)) => text.split(',').map(str::trim).filter(|path| !path.is_empty()).map(str::to_owned).collect(),
+                    Some(Value::Array(list)) => list.iter().map(|path| path.as_str().unwrap_or_default().to_owned()).collect(),
+                    _ => return Err(BackendError::new("BAD_PARAM", "Give paths: a list of image files.")),
+                };
+                let mut allowed = Vec::new();
+                for path in asked {
+                    allowed.push(Value::from(confined(&path, &self.limits.read_roots)?.to_string_lossy().into_owned()));
                 }
+                params["paths"] = Value::Array(allowed);
             }
             "draft.setImage" => {
                 if let Some(image) = params.get_mut("image").filter(|image| image.is_string())
@@ -663,7 +680,8 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
         match value {
             None | Some(Value::Null) => Ok(None),
             Some(Value::Number(number)) => Ok(Some(Value::Number(number.clone()))),
-            Some(Value::String(text)) if text.starts_with("https://") || text.starts_with('#') => Ok(Some(Value::from(text.clone()))),
+            // "#" and a number only: with anything else after it the engine reads a file name.
+            Some(Value::String(text)) if text.starts_with("https://") || is_library_number(text) => Ok(Some(Value::from(text.clone()))),
             Some(Value::String(text)) => {
                 let path = confined(text, &self.limits.read_roots)?;
                 Ok(Some(Value::from(path.to_string_lossy().into_owned())))
@@ -856,6 +874,11 @@ fn tool_spending(name: &str, title: &str, description: &str, properties: Value) 
     definition
 }
 
+/// `"#12"`: a picture's number in the library.
+fn is_library_number(text: &str) -> bool {
+    text.strip_prefix('#').is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 /// A tool result with the JSON as text (the model only reads content blocks).
 fn text_result(value: Value) -> Value {
     json!({"content": [{"type": "text", "text": value.to_string()}], "structuredContent": value})
@@ -979,6 +1002,34 @@ mod tests {
     }
 
     #[test]
+    fn files_outside_the_allowed_folders_stay_out_however_they_are_written() {
+        let allowed = std::env::temp_dir().join(format!("superimage-mcp-test-{}-files", std::process::id()));
+        std::fs::create_dir_all(&allowed).unwrap();
+        let (inside, outside) = (allowed.join("ok.png"), std::env::temp_dir().join(format!("superimage-mcp-test-{}-secret.png", std::process::id())));
+        for file in [&inside, &outside] {
+            std::fs::write(file, b"x").unwrap();
+        }
+        let mut server = McpServer::new(Fake::default(), Limits { read_roots: vec![allowed.clone()], ..Limits::default() });
+        let import = |server: &mut McpServer<Fake>, paths: Value| {
+            call(server, "run_command", json!({"id": "library.import", "params": {"paths": paths}})).0["result"]["isError"] != true
+        };
+        // One text (with commas) is as good as a list to the engine.
+        assert!(!import(&mut server, json!(outside)));
+        assert!(!import(&mut server, json!(format!("{},{}", inside.display(), outside.display()))));
+        assert!(!import(&mut server, json!([inside, outside])));
+        assert!(!import(&mut server, json!({"0": outside})));
+        assert!(import(&mut server, json!(inside)));
+        // "#" and something else than a number is a file name.
+        let tricky = format!("#{}", outside.display());
+        let (answer, _) = call(&mut server, "run_tool", json!({"tool": "upscale", "image": tricky, "wait": false}));
+        assert_eq!(answer["result"]["isError"], true, "{answer}");
+        let ran: Vec<&str> = server.backend.calls.iter().map(|(command, _)| command.as_str()).collect();
+        assert_eq!(ran, ["library.import"], "only the allowed one ran");
+        let _ = std::fs::remove_dir_all(&allowed);
+        let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
     fn a_price_only_known_from_below_counts_as_its_highest() {
         let quote = json!({"estimate": {"cost": {"credits": 0.0, "gems": 16.0}, "exact": false, "gemsUpTo": 400.0}, "images": 1});
         let server = |limits| McpServer::new(Fake { quote: Some(quote.clone()), ..Fake::default() }, limits);
@@ -1004,7 +1055,7 @@ mod tests {
         {
             assert!(ids.contains(&id), "{id} is offered: {ids:?}");
         }
-        for id in ["profile.add", "profile.setKey", "claude.enhance", "watch.add", "generate.run", "queue.retry"] {
+        for id in ["profile.add", "profile.setKey", "claude.enhance", "watch.add", "generate.run", "queue.retry", "queue.pause"] {
             assert!(superimage_engine::find(id).is_some(), "{id} exists");
             assert!(!ids.contains(&id), "{id} is not offered");
             let (blocked, _) = call(&mut server, "run_command", json!({"id": id, "params": {}}));

@@ -424,14 +424,36 @@ impl Session {
     pub(crate) fn set_settings(&mut self, settings: Settings) {
         let path = self.services.config_dir.join(SETTINGS_FILE);
         let theirs = (self.services.persist && stamp_of(&path) != self.settings_on_disk.stamp).then(|| read_settings(&path)).flatten();
+        let own_switch = settings.active_profile != self.settings.active_profile;
         let settings = theirs.map_or(settings.clone(), |theirs| theirs.with_changes(&self.settings_on_disk.content, &settings));
-        self.apply_settings(settings);
+        let mut applied = settings.clone();
+        let kept = !own_switch && self.keep_account(&mut applied);
+        self.apply_settings(applied);
         if self.services.persist {
-            match superimage_platform::write_atomic(&path, &self.settings.to_json()) {
-                Ok(()) => self.settings_on_disk = OnDisk { stamp: stamp_of(&path), content: self.settings.clone() },
+            match superimage_platform::write_atomic(&path, &settings.to_json()) {
+                Ok(()) => {
+                    let stamp = if kept { None } else { stamp_of(&path) };
+                    self.settings_on_disk = OnDisk { stamp, content: self.settings.clone() };
+                }
                 Err(error) => self.notice(Notice::error("Couldn't save the settings", error.to_string())),
             }
         }
+    }
+
+    /// The window switched the account while this command or agent still has jobs: they were made
+    /// for the one it uses, and nothing else could send them or fetch their results. It follows when
+    /// they are done. Returns whether the account of `next` was put back to the one in use.
+    fn keep_account(&self, next: &mut Settings) -> bool {
+        let account = &self.settings.active_profile;
+        let busy = || self.shared.queue().jobs.iter().any(|job| job.state.is_active() || job.state == superimage_core::JobState::Queued);
+        let keep = self.ownership.role != Role::App
+            && next.active_profile != *account
+            && next.profiles.iter().any(|profile| profile.id == *account)
+            && busy();
+        if keep {
+            next.active_profile.clone_from(account);
+        }
+        keep
     }
 
     /// Reads the settings again when another program changed them: an agent's server that runs
@@ -443,7 +465,12 @@ impl Session {
             return;
         }
         self.settings_on_disk.stamp = stamp;
-        if let Some(theirs) = read_settings(&path) {
+        if let Some(mut theirs) = read_settings(&path) {
+            if self.keep_account(&mut theirs) {
+                // Looked at again until the jobs are done.
+                self.settings_on_disk.stamp = None;
+            }
+            // Also as the state changes are counted from: the account kept back is no change of mine.
             self.settings_on_disk.content = theirs.clone();
             if theirs != self.settings {
                 self.apply_settings(theirs);
@@ -474,7 +501,9 @@ impl Session {
         let synced =
             self.settings.library.sync_connections.iter().filter(|connection| connection.target == superimage_core::sync::SyncTarget::Folder);
         let synced = synced.map(|connection| connection.path.trim()).filter(|path| !path.is_empty()).map(PathBuf::from);
-        std::iter::once(self.services.library.root().to_path_buf()).chain(synced).collect()
+        // Not the whole library folder: an inbox beside the library's own folders is fine.
+        let root = self.services.library.root();
+        superimage_library::OWN_FOLDERS.iter().map(|folder| root.join(folder)).chain(synced).collect()
     }
 
     pub(crate) fn update_runner_config(&self) {
@@ -1038,6 +1067,7 @@ impl Session {
             Event::Stream(event) => self.claude.director.log.push(event),
             Event::ClaudeSpent(cost, feature) => self.claude.book(cost, feature),
             Event::WatchFound { folder, path, stamp } => commands::watch_found(self, &folder, path, stamp),
+            Event::WatchRenamed { from, to } => commands::watch_renamed(self, &from, &to),
             Event::Notice(notice) => self.notice(notice),
         }
     }
@@ -1095,7 +1125,9 @@ impl Session {
         loop {
             self.pump();
             let jobs: Vec<Job> = ids.iter().filter_map(|id| self.job(*id)).collect();
-            if jobs.iter().all(|job| job.state.is_finished()) || start.elapsed() >= timeout {
+            // One on hold goes on only when the user says so: there is nothing to wait for.
+            let ended = |job: &Job| job.state.is_finished() || matches!(job.state, superimage_core::JobState::Held { .. });
+            if jobs.iter().all(ended) || start.elapsed() >= timeout {
                 return jobs;
             }
             if !self.step_runner() {

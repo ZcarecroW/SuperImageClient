@@ -32,6 +32,11 @@ pub(crate) enum Event {
     /// A Claude request finished and cost this much (US dollars, as the CLI reports it), for
     /// this feature when it ran in a feature's task.
     ClaudeSpent(f64, Option<superimage_core::ClaudeTask>),
+    /// A picture of a watch folder has another name now.
+    WatchRenamed {
+        from: std::path::PathBuf,
+        to: std::path::PathBuf,
+    },
     /// Supermachine gave back what failed results had cost.
     Refunded {
         cost: Cost,

@@ -49,7 +49,8 @@ xtask                  `cargo xtask ci | layers | icons`
 ## Checks
 
 ```sh
-cargo xtask ci        # fmt --check, layers, clippy --all-targets -D warnings, tests
+cargo xtask ci        # fmt --check, layers, clippy --all-targets -D warnings, tests, tidy
+cargo xtask tidy      # only the last step: removes the folders tests left in %TEMP%
 SUPERIMAGE_SNAPSHOT_DIR=shots cargo test -p superimage-ui-egui --test snapshot -- --ignored   # look at every page
 SUPERIMAGE_LIVE_KEY_FILE=<file> cargo test -p superimage-api --test it -- --ignored         # free live API calls
 ```

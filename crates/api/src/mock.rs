@@ -82,6 +82,10 @@ struct State {
     video_price: Option<f64>,
     /// Pictures that no listing shows, although they are there.
     unlisted: Vec<RemoteId>,
+    /// Asking for a single picture fails with this while it is set.
+    lookups_fail: Option<ApiError>,
+    /// Image models added by a test.
+    more_models: Vec<Model>,
 }
 
 /// See the module documentation.
@@ -210,6 +214,19 @@ impl MockApi {
     /// that moves to another folder while the folders are listed one after another.
     pub fn hide_from_listings(&self, id: &RemoteId) {
         self.with(|state| state.unlisted.push(id.clone()));
+    }
+
+    /// Asking for a single picture fails with `error` (or works again); each question is noted as
+    /// the call ("image", id).
+    pub fn fail_lookups(&self, error: Option<ApiError>) {
+        self.with(|state| state.lookups_fail = error);
+    }
+
+    /// The catalog gets another image model, written as the API lists it.
+    pub fn add_model(&self, model: serde_json::Value) {
+        if let Ok(model) = serde_json::from_value(model) {
+            self.with(|state| state.more_models.push(model));
+        }
     }
 
     /// `title` refuses requests for more than `max` images, naming the limit like the real API.
@@ -452,7 +469,11 @@ impl Api for MockApi {
     fn models(&self, list: ModelList) -> Result<Vec<Model>, ApiError> {
         self.with(|state| Self::require_key(state))?;
         Ok(match list {
-            ModelList::Images => self.models.clone(),
+            ModelList::Images => {
+                let mut models = self.models.clone();
+                self.with(|state| models.extend(state.more_models.iter().cloned()));
+                models
+            }
             ModelList::Videos => {
                 let video =
                     json!([{"id": "video-1", "slug": "mock-video", "title": "Mock Video", "type": "video", "usesGems": true, "gemPrice": 200}]);
@@ -554,7 +575,8 @@ impl Api for MockApi {
         })
     }
     fn generate_gem(&self, request: &GemRequest) -> Result<Submitted, ApiError> {
-        let videos = self.models(ModelList::Videos)?;
+        let mut videos = self.models(ModelList::Videos)?;
+        self.with(|state| videos.extend(state.more_models.iter().cloned()));
         let model = self.models.iter().chain(&videos).find(|model| model.id == request.model_id).ok_or_else(|| ApiError::NotFound("model".into()))?;
         let estimate = superimage_core::cost::gem(model, &request.form_values);
         let count = request.form_values.get("numberResults").and_then(serde_json::Value::as_u64).unwrap_or(1) as u32;
@@ -640,6 +662,10 @@ impl Api for MockApi {
         }
     }
     fn image(&self, id: &RemoteId) -> Result<RemoteImage, ApiError> {
+        self.with(|state| {
+            state.calls.push(("image".into(), id.to_string()));
+            state.lookups_fail.clone().map_or(Ok(()), Err)
+        })?;
         self.with(|state| {
             state.batches.values().find_map(|batch| batch.images.iter().find(|image| &image.id == id).map(|image| batch.as_listed(image)))
         })

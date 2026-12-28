@@ -48,6 +48,9 @@ const KEEP_FINISHED: usize = 300;
 const MAX_BUDGET_WAIT_MS: i64 = 65_000;
 /// Running jobs checked (and downloaded) at the same time.
 const MAX_CHECKS: usize = 12;
+/// A picture written this long ago would have a job of its own if the watcher took it for a new one.
+const WATCHER_HAS_SAID: Duration = Duration::from_secs(60);
+const WATCH_RETRY_MS: i64 = 10_000;
 /// The first wait before Supermachine is asked whether it is back; each further one doubles.
 const FIRST_PROBE_MS: i64 = 5_000;
 const MAX_PROBE_MS: i64 = 60_000;
@@ -662,16 +665,13 @@ impl Worker {
             let reason =
                 "The queue could not be saved (is the disk full?), so nothing is sent: it might be paid for twice. Resume the queue to try again.";
             self.set_state(job.id, JobState::Held { reason: reason.into() });
+            let _ = self.events.send(Event::Notice(Notice::error("Jobs on hold", reason)));
             return;
         }
-        // A picture of a watch folder that was replaced meanwhile: its newer one has its own job.
-        if Delivery::of(&job).is_some_and(|delivery| !delivery.source_unchanged()) {
-            self.finish(&job, JobState::Cancelled);
-            let notice =
-                Notice::info("Watch folder", format!("{}: the picture was replaced before its turn; the newer one is processed.", job.label));
-            let _ = self.events.send(Event::Notice(notice));
-            return;
-        }
+        let job = match self.with_current_original(job) {
+            Some(job) => job,
+            None => return,
+        };
         let job = crate::cloud_folder::with_cloud_folder(job, self.api.as_ref(), &self.shared.cloud_folder, &config.cloud_folder, &config.profile_id);
         let ready = match self.prepare(&job) {
             Ok(ready) => ready,
@@ -745,6 +745,37 @@ impl Worker {
                 self.finish(&job, JobState::Failed { error: why });
             }
         }
+    }
+
+    /// Looks after a watch folder's job whose picture was replaced since it was found. When the newer
+    /// picture has a job of its own, this one is cancelled; when the watcher may still report it,
+    /// this one waits a little; else (it was replaced while the app was closed, say) this job takes
+    /// the picture as it is now. `None`: not to be sent now.
+    fn with_current_original(&self, job: Job) -> Option<Job> {
+        let Some(mut delivery) = Delivery::of(&job).filter(|delivery| !delivery.source_unchanged()) else { return Some(job) };
+        let newer =
+            |other: &Job| other.id > job.id && !other.state.is_finished() && Delivery::of(other).is_some_and(|it| it.source == delivery.source);
+        if self.shared.queue().jobs.iter().any(newer) {
+            self.finish(&job, JobState::Cancelled);
+            let notice =
+                Notice::info("Watch folder", format!("{}: the picture was replaced before its turn; the newer one is processed.", job.label));
+            let _ = self.events.send(Event::Notice(notice));
+            return None;
+        }
+        if delivery.source_is_fresh(WATCHER_HAS_SAID) {
+            self.shared.queue().retry_at.insert(job.id, now_millis() + WATCH_RETRY_MS);
+            self.set_state(job.id, JobState::Queued);
+            return None;
+        }
+        delivery.restamp();
+        let mut queue = self.shared.queue();
+        let stored = queue.job_mut(job.id)?;
+        if let Value::Object(params) = &mut stored.params {
+            params.insert(crate::watch::PARAM.into(), serde_json::to_value(&delivery).unwrap_or_default());
+        }
+        let job = stored.clone();
+        queue.dirty = true;
+        Some(job)
     }
 
     /// Puts a job that could not be sent back in the queue for a later try. Returns false when it
@@ -890,11 +921,14 @@ impl Worker {
         let charged = {
             let mut queue = self.shared.queue();
             let Some(stored) = queue.job_mut(job.id) else { return };
-            let Some(charged) = stored.timing.charged else { return };
+            let Some(charged) = stored.timing.charged.filter(|_| !stored.timing.refunded) else { return };
             stored.timing.charged = Some(charged * (1.0 - share));
+            stored.timing.refunded = true;
             queue.dirty = true;
             charged
         };
+        // Noted before it is booked: if the app ends in between, it is not booked back twice.
+        self.persist();
         let back = charged * share;
         if back.is_zero() {
             return;
@@ -1064,7 +1098,7 @@ impl Worker {
         }
         // A watch folder's job delivers where the folder says (watch.rs).
         let delivery = Delivery::of(&job);
-        let mut fetched = self.fetch(&job, &completed, delivery.as_ref(), config);
+        let mut fetched = self.fetch(&job, &completed, items.len(), delivery.as_ref(), config);
         if !fetched.stored.is_empty() {
             let _ = self.events.send(Event::LibraryChanged);
         }
@@ -1104,7 +1138,9 @@ impl Worker {
     }
 
     /// Downloads the finished results of a job into the library or its watch folder's output.
-    fn fetch(&self, job: &Job, completed: &[&Item], delivery: Option<&Delivery>, config: &RunnerConfig) -> Fetched {
+    /// `results`: how many the job was charged for, also those that failed: each picture carries its
+    /// share of the price.
+    fn fetch(&self, job: &Job, completed: &[&Item], results: usize, delivery: Option<&Delivery>, config: &RunnerConfig) -> Fetched {
         let mut fetched = Fetched::default();
         for (index, item) in completed.iter().enumerate() {
             if self.stopping() || !self.still_wanted(job.id) {
@@ -1118,7 +1154,7 @@ impl Worker {
             }
             let outcome = match delivery.filter(|delivery| !delivery.library) {
                 Some(delivery) => self.save_once(job, item, delivery).map(|path| fetched.saved.push(path)),
-                None => self.store(job, item, index, completed.len(), config).map(|id| fetched.stored.push(id)),
+                None => self.store(job, item, (index, completed.len()), results, config).map(|id| fetched.stored.push(id)),
             };
             if let Err(error) = outcome {
                 fetched.missing += 1;
@@ -1194,10 +1230,10 @@ impl Worker {
     }
 
     /// Downloads one result and files it in the library.
-    fn store(&self, job: &Job, item: &Item, index: usize, count: usize, config: &RunnerConfig) -> Result<ImageId, NotFetched> {
+    fn store(&self, job: &Job, item: &Item, (index, count): (usize, usize), results: usize, config: &RunnerConfig) -> Result<ImageId, NotFetched> {
         let url = item.url.clone().unwrap_or_default();
         let bytes = self.download(&url)?;
-        let share = 1.0 / count.max(1) as f64;
+        let share = 1.0 / results.max(1) as f64;
         let params = &job.params;
         let text = |key: &str| params.get(key).and_then(Value::as_str).map(str::to_owned);
         let mut record = LibraryImage {
@@ -1388,9 +1424,10 @@ fn describe_download_error(error: &ApiError) -> String {
 }
 
 /// What the jobs not sent yet will take from `profile`'s balance (one being sent counts: its
-/// answer says whether it is paid). Jobs under way are paid already.
+/// answer says whether it is paid). Jobs under way are paid already; those on hold are checked
+/// again when the queue is resumed, and until then they stand in nobody's way.
 pub(crate) fn unpaid_cost(queue: &QueueState, profile: &str) -> Cost {
-    let unpaid = |job: &&Job| matches!(job.state, JobState::Queued | JobState::Held { .. } | JobState::Submitting);
+    let unpaid = |job: &&Job| matches!(job.state, JobState::Queued | JobState::Submitting);
     queue.jobs.iter().filter(unpaid).filter(|job| job.profile_id.is_empty() || job.profile_id == profile).map(|job| job.estimate.cost).sum()
 }
 

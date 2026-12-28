@@ -17,6 +17,7 @@ const LOOK: Duration = Duration::from_millis(3100);
 
 struct Programs {
     shared: Services,
+    api: Arc<MockApi>,
     dir: std::path::PathBuf,
 }
 
@@ -30,12 +31,17 @@ impl Programs {
     fn new() -> Self {
         let dir = temp_dir();
         let api = Arc::new(MockApi::new());
-        let shared = Services { persist: true, ..services(&dir, api, Arc::new(MockClaude::default())) };
-        Self { shared, dir }
+        let shared = Services { persist: true, ..services(&dir, api.clone(), Arc::new(MockClaude::default())) };
+        Self { shared, api, dir }
     }
 
     fn open(&self, role: Role) -> Session {
-        let mut session = Session::open(Services { role, ..self.shared.clone() });
+        self.start(role, false)
+    }
+
+    /// `background`: with the real queue thread, as a command that generates has.
+    fn start(&self, role: Role, background: bool) -> Session {
+        let mut session = Session::open(Services { role, background, ..self.shared.clone() });
         if !session.has_key() {
             session.execute(c::PROFILE_ADD, &json!({"name": "T", "key": "sk-test-123456"})).unwrap();
         }
@@ -93,4 +99,37 @@ fn presets_of_two_programs_both_stay_and_the_window_keeps_its_form() {
     window.save_workspace(true);
     let next = programs.open(Role::Command);
     assert_eq!(names(&next), ["From the script"], "and so says the file");
+}
+
+#[test]
+fn a_running_command_keeps_its_account_until_its_jobs_are_done() {
+    let programs = Programs::new();
+    let mut window = programs.open(Role::App);
+    let first = window.active_profile_id();
+    // The window is closed for the command to have the queue; its settings are changed later.
+    drop(window);
+    // Its picture takes a few checks, so the account changes while it is made.
+    programs.api.set_polls_needed(2);
+    let mut command = programs.start(Role::Command, true);
+    command.execute(c::DRAFT_SET_MODEL, &json!({"model": "Mock General"})).unwrap();
+    draft(&mut command, json!({"prompt": "x", "width": 512, "height": 512}));
+    command.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    window = programs.open(Role::App);
+    window.execute(c::PROFILE_ADD, &json!({"name": "Second", "key": "sk-second-000000"})).unwrap();
+    settle(&mut window);
+    let second = window.active_profile_id();
+    assert_ne!(first, second);
+    std::thread::sleep(LOOK);
+    command.pump();
+    assert_eq!(command.active_profile_id(), first, "its job was made for the first account");
+    // Writing something of its own does not switch the window back.
+    patch(&mut command, json!({"generation": {"parallelJobs": 3}}));
+    let jobs = command.jobs();
+    let done = command.wait_jobs(&[jobs[0].id], Duration::from_secs(30));
+    assert!(matches!(done[0].state, superimage_core::JobState::Done { .. }), "{:?}", done[0].state);
+    std::thread::sleep(LOOK);
+    command.pump();
+    assert_eq!(command.active_profile_id(), second, "then it follows");
+    window.pump();
+    assert_eq!((window.active_profile_id(), window.settings().generation.parallel_jobs), (second, 3));
 }

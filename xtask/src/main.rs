@@ -5,6 +5,7 @@
 //! - `ci`: the gate. Format check, layers, clippy with warnings as errors, tests. Stops at the
 //!   first failure. Run it before calling work done.
 //! - `layers`: checks the crate layering below.
+//! - `tidy`: removes the folders that tests left in the temporary folder (`ci` ends with it).
 //! - `icons`: renders `assets/app-icon/superimage.svg` to PNGs (16-1024 px) and a Windows `.ico`.
 
 use std::process::{Command, ExitCode};
@@ -33,9 +34,10 @@ fn main() -> ExitCode {
     let ok = match task.as_deref() {
         Some("ci") => ci(),
         Some("layers") => report("layers", layers()),
+        Some("tidy") => tidy(),
         Some("icons") => report("icons", icons()),
         _ => {
-            eprintln!("Usage: cargo xtask <ci|layers|icons>");
+            eprintln!("Usage: cargo xtask <ci|layers|tidy|icons>");
             return ExitCode::from(2);
         }
     };
@@ -43,11 +45,12 @@ fn main() -> ExitCode {
 }
 
 fn ci() -> bool {
-    let steps: [(&str, &dyn Fn() -> bool); 4] = [
+    let steps: [(&str, &dyn Fn() -> bool); 5] = [
         ("fmt", &|| cargo(&["fmt", "--all", "--", "--check"])),
         ("layers", &|| report("layers", layers())),
         ("clippy", &|| cargo(&["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"])),
         ("test", &|| cargo(&["test", "--workspace"])),
+        ("tidy", &tidy),
     ];
     for (name, step) in steps {
         println!("==> {name}");
@@ -57,6 +60,38 @@ fn ci() -> bool {
         }
     }
     println!("ok: every step passed");
+    true
+}
+
+/// Removes what tests left in the temporary folder: a window's threads can still hold its files when
+/// a test ends, and Windows does not delete open files. Only names that tests make up.
+fn tidy() -> bool {
+    const TESTS: [&str; 12] = [
+        "superimage-api-it-",
+        "superimage-claude-fake-",
+        "superimage-claude-locate-",
+        "superimage-cli-test-",
+        "superimage-control-test-",
+        "superimage-engine-test-",
+        "superimage-exe-test-",
+        "superimage-mcp-test-",
+        "superimage-platform-",
+        "superimage-ui-test-",
+        "superimage-updater-test",
+        "superimage-watch-unit-",
+    ];
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else { return true };
+    let (mut gone, mut stay) = (0, 0);
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !TESTS.iter().any(|test| name.starts_with(test)) {
+            continue;
+        }
+        let path = entry.path();
+        let removed = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+        if removed.is_ok() { gone += 1 } else { stay += 1 }
+    }
+    println!("{gone} test folder(s) removed{}", if stay > 0 { format!(", {stay} still in use") } else { String::new() });
     true
 }
 

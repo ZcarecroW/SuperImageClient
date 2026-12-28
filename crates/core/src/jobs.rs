@@ -151,6 +151,9 @@ pub struct JobTiming {
     /// The spending record of that in the library, to book a refund back.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spend: Option<i64>,
+    /// What failed results had cost was booked back (once, however often the job is checked).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub refunded: bool,
 }
 
 impl JobTiming {
@@ -260,7 +263,7 @@ mod tests {
             params: Value::Null,
             attempts: 0,
             profile_id: "p".into(),
-            timing: JobTiming { started_at: Some(5), finished_at: None, charged: Some(Cost::credits(2.0)), spend: None },
+            timing: JobTiming { started_at: Some(5), finished_at: None, charged: Some(Cost::credits(2.0)), ..JobTiming::default() },
         };
         let text = serde_json::to_string(&job).unwrap();
         assert_eq!(serde_json::from_str::<Job>(&text).unwrap(), job);

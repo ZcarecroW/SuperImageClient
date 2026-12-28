@@ -109,6 +109,8 @@ fn what_failed_on_the_server_is_booked_back() {
     let JobState::Done { images, .. } = &job.state else { panic!("{:?}", job.state) };
     assert_eq!(images.len(), 1);
     assert_eq!(job.timing.charged.map(|cost| cost.credits), Some(1.0), "three of four were refunded");
+    let picture = session.library().get(images[0]).unwrap().unwrap();
+    assert!((picture.cost_credits - 1.0).abs() < 1e-9, "the one that came carries its own price: {}", picture.cost_credits);
     let spent = session.spent();
     assert!((spent.today.credits - 1.0).abs() < 1e-9 && (spent.session.credits - 1.0).abs() < 1e-9, "{spent:?}");
     assert!((before - session.account().unwrap().credits - 1.0).abs() < 1e-9);
@@ -207,4 +209,54 @@ fn an_empty_selection_clears_and_never_means_everything_or_the_last_picture() {
     assert_eq!(session.library().search(&LibraryQuery { limit: 10, ..LibraryQuery::default() }).unwrap().total, 2);
     session.execute(c::LIBRARY_SELECT, &json!({"ids": []})).unwrap();
     assert!(session.selection().images.is_empty(), "{:?}", session.selection().images);
+}
+
+#[test]
+fn inputs_a_premium_model_does_not_take_are_refused_and_not_replaced_by_its_defaults() {
+    let mut fixture = fixture();
+    fixture.api.add_model(json!({"id": "gem-2", "slug": "mock-studio", "title": "Mock Studio", "type": "image", "usesGems": true, "gemPrice": 10,
+        "inputSchema": {"inputs": [
+            {"name": "positivePrompt", "type": "textarea", "required": true},
+            {"name": "duration", "type": "slider", "default": 5, "min": 1, "max": 8},
+            {"name": "startImage", "type": "dropzone"},
+            {"name": "seed", "type": "number", "max": 1000}]}}));
+    let session = &mut fixture.session;
+    session.execute(c::MODELS_REFRESH, &Value::Null).unwrap();
+    settle(session);
+    let mut ask = |inputs: Value, seed: Value| {
+        session.execute(c::GENERATE_REQUEST, &json!({"model": "Mock Studio", "prompt": "x", "inputs": inputs, "seed": seed, "confirm": true}))
+    };
+    let refused = ask(json!({"duration": 10}), Value::Null).unwrap_err().to_string();
+    assert!(refused.contains("duration") && refused.contains("1 to 8"), "{refused}");
+    let refused = ask(json!({"length": 5}), Value::Null).unwrap_err().to_string();
+    assert!(refused.contains("length") && refused.contains("duration"), "it names what there is: {refused}");
+    let refused = ask(json!({"startImage": "C:\\private.png"}), Value::Null).unwrap_err().to_string();
+    assert!(refused.contains("startImage"), "a bare file name is no picture here: {refused}");
+    ask(json!({"duration": 7, "startImage": "https://example.com/a.png"}), json!(42)).unwrap();
+    let job = session.jobs().pop().unwrap();
+    let superimage_core::JobRequest::Gem { request, .. } = &job.request else { panic!("{:?}", job.request) };
+    let sent = &request.form_values;
+    assert_eq!((sent["duration"].as_f64(), sent["seed"].as_u64()), (Some(7.0), Some(42)), "{sent:?}");
+    assert_eq!(sent["startImage"]["value"], "https://example.com/a.png");
+    // One that takes no seed says so instead of leaving it out silently.
+    let answer = session.execute(c::GENERATE_QUOTE, &json!({"model": "Mock Premium", "prompt": "x", "seed": 7})).unwrap();
+    assert!(answer["warnings"].to_string().contains("no seed"), "{answer}");
+}
+
+#[test]
+fn a_job_on_hold_ends_the_waiting_and_stands_in_nobodys_way() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    small_picture(session, 4);
+    session.execute(c::QUEUE_PAUSE, &Value::Null).unwrap();
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    budget(session, json!({"dailyCredits": 3}));
+    let job = session.jobs()[0].clone();
+    assert!(held(&job).is_some(), "{:?}", job.state);
+    let started = std::time::Instant::now();
+    let waited = session.wait_jobs(&[job.id], std::time::Duration::from_secs(20));
+    assert!(started.elapsed().as_secs() < 5 && held(&waited[0]).is_some(), "there is nothing to wait for");
+    // It did not run, so its price is not in the way of one that fits.
+    small_picture(session, 1);
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
 }

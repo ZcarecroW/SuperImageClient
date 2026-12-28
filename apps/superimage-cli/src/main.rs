@@ -95,7 +95,7 @@ enum Command {
         /// Parameters as a JSON object.
         #[arg(long, default_value = "null")]
         params: String,
-        /// Wait for background tasks and jobs the command starts.
+        /// Wait for the jobs the command queues (a task, such as an import, is always waited for).
         #[arg(long)]
         wait: bool,
         #[arg(long)]
@@ -345,6 +345,9 @@ fn execute(command: Command) -> Result<Option<Value>, CliError> {
         }
         Command::Run { id, params, wait, confirm } => {
             let mut params: Value = serde_json::from_str(&params).map_err(|error| CliError::Usage(format!("--params is not JSON: {error}")))?;
+            if params.is_null() {
+                params = json!({});
+            }
             if confirm && let Some(object) = params.as_object_mut() {
                 object.insert("confirm".into(), Value::Bool(true));
             }
@@ -355,7 +358,13 @@ fn execute(command: Command) -> Result<Option<Value>, CliError> {
                 )));
             }
             let answer = run(&mut session, &id, params)?;
-            if wait { Ok(Some(wait_answer(&mut session, &answer, Duration::from_secs(900))?)) } else { Ok(Some(answer)) }
+            // A task ends with this process: without waiting nothing would have happened. Jobs stay
+            // in the queue.
+            if wait || answer.get("task").is_some() {
+                Ok(Some(wait_answer(&mut session, &answer, Duration::from_secs(900))?))
+            } else {
+                Ok(Some(answer))
+            }
         }
         Command::Commands { filter } => {
             let services = real_services(RealOptions { cli_exe: None, background: false, role: Role::Command }).map_err(CliError::Setup)?;
@@ -439,7 +448,8 @@ fn report_jobs(session: &Session, jobs: &Value, out: Option<&std::path::Path>) -
     let mut files = Vec::new();
     let mut failed = Vec::new();
     for job in jobs.as_array().into_iter().flatten() {
-        if let Some(error) = job.pointer("/state/error").and_then(Value::as_str) {
+        // On hold (over a limit, a full disk): it did not run, and says why.
+        if let Some(error) = job.pointer("/state/error").or_else(|| job.pointer("/state/reason")).and_then(Value::as_str) {
             failed.push(json!({"job": job.get("id"), "error": error}));
         }
         for id in job.pointer("/state/images").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_i64) {
@@ -448,8 +458,7 @@ fn report_jobs(session: &Session, jobs: &Value, out: Option<&std::path::Path>) -
             let mut entry = json!({"id": id, "path": path, "seed": image.seed, "cost": {"credits": image.cost_credits, "gems": image.cost_gems}});
             if let Some(dir) = out {
                 std::fs::create_dir_all(dir).map_err(|error| CliError::Command(format!("couldn't create {}: {error}", dir.display())))?;
-                let name = path.file_name().map(|name| name.to_owned()).unwrap_or_default();
-                let target = dir.join(name);
+                let target = free_name(dir, &path);
                 std::fs::copy(&path, &target).map_err(|error| CliError::Command(format!("couldn't copy to {}: {error}", target.display())))?;
                 entry["copiedTo"] = json!(target);
             }
@@ -463,12 +472,25 @@ fn report_jobs(session: &Session, jobs: &Value, out: Option<&std::path::Path>) -
     Ok(result)
 }
 
+/// Where `file` goes in `dir`: under its own name, or with a number when that is taken. A file that
+/// is there already is not replaced.
+fn free_name(dir: &std::path::Path, file: &std::path::Path) -> PathBuf {
+    let name = file.file_name().map(PathBuf::from).unwrap_or_default();
+    let (stem, extension) = (name.file_stem().unwrap_or_default().to_string_lossy(), name.extension().map(|text| text.to_string_lossy()));
+    let numbered = |n: u32| match &extension {
+        Some(extension) => dir.join(format!("{stem} ({n}).{extension}")),
+        None => dir.join(format!("{stem} ({n})")),
+    };
+    std::iter::once(dir.join(&name)).chain((2..=9999).map(numbered)).find(|path| !path.exists()).unwrap_or_else(|| dir.join(&name))
+}
+
 fn store_key(profile: &str) -> Result<Option<Value>, CliError> {
     let mut key = String::new();
     if std::io::stdin().is_terminal() {
         eprint!("Paste the Supermachine API key and press Enter: ");
     }
-    std::io::stdin().read_to_string(&mut key).map_err(|error| CliError::Command(error.to_string()))?;
+    // One line: at a prompt nothing ends the input, so reading to its end would wait for ever.
+    std::io::stdin().read_line(&mut key).map_err(|error| CliError::Command(error.to_string()))?;
     let key = key.lines().next().unwrap_or_default().trim().to_owned();
     if key.is_empty() {
         return Err(CliError::Usage("no key on stdin".into()));
