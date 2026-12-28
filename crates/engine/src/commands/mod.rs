@@ -48,7 +48,9 @@ pub struct CommandSpec {
     pub help: &'static str,
     /// Default shortcut (`"Ctrl+Shift+Z"`); Ctrl reads as Cmd on macOS.
     pub shortcut: Option<&'static str>,
-    /// The parameters, for people and automation. `?` marks an optional one.
+    /// The parameters, for people and automation: `{name, name?: what it takes, …}`. `?` marks an
+    /// optional one, `|` a choice between two. Requests from outside may use only these names
+    /// ([`CommandSpec::unknown_param`]); a text that goes on after the `}` allows others.
     pub params: &'static str,
     /// Changes nothing (a query).
     pub query: bool,
@@ -56,6 +58,35 @@ pub struct CommandSpec {
     pub spends: bool,
     pub enabled: Enabled,
     pub run: Run,
+}
+
+impl CommandSpec {
+    /// The names [`CommandSpec::params`] lists at its first level (`None`: others are taken too).
+    fn param_names(&self) -> Option<Vec<&'static str>> {
+        let text = self.params.strip_prefix('{')?.strip_suffix('}')?;
+        let mut depth = 0i32;
+        let mut entries = vec![0];
+        for (at, letter) in text.char_indices() {
+            match letter {
+                '{' | '[' | '(' => depth += 1,
+                '}' | ']' | ')' => depth -= 1,
+                ',' if depth == 0 => entries.push(at + 1),
+                _ => {}
+            }
+        }
+        let ends = entries.iter().skip(1).map(|start| start - 1).chain([text.len()]);
+        let names = entries.iter().zip(ends).filter_map(|(start, end)| text.get(*start..end)?.split(':').next());
+        Some(names.flat_map(|names| names.split('|')).map(|name| name.trim().trim_end_matches('?')).filter(|name| !name.is_empty()).collect())
+    }
+
+    /// The first parameter in `params` that this command does not have, and those it has. It would
+    /// be passed over, and that is not harmless: with `id` in place of `ids` a command takes the
+    /// selection, and a misspelt input of a paid model is made with its default.
+    pub fn unknown_param<'a>(&self, params: &'a Value) -> Option<(&'a str, Vec<&'static str>)> {
+        let names = self.param_names()?;
+        let unknown = params.as_object()?.keys().find(|name| !names.contains(&name.as_str()))?;
+        Some((unknown, names))
+    }
 }
 
 /// Every command, in palette order.

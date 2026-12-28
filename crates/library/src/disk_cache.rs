@@ -134,7 +134,7 @@ impl DiskCache {
         fs::create_dir_all(&dir)?;
         let name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
         let temp = dir.join(format!(".{name}.part"));
-        let written = fs::write(&temp, bytes).and_then(|()| fs::rename(&temp, &path));
+        let written = fs::write(&temp, bytes).and_then(|()| crate::files::rename(&temp, &path));
         if let Err(error) = written {
             let _ = fs::remove_file(&temp);
             return Err(error);

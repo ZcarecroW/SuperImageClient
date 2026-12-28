@@ -62,11 +62,21 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             list_models,
         )
     },
-    CommandSpec { query: true, ..spec(MODELS_GET, "Model details", "Models", "Everything about one model, with your notes.", "{model}", get_model) },
-    spec(MODELS_SELECT, "Show model", "Models", "Shows a model in the model browser.", "{model}", select_model),
+    CommandSpec {
+        query: true,
+        ..spec(MODELS_GET, "Model details", "Models", "Everything about one model, with your notes.", "{model | id}", get_model)
+    },
+    spec(MODELS_SELECT, "Show model", "Models", "Shows a model in the model browser.", "{model | id}", select_model),
     CommandSpec {
         enabled: needs_key,
-        ..spec(MODELS_LORAS, "Load LoRA styles", "Models", "Loads the LoRA styles a model supports, each with its categories.", "{model?}", loras)
+        ..spec(
+            MODELS_LORAS,
+            "Load LoRA styles",
+            "Models",
+            "Loads the LoRA styles a model supports, each with its categories.",
+            "{model? | id?}",
+            loras,
+        )
     },
     CommandSpec {
         enabled: needs_key,
@@ -75,7 +85,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             "Load characters",
             "Models",
             "Loads the consistent characters a model supports, each with its categories.",
-            "{model?}",
+            "{model? | id?}",
             characters,
         )
     },
@@ -86,12 +96,12 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             "Reload model",
             "Models",
             "Asks Supermachine for one premium model again (its current inputs and price); other models reload with the whole list.",
-            "{model?}",
+            "{model? | id?}",
             reload_model,
         )
     },
-    spec(MODELS_SET_NOTE, "Edit model notes", "Models", "Your own notes and rating (0-5) for a model.", "{model, notes?, rating?}", set_note),
-    spec(MODELS_TOGGLE_FAVORITE, "Star model", "Models", "Stars or unstars a model; starred models come first.", "{model}", toggle_favorite),
+    spec(MODELS_SET_NOTE, "Edit model notes", "Models", "Your own notes and rating (0-5) for a model.", "{model | id, notes?, rating?}", set_note),
+    spec(MODELS_TOGGLE_FAVORITE, "Star model", "Models", "Stars or unstars a model; starred models come first.", "{model | id}", toggle_favorite),
     CommandSpec {
         enabled: needs_key,
         ..spec(ACCOUNT_REFRESH, "Refresh balance", "Account", "Reloads the account: plan, credits and gems.", "{}", refresh_account)
@@ -121,7 +131,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         "Change settings",
         "Settings",
         "Changes preferences with a JSON merge patch, e.g. {\"budget\": {\"dailyCredits\": 50}}.",
-        "{patch}",
+        "{patch: {group: {setting: value}}}, or the groups themselves",
         update_settings,
     ),
     CommandSpec {

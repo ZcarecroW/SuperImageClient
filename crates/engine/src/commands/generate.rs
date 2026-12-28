@@ -130,7 +130,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             "Cancel job",
             "Queue",
             "Cancels jobs. A job Supermachine already accepted still costs its credits.",
-            "{ids? | all?}",
+            "{ids? | id? | all?}",
             cancel,
         )
     },
@@ -141,7 +141,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             "Retry job",
             "Queue",
             "Queues a failed or cancelled job again (it costs credits again). Above the confirmation threshold it answers NEEDS_CONFIRMATION; run again with confirm: true.",
-            "{id, confirm?}",
+            "{id | ids, confirm?}",
             retry,
         )
     },

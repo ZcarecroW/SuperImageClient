@@ -109,6 +109,24 @@ fn concurrent_atomic_writes_end_with_one_whole_version() {
     assert_eq!(folder.names(), ["workspace.json"]);
 }
 
+#[cfg(windows)]
+#[test]
+fn write_atomic_waits_for_a_program_that_has_the_file_open_for_a_moment() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    let folder = TempFolder::new("atomic-held");
+    let path = folder.0.join("settings.json");
+    write_atomic(&path, b"old").unwrap();
+    // Reading is shared, replacing is not: what some virus scanners and backups do.
+    let held = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+    let scanner = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        drop(held);
+    });
+    write_atomic(&path, b"new").unwrap();
+    scanner.join().unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"new");
+}
+
 #[test]
 fn write_atomic_refuses_a_path_without_a_file_name() {
     let folder = TempFolder::new("atomic-dir");

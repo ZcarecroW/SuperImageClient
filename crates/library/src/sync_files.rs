@@ -118,7 +118,7 @@ fn move_into(path: &Path, dir: &Path) -> io::Result<()> {
         if candidate.exists() {
             continue;
         }
-        return match fs::rename(path, &candidate) {
+        return match crate::files::rename(path, &candidate) {
             Ok(()) => Ok(()),
             // Another drive: copy, then remove the original.
             Err(_) => fs::copy(path, &candidate).and_then(|_| fs::remove_file(path)),

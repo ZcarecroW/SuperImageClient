@@ -385,6 +385,18 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
         Value::Array(tools)
     }
 
+    /// An argument the tool does not have, in words. The schemas say so, but not every client keeps
+    /// to them, and a `maxCost` that is passed over is no limit.
+    fn unknown_argument(&self, tool: &str, args: &Map<String, Value>) -> Option<String> {
+        let tools = self.tool_definitions();
+        let definition = tools.as_array()?.iter().find(|definition| definition["name"] == tool)?;
+        let known = definition.pointer("/inputSchema/properties").and_then(Value::as_object)?;
+        let unknown = args.keys().find(|name| !known.contains_key(*name))?;
+        let names: Vec<&str> = known.keys().map(String::as_str).collect();
+        let takes = if names.is_empty() { "it takes none".to_owned() } else { format!("it takes {}", names.join(", ")) };
+        Some(format!("`{tool}` has no argument `{unknown}`: {takes}."))
+    }
+
     fn call_tool(&mut self, params: &Value, output: &mut dyn Write) -> Result<Value, RpcError> {
         let name = params.get("name").and_then(Value::as_str).ok_or_else(|| RpcError::new(INVALID_PARAMS, "'name' must be a string"))?;
         let args = match params.get("arguments") {
@@ -393,6 +405,9 @@ Credit models are cheap (1-3 credits); premium and video models cost gems. Promp
             Some(_) => return Err(RpcError::new(INVALID_PARAMS, "'arguments' must be an object")),
         };
         let progress = params.get("_meta").and_then(|meta| meta.get("progressToken")).cloned();
+        if let Some(problem) = self.unknown_argument(name, &args) {
+            return Ok(json!({"content": [{"type": "text", "text": format!("{problem} (BAD_PARAM)")}], "isError": true}));
+        }
         let outcome = match name {
             "get_account" => self.get_account(),
             "list_models" => self.list_models(&args),
@@ -915,6 +930,9 @@ mod tests {
 
     impl Backend for Fake {
         fn run(&mut self, command: &str, params: Value) -> Result<Value, BackendError> {
+            // As the engine does with what an agent sends: a name it does not know is refused.
+            let unknown = superimage_engine::find(command).and_then(|spec| spec.unknown_param(&params));
+            assert!(unknown.is_none(), "{command} is asked with a parameter it does not have: {unknown:?}");
             self.calls.push((command.to_owned(), params));
             Ok(match command {
                 "generate.quote" => self.quote.clone().unwrap_or_else(|| json!({"estimate": {"cost": {"credits": 3.0, "gems": 0.0}}, "images": 2})),
@@ -1030,6 +1048,17 @@ mod tests {
     }
 
     #[test]
+    fn an_argument_the_tool_does_not_have_is_refused_and_not_passed_over() {
+        let mut server = McpServer::new(Fake::default(), Limits::default());
+        let (refused, _) = call(&mut server, "generate_image", json!({"model": "m", "prompt": "p", "maxCost": 2, "wait": false}));
+        assert_eq!(refused["result"]["isError"], true, "a limit with another name is no limit: {refused}");
+        assert!(refused["result"]["content"][0]["text"].as_str().unwrap().contains("max_cost"), "it says what there is: {refused}");
+        assert!(server.backend.calls.is_empty(), "nothing ran: {:?}", server.backend.calls);
+        let (fine, _) = call(&mut server, "generate_image", json!({"model": "m", "prompt": "p", "max_cost": 5, "wait": false}));
+        assert!(fine["result"].get("isError").is_none(), "{fine}");
+    }
+
+    #[test]
     fn a_price_only_known_from_below_counts_as_its_highest() {
         let quote = json!({"estimate": {"cost": {"credits": 0.0, "gems": 16.0}, "exact": false, "gemsUpTo": 400.0}, "images": 1});
         let server = |limits| McpServer::new(Fake { quote: Some(quote.clone()), ..Fake::default() }, limits);
@@ -1088,7 +1117,7 @@ mod tests {
         let limits = Limits { read_roots: vec![folder.join("open")], ..Limits::default() };
         let mut server = McpServer::new(Fake::default(), limits);
         let mut refused = |tool: &str, arguments: Value| call(&mut server, tool, arguments).0["result"].get("isError").is_some();
-        let form = |path: &Path| json!({"model": "m", "prompt": "x", "wait": false, "inputs": {"frames": [{"from": "file", "value": path}]}});
+        let form = |path: &Path| json!({"model": "m", "prompt": "x", "inputs": {"frames": [{"from": "file", "value": path}]}});
         let command = |id: &str, params: Value| json!({"id": id, "params": params});
         for (path, wrong) in [(&private, true), (&open, false)] {
             assert_eq!(refused("generate_image", form(path)), wrong, "a premium form, {path:?}");

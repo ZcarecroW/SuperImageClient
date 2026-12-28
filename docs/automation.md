@@ -4,7 +4,10 @@
 
 `superimage-cli` prints JSON on stdout and `error: …` on stderr; exit 0 success, 1 failure,
 2 usage error. `superimage-cli commands` lists every command (id, label, params, whether it
-spends); `superimage-cli run <id> --params '{…}' [--wait] [--confirm]` runs any of them.
+spends); `superimage-cli run <id> --params '{…}' [--confirm]` runs any of them and waits for what
+it starts. A parameter or a setting that does not exist is refused, here, in the MCP tools and in the
+control channel: passed over, `id` in place of `ids` would mean the selected pictures, and a
+misspelt limit none at all.
 
 ## MCP server
 

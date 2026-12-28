@@ -536,7 +536,18 @@ impl Settings {
     }
 
     /// Applies a JSON merge patch (RFC 7386) and repairs the result. Used by `settings.update`.
+    /// A name that is no setting is an error: whoever sets a limit with a typo in its name must not
+    /// believe that it holds.
     pub fn patched(&self, patch: &Value) -> Result<Settings, SettingsError> {
+        let settings = self.merged(patch)?;
+        let value = |settings: &Settings| serde_json::to_value(settings).unwrap_or_default();
+        match unknown_name(patch, &value(self), &value(&settings)) {
+            Some(name) => Err(SettingsError::BadPatch(format!("there is no setting \"{name}\""))),
+            None => Ok(settings),
+        }
+    }
+
+    fn merged(&self, patch: &Value) -> Result<Settings, SettingsError> {
         let mut value = serde_json::to_value(self).map_err(|error| SettingsError::BadPatch(error.to_string()))?;
         merge(&mut value, patch);
         let mut settings: Settings = serde_json::from_value(value).map_err(|error| SettingsError::BadPatch(error.to_string()))?;
@@ -587,7 +598,7 @@ impl Settings {
     /// change the file, and neither may undo what the other did.
     pub fn with_changes(&self, base: &Settings, mine: &Settings) -> Settings {
         let (Ok(base), Ok(changed)) = (serde_json::to_value(base), serde_json::to_value(mine)) else { return mine.clone() };
-        self.patched(&difference(&base, &changed)).unwrap_or_else(|_| mine.clone())
+        self.merged(&difference(&base, &changed)).unwrap_or_else(|_| mine.clone())
     }
 }
 
@@ -610,6 +621,14 @@ pub fn difference(from: &Value, to: &Value) -> Value {
         patch.insert(key.clone(), Value::Null);
     }
     Value::Object(patch)
+}
+
+/// The first name in `patch` that neither the settings before nor after it have, with its groups.
+fn unknown_name(patch: &Value, before: &Value, after: &Value) -> Option<String> {
+    patch.as_object()?.iter().find_map(|(name, change)| match (before.get(name), after.get(name)) {
+        (None, None) => Some(name.clone()),
+        (before, after) => unknown_name(change, before.unwrap_or(&Value::Null), after.unwrap_or(&Value::Null)).map(|inner| format!("{name}.{inner}")),
+    })
 }
 
 /// RFC 7386 JSON merge patch: objects merge, `null` removes, anything else replaces.
@@ -653,6 +672,13 @@ mod tests {
         assert_eq!(patched.budget.daily_credits, Some(50.0));
         assert_eq!(patched.claude, settings.claude);
         assert!(settings.patched(&serde_json::json!({"generation": {"pollSecs": "fast"}})).is_err());
+        // Taking a limit away and naming a Claude task are fine, a typo is not.
+        assert_eq!(patched.patched(&serde_json::json!({"budget": {"dailyCredits": null}})).unwrap().budget.daily_credits, None);
+        assert!(settings.patched(&serde_json::json!({"claude": {"tasks": {"advisor": {"enabled": false}}}})).is_ok());
+        for typo in [serde_json::json!({"budget": {"dailyCredit": 25}}), serde_json::json!({"budgets": {"dailyCredits": 25}})] {
+            let refused = settings.patched(&typo).unwrap_err().to_string();
+            assert!(refused.contains("\"budget.dailyCredit\"") || refused.contains("\"budgets\""), "it names what is wrong: {refused}");
+        }
     }
 
     #[test]

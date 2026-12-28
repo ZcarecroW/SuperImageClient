@@ -528,7 +528,7 @@ impl App {
             "command.run" => {
                 let id = params.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
                 let inner = params.get("params").cloned().unwrap_or(Value::Null);
-                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.session.execute(&id, &inner)));
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.session.request(&id, &inner)));
                 match result {
                     Ok(result) => result.map_err(failed),
                     Err(_) => Err(("FAILED".into(), format!("{id} stopped unexpectedly"))),

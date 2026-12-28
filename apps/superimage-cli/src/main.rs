@@ -258,7 +258,7 @@ fn open_any_session(background: bool) -> Result<Session, CliError> {
 }
 
 fn run(session: &mut Session, id: &str, params: Value) -> Result<Value, CliError> {
-    session.execute(id, &params).map_err(|error| CliError::Command(format!("{error} ({})", error.code())))
+    session.request(id, &params).map_err(|error| CliError::Command(format!("{error} ({})", error.code())))
 }
 
 /// Waits for a task or jobs the answer names; returns the final result.

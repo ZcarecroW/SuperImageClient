@@ -1369,3 +1369,47 @@ fn a_picture_replaced_while_the_app_was_closed_is_processed_as_it_is_now() {
         assert!(expected, "written just now: {just_now}, {state:?}");
     }
 }
+
+#[test]
+fn a_misspelt_parameter_from_outside_is_refused_and_does_not_fall_back_to_the_selection() {
+    let mut fixture = fixture();
+    let session = &mut fixture.session;
+    draft(session, json!({"prompt": "x", "count": 2}));
+    session.execute(c::GENERATE_RUN, &Value::Null).unwrap();
+    run_queue(session);
+    let pictures = session.execute(c::LIBRARY_SEARCH, &json!({})).unwrap();
+    let ids: Vec<i64> = pictures["images"].as_array().unwrap().iter().filter_map(|image| image["id"].as_i64()).collect();
+    session.execute(c::LIBRARY_SELECT, &json!({"ids": [ids[0]]})).unwrap();
+    // "id" is not "ids": the selected picture would be deleted in place of the one that is named.
+    let refused = session.request(c::LIBRARY_DELETE, &json!({"id": [ids[1]]})).unwrap_err();
+    assert!(refused.code() == "BAD_PARAM" && refused.to_string().contains("ids"), "{refused}");
+    assert_eq!(session.execute(c::LIBRARY_SEARCH, &json!({})).unwrap()["images"].as_array().unwrap().len(), ids.len());
+    session.library().set_recycle_dir(Some(fixture.dir.join("recycle-bin")));
+    session.request(c::LIBRARY_DELETE, &json!({"ids": [ids[1]]})).unwrap();
+    // Also inside a list of requests, where a typo is paid for.
+    let requests = json!({"requests": [{"model": "Mock General", "prompt": "x", "cuont": 1}], "estimate": true});
+    let refused = session.request(c::GENERATE_REQUESTS, &requests).unwrap_err().to_string();
+    assert!(refused.contains("cuont") && refused.contains("count"), "{refused}");
+}
+
+#[test]
+fn what_a_command_takes_is_written_down() {
+    let session = &mut fixture().session;
+    for spec in superimage_engine::commands::catalog() {
+        // An odd name in the description would refuse the right one, or let a wrong one through.
+        let Some((_, names)) = spec.unknown_param(&json!({"?": 1})) else { continue };
+        let odd: Vec<&&str> = names.iter().filter(|name| !name.chars().all(|letter| letter.is_ascii_alphanumeric())).collect();
+        assert!(odd.is_empty(), "{}: {odd:?} in {}", spec.id, spec.params);
+    }
+    let form = serde_json::to_value(session.draft()).unwrap();
+    let set = superimage_engine::find(c::DRAFT_SET).unwrap();
+    assert_eq!(set.unknown_param(&form), None, "every field of the form can be set");
+    for (command, params) in [
+        (c::MODELS_GET, json!({"id": "Mock General"})),
+        (c::DRAFT_SET_MODEL, json!({"id": "Mock General"})),
+        (c::SETTINGS_UPDATE, json!({"notifications": {"enabled": false}})),
+        (c::SETTINGS_UPDATE, json!({"patch": {"notifications": {"enabled": true}}})),
+    ] {
+        session.request(command, &params).unwrap();
+    }
+}

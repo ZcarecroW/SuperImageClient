@@ -29,6 +29,7 @@ xtask                  `cargo xtask ci | layers | icons`
 - **Every change is a command.** Panels call `app.run(id, params)`; the CLI and MCP reach the
   same commands. Write the command first (`crates/engine/src/commands/*`: stable id, label,
   group, help, params text, `enabled` with a reason, `run`), then the panel. Ids never change.
+  The params text names every parameter: requests from outside may use no other.
 - **The UI thread never blocks**: network, disk-heavy and process work runs in the queue runner
   or a background task and reports through `Session::pump`.
 - **Money is explicit**: anything that spends goes through `generate::guard` (balance, budgets,

@@ -118,6 +118,11 @@ impl JobState {
         matches!(self, JobState::Done { .. } | JobState::Failed { .. } | JobState::Cancelled)
     }
 
+    /// Finished, or on hold until the user lets it go on: waiting longer brings nothing.
+    pub fn is_settled(&self) -> bool {
+        self.is_finished() || matches!(self, JobState::Held { .. })
+    }
+
     pub fn is_active(&self) -> bool {
         matches!(self, JobState::Submitting | JobState::Running { .. } | JobState::Downloading { .. })
     }

@@ -130,7 +130,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
             CLAUDE_DIRECTOR,
             "Start creative director",
             "An agent works towards a goal on its own: it plans, generates, reviews and iterates within a credit and image budget.",
-            "{goal, budget?: credits, maxImages?, review?}",
+            "{goal, budget?: credits, maxImages?, review?, confirm?}",
             director_on,
             director,
         )

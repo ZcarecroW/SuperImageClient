@@ -5,6 +5,7 @@ use std::hash::{BuildHasher, Hasher};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use jiff::tz::TimeZone;
 use jiff::{Timestamp, ZonedDateTime};
@@ -102,12 +103,29 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], durable: bool) -> Result<(
             file.sync_all()?;
         }
         drop(file);
-        fs::rename(&temp, path)
+        rename(&temp, path)
     })();
     written.map_err(|error| {
         let _ = fs::remove_file(&temp);
         io_error(path, &error)
     })
+}
+
+/// Renames `from` to `to`, replacing it. Windows refuses that while someone else has one of the files
+/// open (a virus scanner, a backup), which lasts moments: a picture that was paid for must not be
+/// lost for that, so it is tried again for about a third of a second.
+pub(crate) fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut pause = Duration::from_millis(5);
+    loop {
+        let result = fs::rename(from, to);
+        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+        let held = cfg!(windows) && matches!(&result, Err(error) if matches!(error.raw_os_error(), Some(5 | 32)));
+        if !held || pause > Duration::from_millis(160) {
+            return result;
+        }
+        std::thread::sleep(pause);
+        pause *= 2;
+    }
 }
 
 /// Removes a file; one that is already gone is fine (deleting twice, a missing thumbnail).

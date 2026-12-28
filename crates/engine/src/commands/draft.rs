@@ -55,7 +55,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         "Change the form",
         "Create",
         "Changes fields of the Create form: prompt, negativePrompt, width, height, count, seed, steps, guidance, sampler, options, folderId, batch, grid, gemValues … (a JSON merge patch).",
-        "{prompt?, negativePrompt?, width?, height?, count?, seed?, steps?, guidance?, sampler?, options?, folderId?, batch?, grid?, gemValues?, style?, character?}",
+        "{model? | modelId?, mode?: single|batch|grid, prompt?, negativePrompt?, width?, height?, count?, seed?, steps?, guidance?, sampler?, style?, character?, img2img?, controlnet?, options?, folderId?, gemValues?, batch?, grid?, remixOf?}",
         set_draft,
     ),
     spec(
@@ -63,7 +63,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         "Choose model",
         "Create",
         "Switches the form to a model (id, slug or title) and adapts size and settings to it.",
-        "{model}",
+        "{model | id}",
         set_model,
     ),
     spec(
@@ -71,7 +71,7 @@ pub(crate) const SPECS: &[CommandSpec] = &[
         "Set input image",
         "Create",
         "Sets or clears an input image: slot \"img2img\", \"controlnet\" or a premium model's image field.",
-        "{slot, image?: libraryId|path|url|null, strength?, kind?}",
+        "{slot, image?: libraryId|path|url|null, append?, strength?, kind?}",
         set_image,
     ),
     spec(DRAFT_NEW_SEED, "New random seed", "Create", "Fixes the seed to a new random number (so the result can be remade).", "{}", new_seed),

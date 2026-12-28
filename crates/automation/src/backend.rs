@@ -87,7 +87,7 @@ fn preview_from(library: &Library, id: i64, max_side: u32) -> Result<(Vec<u8>, S
 impl Backend for HeadlessBackend {
     fn run(&mut self, command: &str, params: Value) -> Result<Value, BackendError> {
         self.session.pump();
-        self.session.execute(command, &params).map_err(engine_error)
+        self.session.request(command, &params).map_err(engine_error)
     }
 
     fn wait_jobs(&mut self, ids: &[u64], timeout: Duration, progress: &mut dyn FnMut(usize, usize)) -> Result<Value, BackendError> {
@@ -96,7 +96,7 @@ impl Backend for HeadlessBackend {
         loop {
             self.session.pump();
             let jobs: Vec<_> = ids.iter().filter_map(|id| self.session.job(*id)).collect();
-            let done = jobs.iter().filter(|job| job.state.is_finished()).count();
+            let done = jobs.iter().filter(|job| job.state.is_settled()).count();
             progress(done, ids.len());
             if done == jobs.len() || start.elapsed() >= timeout {
                 return Ok(serde_json::to_value(jobs).unwrap_or_default());
@@ -156,7 +156,8 @@ impl Backend for BridgeBackend {
         loop {
             let jobs = self.call("jobs.get", json!({ "ids": ids }))?;
             let list = jobs.as_array().cloned().unwrap_or_default();
-            let finished = |job: &Value| matches!(job.pointer("/state/state").and_then(Value::as_str), Some("done" | "failed" | "cancelled"));
+            let finished =
+                |job: &Value| matches!(job.pointer("/state/state").and_then(Value::as_str), Some("done" | "failed" | "cancelled" | "held"));
             let done = list.iter().filter(|job| finished(job)).count();
             progress(done, ids.len());
             if done == list.len() || start.elapsed() >= timeout {

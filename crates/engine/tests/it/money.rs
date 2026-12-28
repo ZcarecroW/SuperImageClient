@@ -186,7 +186,7 @@ fn deleting_in_the_cloud_too_leaves_the_pictures_of_another_account_alone() {
     let ids: Vec<i64> =
         session.library().search(&LibraryQuery { limit: 10, ..LibraryQuery::default() }).unwrap().images.iter().map(|image| image.id.0).collect();
     assert_eq!(ids.len(), 2);
-    let answer = session.execute(c::LIBRARY_DELETE, &json!({"ids": ids, "cloud": true, "confirm": true})).unwrap();
+    let answer = session.execute(c::LIBRARY_DELETE, &json!({"ids": ids, "cloud": true})).unwrap();
     settle(session);
     assert_eq!((answer["deleted"].as_u64(), answer["notDeletedInCloud"].as_u64()), (Some(2), Some(1)), "{answer}");
     let deleted = fixture.api.calls().iter().filter(|(kind, _)| kind == "deleteImage").count();
@@ -205,7 +205,7 @@ fn an_empty_selection_clears_and_never_means_everything_or_the_last_picture() {
     let JobState::Done { images, .. } = session.jobs()[0].state.clone() else { panic!("not done") };
     session.execute(c::LIBRARY_SELECT, &json!({"ids": [images[0].0, images[1].0], "focus": images[0].0})).unwrap();
     // A script that found nothing to delete must not delete what is selected.
-    let _ = session.execute(c::LIBRARY_DELETE, &json!({"ids": [], "confirm": true}));
+    let _ = session.execute(c::LIBRARY_DELETE, &json!({"ids": []}));
     assert_eq!(session.library().search(&LibraryQuery { limit: 10, ..LibraryQuery::default() }).unwrap().total, 2);
     session.execute(c::LIBRARY_SELECT, &json!({"ids": []})).unwrap();
     assert!(session.selection().images.is_empty(), "{:?}", session.selection().images);

@@ -5,6 +5,7 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 /// Writes through a temporary file beside the destination, so a crash never leaves half a file.
 ///
@@ -31,7 +32,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&staged, path)
+        rename(&staged, path)
     })();
     if result.is_err() {
         let _ = std::fs::remove_file(&staged);
@@ -45,6 +46,23 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = folder.sync_all();
     }
     result
+}
+
+/// Renames `from` to `to`, replacing it. Windows refuses that while someone else has one of the files
+/// open (a virus scanner, a backup, another of our programs saving the same file), which lasts
+/// moments: tried again for about a third of a second.
+fn rename(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut pause = Duration::from_millis(5);
+    loop {
+        let result = std::fs::rename(from, to);
+        // ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION
+        let held = cfg!(windows) && matches!(&result, Err(error) if matches!(error.raw_os_error(), Some(5 | 32)));
+        if !held || pause > Duration::from_millis(160) {
+            return result;
+        }
+        std::thread::sleep(pause);
+        pause *= 2;
+    }
 }
 
 /// A short random id ("p3k9x2…"), for profiles and watch folders: 12 characters from

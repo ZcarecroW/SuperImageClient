@@ -72,6 +72,8 @@ pub enum CommandError {
     Disabled { command: &'static str, why: &'static str },
     #[error("`{command}` needs `{name}`: {expected}.")]
     BadParam { command: &'static str, name: &'static str, expected: &'static str },
+    #[error("{0}")]
+    UnknownParam(String),
     /// Above the confirmation threshold: ask, then run again with `confirm: true`.
     #[error("{reason}")]
     NeedsConfirmation { command: &'static str, reason: String, cost: Cost },
@@ -93,7 +95,7 @@ impl CommandError {
         match self {
             CommandError::Unknown(_) => "UNKNOWN_COMMAND",
             CommandError::Disabled { .. } => "DISABLED",
-            CommandError::BadParam { .. } => "BAD_PARAM",
+            CommandError::BadParam { .. } | CommandError::UnknownParam(_) => "BAD_PARAM",
             CommandError::NeedsConfirmation { .. } => "NEEDS_CONFIRMATION",
             CommandError::Blocked(_) => "BLOCKED",
             CommandError::OverMonthlyLimit { .. } => "OVER_MONTHLY_LIMIT",
@@ -248,6 +250,22 @@ impl Session {
                 Err(CommandError::Failed(format!("Something went wrong in {id}.")))
             }
         }
+    }
+
+    /// [`Session::execute`] for whoever writes the parameters by hand (the command line, an agent, a
+    /// script through the control channel): one the command does not have is an error.
+    pub fn request(&mut self, id: &str, params: &Value) -> Result<Value, CommandError> {
+        let check = |id: &str, params: &Value| {
+            let Some((name, names)) = find(id).and_then(|spec| spec.unknown_param(params)) else { return Ok(()) };
+            let takes = if names.is_empty() { "it takes none".to_owned() } else { format!("it takes {}", names.join(", ")) };
+            Err(CommandError::UnknownParam(format!("`{id}` has no parameter `{name}`: {takes}.")))
+        };
+        check(id, params)?;
+        if id == commands::GENERATE_REQUESTS {
+            let requests = params.get("requests").and_then(Value::as_array);
+            requests.into_iter().flatten().try_for_each(|request| check(commands::GENERATE_REQUEST, request))?;
+        }
+        self.execute(id, params)
     }
 
     /// Whether `id` would run now.
@@ -1123,9 +1141,7 @@ impl Session {
         loop {
             self.pump();
             let jobs: Vec<Job> = ids.iter().filter_map(|id| self.job(*id)).collect();
-            // One on hold goes on only when the user says so: there is nothing to wait for.
-            let ended = |job: &Job| job.state.is_finished() || matches!(job.state, superimage_core::JobState::Held { .. });
-            if jobs.iter().all(ended) || start.elapsed() >= timeout {
+            if jobs.iter().all(|job| job.state.is_settled()) || start.elapsed() >= timeout {
                 return jobs;
             }
             if !self.step_runner() {
