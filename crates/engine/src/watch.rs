@@ -280,6 +280,23 @@ impl Pending {
     }
 }
 
+/// Where the app itself puts pictures. A watch folder never takes pictures from there, or every
+/// result would be processed, and paid for, again.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct OwnFolders {
+    /// The library's files and thumbnails.
+    pub library: Vec<PathBuf>,
+    /// The folders of the cloud sync.
+    pub synced: Vec<PathBuf>,
+}
+
+impl OwnFolders {
+    /// The one that `path` is, or lies in.
+    pub fn holding(&self, path: &Path) -> Option<&PathBuf> {
+        self.library.iter().chain(&self.synced).find(|dir| inside(path, dir))
+    }
+}
+
 /// The part of a watch folder that decides how it is watched.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Spec {
@@ -287,33 +304,32 @@ pub(crate) struct Spec {
     pub root: PathBuf,
     pub subfolders: bool,
     pub poll: Option<Duration>,
-    pub output: Option<PathBuf>,
-    /// Where the app itself puts pictures: the library's files and the folders of the cloud sync.
-    pub own: Vec<PathBuf>,
+    /// Never watched, or results would loop: `processed/`, the output folder, the app's own folders.
+    pub excluded: Vec<PathBuf>,
     pub added_at: i64,
 }
 
 impl Spec {
-    fn of(folder: &WatchFolder, own: &[PathBuf]) -> Self {
+    fn of(folder: &WatchFolder, own: &OwnFolders) -> Self {
         let root = PathBuf::from(folder.path.trim());
-        // A folder the user watches inside a synced one stays watched (earlier versions allowed it):
-        // the sync writes into subfolders named after the cloud's folders, not into this one.
-        let own = own.iter().filter(|dir| !inside(&root, dir) || inside(dir, &root)).cloned().collect();
+        let output = Some(folder.output_folder.trim()).filter(|output| !output.is_empty()).map(PathBuf::from);
+        // What goes into a folder above the watched one lands beside it: results into the output
+        // folder itself, the sync's copies into subfolders named after the cloud's folders.
+        let beside = |dir: &&PathBuf| inside(&root, dir) && !inside(dir, &root);
+        let mut excluded = vec![root.join(WatchFolder::PROCESSED)];
+        excluded.extend(output.iter().chain(&own.synced).filter(|dir| !beside(dir)).chain(&own.library).cloned());
         Self {
             id: folder.id.clone(),
             root,
             subfolders: folder.subfolders,
             poll: folder.poll.then(|| Duration::from_secs(u64::from(folder.poll_interval()))),
-            output: (!folder.output_folder.trim().is_empty()).then(|| PathBuf::from(folder.output_folder.trim())),
-            own,
+            excluded,
             added_at: folder.added_at,
         }
     }
 
-    /// Paths never watched, or results would loop: `processed/`, the output folder, the app's own
-    /// folders.
     fn excluded(&self, path: &Path) -> bool {
-        inside(path, &self.root.join(WatchFolder::PROCESSED)) || self.output.iter().chain(&self.own).any(|dir| inside(path, dir))
+        self.excluded.iter().any(|dir| inside(path, dir))
     }
 
     /// Whether `path` is a picture this folder watches.
@@ -406,8 +422,7 @@ impl Core {
 
     /// Brings the folders in line with the settings: returns the folders to (re)start and the ids
     /// to stop. A changed folder keeps what it has seen; files already there count as old.
-    /// `own`: where the app itself puts pictures.
-    pub fn sync(&mut self, folders: &[WatchFolder], own: &[PathBuf]) -> (Vec<Spec>, Vec<String>) {
+    pub fn sync(&mut self, folders: &[WatchFolder], own: &OwnFolders) -> (Vec<Spec>, Vec<String>) {
         let wanted: Vec<Spec> =
             folders.iter().filter(|folder| folder.enabled && !folder.path.trim().is_empty()).map(|folder| Spec::of(folder, own)).collect();
         let stopped: Vec<String> = self.folders.keys().filter(|id| !wanted.iter().any(|spec| &spec.id == *id)).cloned().collect();
@@ -457,10 +472,15 @@ impl Core {
     pub fn list(&mut self, id: &str, now: Instant) -> Option<Found> {
         let folder = self.folders.get_mut(id)?;
         folder.last_listed = Some(now);
-        let Listing { files, unread } = match list_images(&folder.spec) {
+        let root = folder.spec.root.display();
+        let listing = if folder.spec.excluded(&folder.spec.root) {
+            Err(format!("The app puts pictures into {root} itself, so nothing there is processed. Watch another folder."))
+        } else {
+            list_images(&folder.spec).map_err(|error| format!("{root} cannot be read: {error}"))
+        };
+        let Listing { files, unread } = match listing {
             Ok(listing) => listing,
-            Err(error) => {
-                let message = format!("{} cannot be read: {error}", folder.spec.root.display());
+            Err(message) => {
                 if folder.problem.as_ref() == Some(&message) {
                     return None;
                 }
@@ -782,7 +802,7 @@ pub(crate) type Waker = Arc<std::sync::Mutex<Option<Box<dyn Fn() + Send>>>>;
 
 enum Msg {
     /// The watch folders, and where the app itself puts pictures.
-    Sync(Vec<WatchFolder>, Vec<PathBuf>),
+    Sync(Vec<WatchFolder>, OwnFolders),
     Rescan,
     Events(String, DebounceEventResult),
     Shutdown,
@@ -792,7 +812,7 @@ enum Msg {
 pub(crate) struct Watcher {
     mode: Mode,
     /// What was synced last, to skip syncing when nothing changed.
-    synced: (Vec<WatchFolder>, Vec<PathBuf>),
+    synced: (Vec<WatchFolder>, OwnFolders),
 }
 
 enum Mode {
@@ -823,14 +843,14 @@ impl Watcher {
 
     /// Follows the settings' watch folders (cheap when nothing changed). `own`: where the app
     /// itself puts pictures, which is never watched.
-    pub fn sync(&mut self, folders: &[WatchFolder], own: &[PathBuf]) {
-        if self.synced.0 == folders && self.synced.1 == own {
+    pub fn sync(&mut self, folders: &[WatchFolder], own: &OwnFolders) {
+        if self.synced.0 == folders && self.synced.1 == *own {
             return;
         }
-        self.synced = (folders.to_vec(), own.to_vec());
+        self.synced = (folders.to_vec(), own.clone());
         match &mut self.mode {
             Mode::Thread(tx) => {
-                let _ = tx.send(Msg::Sync(folders.to_vec(), own.to_vec()));
+                let _ = tx.send(Msg::Sync(folders.to_vec(), own.clone()));
             }
             Mode::Manual { core, .. } => {
                 core.sync(folders, own);
@@ -1010,16 +1030,43 @@ mod tests {
     #[test]
     fn the_output_folder_and_processed_are_never_watched() {
         let folder = WatchFolder { id: "w".into(), path: "/in".into(), output_folder: "/in/out".into(), subfolders: true, ..WatchFolder::default() };
-        let spec = Spec::of(&folder, &["/in/library".into()]);
+        let own = OwnFolders { library: vec!["/in/library/images".into()], synced: vec!["/in/cloud".into()] };
+        let spec = Spec::of(&folder, &own);
         assert!(spec.wants(Path::new("/in/a.png")));
         assert!(spec.wants(Path::new("/in/sub/a.png")));
         assert!(!spec.wants(Path::new("/in/out/a.png")), "results would come back");
         assert!(!spec.wants(Path::new("/in/processed/a.png")), "originals would come back");
         assert!(!spec.wants(Path::new("/in/library/images/a.png")), "every result would be a new picture, paid for again");
+        assert!(!spec.wants(Path::new("/in/cloud/Trips/a.png")), "so would every copy of the sync");
+        assert!(spec.wants(Path::new("/in/library/inbox/a.png")), "only what the app writes to is left out");
         assert!(!spec.wants(Path::new("/in/sub/.thumbs/a.png")), "a hidden folder is not watched");
         assert!(!spec.wants(Path::new("/elsewhere/a.png")));
-        let flat = Spec::of(&WatchFolder { subfolders: false, ..folder }, &[]);
+        let flat = Spec::of(&WatchFolder { subfolders: false, ..folder }, &own);
         assert!(!flat.wants(Path::new("/in/sub/a.png")), "subfolders are off");
+    }
+
+    #[test]
+    fn a_folder_below_the_output_or_a_synced_folder_is_watched() {
+        let folder = WatchFolder { id: "w".into(), path: "/pictures/inbox".into(), subfolders: true, ..WatchFolder::default() };
+        let picture = Path::new("/pictures/inbox/a.png");
+        let wants = |folder: &WatchFolder, own: &OwnFolders| Spec::of(folder, own).wants(picture);
+        let pictures: Vec<PathBuf> = vec!["/pictures".into()];
+        let output = WatchFolder { output_folder: "/pictures".into(), ..folder.clone() };
+        assert!(wants(&output, &OwnFolders::default()), "results land beside the folder, not in it");
+        assert!(wants(&folder, &OwnFolders { synced: pictures.clone(), ..OwnFolders::default() }));
+        assert!(!wants(&folder, &OwnFolders { synced: vec!["/pictures/inbox".into()], ..OwnFolders::default() }), "the copies come in here");
+        // The library sorts its files into subfolders by month: any of them may be the watched one.
+        assert!(!wants(&folder, &OwnFolders { library: pictures, ..OwnFolders::default() }));
+    }
+
+    #[test]
+    fn a_watched_folder_the_app_writes_to_says_that_nothing_happens_there() {
+        let folder = WatchFolder { id: "w".into(), path: "/library/images/2026-12".into(), enabled: true, ..WatchFolder::default() };
+        let mut core = Core::new(Duration::ZERO, now_millis());
+        core.sync(&[folder], &OwnFolders { library: vec!["/library/images".into()], ..OwnFolders::default() });
+        let told = core.list("w", Instant::now());
+        assert!(matches!(&told, Some(Found::Problem { message, .. }) if message.contains("Watch another folder")), "{told:?}");
+        assert_eq!(core.list("w", Instant::now()), None, "once is enough");
     }
 
     #[test]
@@ -1056,7 +1103,7 @@ mod tests {
         let folder =
             WatchFolder { id: "w".into(), path: dir.to_string_lossy().into_owned(), subfolders: true, enabled: true, ..WatchFolder::default() };
         let mut core = Core::new(Duration::ZERO, now_millis() + 60_000);
-        core.sync(&[folder], &[]);
+        core.sync(&[folder], &OwnFolders::default());
         let now = Instant::now();
         core.list("w", now);
         assert!(core.folders["w"].seen.contains_key(&old), "there before the app started");
@@ -1078,7 +1125,7 @@ mod tests {
         }
         let folder = WatchFolder { id: "w".into(), path: dir.to_string_lossy().into_owned(), enabled: true, ..WatchFolder::default() };
         let mut core = Core::new(Duration::ZERO, now_millis() + 60_000);
-        core.sync(&[folder], &[]);
+        core.sync(&[folder], &OwnFolders::default());
         core.list("w", Instant::now());
         (dir, core)
     }
@@ -1162,7 +1209,7 @@ mod tests {
         let (dir, _) = listed(&["old.png"]);
         let folder = WatchFolder { id: "w".into(), path: dir.to_string_lossy().into_owned(), enabled: true, ..WatchFolder::default() };
         let mut core = Core::new(Duration::ZERO, now_millis() + 60_000);
-        core.sync(&[folder], &[]);
+        core.sync(&[folder], &OwnFolders::default());
         let created = event(EventKind::Create(notify::event::CreateKind::Any), &dir.join("old.png"));
         assert!(core.on_events("w", &[created], Instant::now()), "list it first");
         core.list("w", Instant::now());

@@ -495,15 +495,13 @@ impl Session {
         self.hold_over_limits();
     }
 
-    /// Where the app itself puts pictures: the library and the folders of the cloud sync. A watch
-    /// folder never takes pictures from there, or every result would be processed again.
-    pub(crate) fn own_folders(&self) -> Vec<PathBuf> {
+    pub(crate) fn own_folders(&self) -> watch::OwnFolders {
         let synced =
             self.settings.library.sync_connections.iter().filter(|connection| connection.target == superimage_core::sync::SyncTarget::Folder);
-        let synced = synced.map(|connection| connection.path.trim()).filter(|path| !path.is_empty()).map(PathBuf::from);
+        let synced = synced.map(|connection| connection.path.trim()).filter(|path| !path.is_empty()).map(PathBuf::from).collect();
         // Not the whole library folder: an inbox beside the library's own folders is fine.
         let root = self.services.library.root();
-        superimage_library::OWN_FOLDERS.iter().map(|folder| root.join(folder)).chain(synced).collect()
+        watch::OwnFolders { library: superimage_library::OWN_FOLDERS.iter().map(|folder| root.join(folder)).collect(), synced }
     }
 
     pub(crate) fn update_runner_config(&self) {

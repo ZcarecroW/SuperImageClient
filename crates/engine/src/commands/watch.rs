@@ -12,7 +12,7 @@ use superimage_core::settings::{WatchFolder, WatchOriginal};
 use superimage_core::{ImageRef, ToolKind, now_millis};
 
 use super::{CommandSpec, Params, always, generate};
-use crate::watch::{Delivery, PARAM};
+use crate::watch::{Delivery, OwnFolders, PARAM};
 use crate::{CommandError, Notice, Session};
 
 pub const WATCH_ADD: &str = "watch.add";
@@ -75,7 +75,7 @@ fn update(session: &mut Session, params: &Value) -> Result<Value, CommandError> 
     let mut all = session.settings.clone();
     // Only a new place is held against the app's own folders: one that is watched already can be
     // changed and switched off wherever it is.
-    let own = if p.get("path").is_some() { session.own_folders() } else { Vec::new() };
+    let own = if p.get("path").is_some() { session.own_folders() } else { OwnFolders::default() };
     let others: Vec<WatchFolder> = all.watch_folders.iter().filter(|folder| folder.id != id).cloned().collect();
     let Some(folder) = all.watch_folders.iter_mut().find(|folder| folder.id == id) else {
         return Err(CommandError::NotFound(format!("There is no watch folder \"{id}\".")));
@@ -165,9 +165,8 @@ fn apply(p: &Params<'_>, folder: &mut WatchFolder) -> Result<(), CommandError> {
 
 /// Whether the folder can be watched as it is set: the folders exist (the output folder may be
 /// created), results never land where they would be picked up again, and a result has somewhere
-/// to go. `own`: the folders the app itself puts pictures in. `look`: whether the folder has to be
-/// there now.
-fn check(command: &'static str, folder: &WatchFolder, others: &[WatchFolder], own: &[PathBuf], look: bool) -> Result<(), CommandError> {
+/// to go. `look`: whether the folder has to be there now.
+fn check(command: &'static str, folder: &WatchFolder, others: &[WatchFolder], own: &OwnFolders, look: bool) -> Result<(), CommandError> {
     let path = folder.path.trim();
     if path.is_empty() || !Path::new(path).is_absolute() {
         return Err(bad(command, "path", "the full path of a folder"));
@@ -176,7 +175,7 @@ fn check(command: &'static str, folder: &WatchFolder, others: &[WatchFolder], ow
         return Err(CommandError::Failed(format!("{path} is not a folder.")));
     }
     if folder.enabled
-        && let Some(dir) = own.iter().find(|dir| crate::watch::inside(Path::new(path), dir))
+        && let Some(dir) = own.holding(Path::new(path))
     {
         return Err(CommandError::Failed(format!(
             "The app puts pictures into {} itself (the library, or a cloud sync), so every result would be processed again. Watch another folder.",

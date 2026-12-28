@@ -29,7 +29,7 @@ use superimage_core::{Cost, ImageId, ImageRef, Job, JobId, JobRequest, JobState,
 use superimage_library::{AddOptions, Library, SaveSource};
 
 use crate::events::{Event, Notice};
-use crate::watch::Delivery;
+use crate::watch::{Delivery, OwnFolders};
 
 /// Job parameter listing the remote ids a chained job's batch held before it was sent.
 const EXISTING_KEY: &str = "chainedExisting";
@@ -170,9 +170,7 @@ pub(crate) struct RunnerConfig {
     /// Every account there is: a job of one that was removed cannot go on.
     pub profiles: Vec<String>,
     pub watch_folders: Vec<WatchFolder>,
-    /// Where the app itself puts pictures (the library, the folders of the cloud sync): never
-    /// watched.
-    pub own_folders: Vec<PathBuf>,
+    pub own_folders: OwnFolders,
     /// Poll without waiting between checks (tests that step the runner by hand).
     pub poll_now: bool,
     /// The cloud folder new pictures go into unless a job names one (empty: none).

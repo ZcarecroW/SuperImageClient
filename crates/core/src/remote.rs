@@ -203,10 +203,15 @@ impl SchemaField {
             }
             FieldKind::Boolean => value.is_boolean(),
             FieldKind::Text | FieldKind::Textarea => value.is_string(),
-            FieldKind::Dropzone => match value {
-                Value::Array(images) => self.takes_several() && self.max_files.is_none_or(|max| images.len() <= max as usize),
-                one => one.is_object() || one.as_str().is_some_and(is_picture_data),
-            },
+            FieldKind::Dropzone => {
+                let picture = |value: &Value| value.is_object() || value.as_str().is_some_and(is_picture_data);
+                match value {
+                    Value::Array(images) => {
+                        self.takes_several() && self.max_files.is_none_or(|max| images.len() <= max as usize) && images.iter().all(picture)
+                    }
+                    one => picture(one),
+                }
+            }
             FieldKind::Dropdown | FieldKind::MultiSelect => false,
             FieldKind::ColorPalette | FieldKind::Unknown => true,
         }

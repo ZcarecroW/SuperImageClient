@@ -219,6 +219,7 @@ fn inputs_a_premium_model_does_not_take_are_refused_and_not_replaced_by_its_defa
             {"name": "positivePrompt", "type": "textarea", "required": true},
             {"name": "duration", "type": "slider", "default": 5, "min": 1, "max": 8},
             {"name": "startImage", "type": "dropzone"},
+            {"name": "referenceImages", "type": "dropzone", "maxFiles": 3},
             {"name": "seed", "type": "number", "max": 1000}]}}));
     let session = &mut fixture.session;
     session.execute(c::MODELS_REFRESH, &Value::Null).unwrap();
@@ -232,12 +233,15 @@ fn inputs_a_premium_model_does_not_take_are_refused_and_not_replaced_by_its_defa
     assert!(refused.contains("length") && refused.contains("duration"), "it names what there is: {refused}");
     let refused = ask(json!({"startImage": "C:\\private.png"}), Value::Null).unwrap_err().to_string();
     assert!(refused.contains("startImage"), "a bare file name is no picture here: {refused}");
-    ask(json!({"duration": 7, "startImage": "https://example.com/a.png"}), json!(42)).unwrap();
+    let refused = ask(json!({"referenceImages": ["https://example.com/a.png", "C:\\private.png"]}), Value::Null).unwrap_err().to_string();
+    assert!(refused.contains("referenceImages"), "nor in a list: {refused}");
+    ask(json!({"duration": 7, "startImage": "https://example.com/a.png", "referenceImages": "https://example.com/b.png"}), json!(42)).unwrap();
     let job = session.jobs().pop().unwrap();
     let superimage_core::JobRequest::Gem { request, .. } = &job.request else { panic!("{:?}", job.request) };
     let sent = &request.form_values;
     assert_eq!((sent["duration"].as_f64(), sent["seed"].as_u64()), (Some(7.0), Some(42)), "{sent:?}");
     assert_eq!(sent["startImage"]["value"], "https://example.com/a.png");
+    assert_eq!(sent["referenceImages"][0]["value"], "https://example.com/b.png", "one picture is a list of one: {sent:?}");
     // One that takes no seed says so instead of leaving it out silently.
     let answer = session.execute(c::GENERATE_QUOTE, &json!({"model": "Mock Premium", "prompt": "x", "seed": 7})).unwrap();
     assert!(answer["warnings"].to_string().contains("no seed"), "{answer}");

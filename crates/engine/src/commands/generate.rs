@@ -280,7 +280,12 @@ fn checked_input(model: &superimage_core::Model, name: &str, value: &Value) -> R
     if value.is_null() {
         return Ok(Value::Null);
     }
-    let value = if field.kind == superimage_core::remote::FieldKind::Dropzone { picture_input(value) } else { value.clone() };
+    let value = match field.kind {
+        // A field for several pictures is a list, also of one.
+        superimage_core::remote::FieldKind::Dropzone if field.takes_several() && !value.is_array() => Value::Array(vec![picture_input(value)]),
+        superimage_core::remote::FieldKind::Dropzone => picture_input(value),
+        _ => value.clone(),
+    };
     if field.accepts(&value) {
         Ok(value)
     } else {
